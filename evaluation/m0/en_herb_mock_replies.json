@@ -1,0 +1,12 @@
+{
+  "monitorforce-unanswerable-0": {
+    "status": "insufficient_evidence",
+    "answer": "Insufficient evidence.",
+    "projects": [
+      "MonitorForce"
+    ],
+    "retrieved": [],
+    "context": [],
+    "citations": []
+  }
+}

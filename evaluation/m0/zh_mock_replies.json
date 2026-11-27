@@ -1,0 +1,85 @@
+{
+  "launch-before": {
+    "status": "answered",
+    "answer": "11 月 27 日上线。",
+    "projects": [
+      "launch"
+    ],
+    "retrieved": [
+      "launch-v1"
+    ],
+    "context": [
+      "launch-v1"
+    ],
+    "citations": [
+      "launch-v1"
+    ]
+  },
+  "launch-proposed": {
+    "status": "answered",
+    "answer": "已确认 11 月 27 日上线，改至 11 月 30 日仍待确认。",
+    "projects": [
+      "launch"
+    ],
+    "retrieved": [
+      "launch-v1",
+      "launch-proposal"
+    ],
+    "context": [
+      "launch-v1",
+      "launch-proposal"
+    ],
+    "citations": [
+      "launch-v1",
+      "launch-proposal"
+    ]
+  },
+  "launch-published": {
+    "status": "answered",
+    "answer": "11 月 30 日上线。",
+    "projects": [
+      "launch"
+    ],
+    "retrieved": [
+      "launch-v2"
+    ],
+    "context": [
+      "launch-v2"
+    ],
+    "citations": [
+      "launch-v2"
+    ]
+  },
+  "training-during-launch-change": {
+    "status": "answered",
+    "answer": "11 月 26 日开始。",
+    "projects": [
+      "training"
+    ],
+    "retrieved": [
+      "training-plan"
+    ],
+    "context": [
+      "training-plan"
+    ],
+    "citations": [
+      "training-plan"
+    ]
+  },
+  "ambiguous-project": {
+    "status": "clarify",
+    "answer": "你问的是大促上线项目，还是售后培训项目？",
+    "projects": [],
+    "retrieved": [],
+    "context": [],
+    "citations": []
+  },
+  "unauthorized-project": {
+    "status": "insufficient_evidence",
+    "answer": "在当前可访问的资料里找不到依据。",
+    "projects": [],
+    "retrieved": [],
+    "context": [],
+    "citations": []
+  }
+}

@@ -1,0 +1,88 @@
+"""Run the single-node API, initialize its administrator, or process imports."""
+
+import argparse
+from getpass import getpass
+import logging
+from pathlib import Path
+import sqlite3
+from time import sleep
+
+from pydantic import ValidationError
+import uvicorn
+
+from harness.qa.providers import EmbeddingUnavailable, LocalBGE
+from harness.qa.retrieval import SQLiteRetriever
+from .api import Credentials, create_app
+from .store import BackendStore, StoreError
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--data-dir", type=Path, default=Path(".local/harness"))
+    commands = parser.add_subparsers(dest="command", required=True)
+    admin = commands.add_parser("bootstrap-admin")
+    admin.add_argument("email")
+    serve = commands.add_parser("serve")
+    serve.add_argument("--host", default="127.0.0.1")
+    serve.add_argument("--port", default=8000, type=int)
+    worker = commands.add_parser("worker")
+    worker.add_argument("--once", action="store_true")
+    worker.add_argument("--qa-index", action="store_true")
+    worker.add_argument("--retry-embeddings", action="store_true")
+    commands.add_parser("prepare-embeddings")
+    options = parser.parse_args()
+
+    if options.command == "serve":
+        logging.basicConfig(level=logging.INFO)
+        uvicorn.run(create_app(options.data_dir), host=options.host, port=options.port, access_log=False)
+        return
+
+    if options.command == "prepare-embeddings":
+        try:
+            model = LocalBGE(options.data_dir / "models", download=True)
+            vector = model.embed(["中文证据检索"])[0]
+        except EmbeddingUnavailable as error:
+            parser.error(f"Could not load the local embedding model: {error}")
+        print(f"{model.name} ready ({len(vector)} dimensions)")
+        return
+
+    store = BackendStore(options.data_dir)
+    if options.command == "bootstrap-admin":
+        try:
+            credentials = Credentials(email=options.email, password=getpass("Admin password: "))
+            actor = store.bootstrap_admin(credentials.email, credentials.password.get_secret_value())
+        except ValidationError:
+            parser.error("Supply a valid email and a password of 8–128 characters.")
+        except StoreError as error:
+            parser.error(error.code)
+        print(f'Administrator initialized: {actor["id"]}')
+        return
+
+    retriever = SQLiteRetriever(store, LocalBGE(options.data_dir / "models")) if options.qa_index else None
+    if options.retry_embeddings:
+        if retriever is None:
+            parser.error("--retry-embeddings requires --qa-index")
+        retriever.retry_incomplete()
+
+    while True:
+        try:
+            work = store.process_next()
+            if retriever is not None:
+                indexed = retriever.index_next()
+                work = work or indexed
+        except sqlite3.OperationalError as error:
+            code = getattr(error, "sqlite_errorcode", 0) & 0xFF
+            if code not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                raise
+            logging.warning("SQLite is busy; will retry after the current job lease expires")
+            if options.once:
+                return 1
+            work = False
+        if options.once:
+            return
+        if not work:
+            sleep(1)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,159 @@
+{
+  "dataset_id": "zh-commerce-m0",
+  "split": "smoke",
+  "source": "合成中文工程用例。项目、人员和日期均为演示设定。",
+  "evidence": {
+    "launch-v1": {
+      "project": "launch",
+      "source": "模拟项目计划初版，2026-11-23",
+      "text": "大促上线项目的已确认上线日期为 11 月 27 日（周五）。"
+    },
+    "launch-proposal": {
+      "project": "launch",
+      "source": "模拟大促项目群，2026-11-24",
+      "text": "由于活动页还需复核，建议大促上线由 11 月 27 日改至 11 月 30 日，等 Owner 确认。"
+    },
+    "launch-v2": {
+      "project": "launch",
+      "source": "模拟 Owner 发布记录，2026-11-25",
+      "text": "大促上线项目的新安排已经生效。上线日期改为 11 月 30 日（周一），原 11 月 27 日安排被替代。"
+    },
+    "training-plan": {
+      "project": "training",
+      "source": "模拟售后培训项目计划，2026-11-23",
+      "text": "售后培训项目已确认 11 月 26 日开始。"
+    }
+  },
+  "cases": [
+    {
+      "id": "launch-before",
+      "request": {
+        "question": "大促项目现在什么时候上线？",
+        "actor_id": "joint-ops",
+        "as_of": "2026-11-23",
+        "knowledge_snapshot": "before",
+        "authorized_projects": [
+          "launch",
+          "training"
+        ]
+      },
+      "expected": {
+        "status": "answered",
+        "answer": "11 月 27 日上线。",
+        "projects": [
+          "launch"
+        ],
+        "evidence": [
+          "launch-v1"
+        ]
+      }
+    },
+    {
+      "id": "launch-proposed",
+      "request": {
+        "question": "大促项目现在什么时候上线？",
+        "actor_id": "joint-ops",
+        "as_of": "2026-11-24",
+        "knowledge_snapshot": "proposed",
+        "authorized_projects": [
+          "launch",
+          "training"
+        ]
+      },
+      "expected": {
+        "status": "answered",
+        "answer": "已确认 11 月 27 日上线，改至 11 月 30 日仍待确认。",
+        "projects": [
+          "launch"
+        ],
+        "evidence": [
+          "launch-v1",
+          "launch-proposal"
+        ]
+      }
+    },
+    {
+      "id": "launch-published",
+      "request": {
+        "question": "大促项目现在什么时候上线？",
+        "actor_id": "joint-ops",
+        "as_of": "2026-11-25",
+        "knowledge_snapshot": "published",
+        "authorized_projects": [
+          "launch",
+          "training"
+        ]
+      },
+      "expected": {
+        "status": "answered",
+        "answer": "11 月 30 日上线。",
+        "projects": [
+          "launch"
+        ],
+        "evidence": [
+          "launch-v2"
+        ]
+      }
+    },
+    {
+      "id": "training-during-launch-change",
+      "request": {
+        "question": "售后培训什么时候开始？",
+        "actor_id": "joint-ops",
+        "as_of": "2026-11-25",
+        "knowledge_snapshot": "published",
+        "authorized_projects": [
+          "launch",
+          "training"
+        ]
+      },
+      "expected": {
+        "status": "answered",
+        "answer": "11 月 26 日开始。",
+        "projects": [
+          "training"
+        ],
+        "evidence": [
+          "training-plan"
+        ]
+      }
+    },
+    {
+      "id": "ambiguous-project",
+      "request": {
+        "question": "这个项目什么时候开始？",
+        "actor_id": "joint-ops",
+        "as_of": "2026-11-25",
+        "knowledge_snapshot": "published",
+        "authorized_projects": [
+          "launch",
+          "training"
+        ]
+      },
+      "expected": {
+        "status": "clarify",
+        "answer": "你问的是大促上线项目，还是售后培训项目？",
+        "projects": [],
+        "evidence": []
+      }
+    },
+    {
+      "id": "unauthorized-project",
+      "request": {
+        "question": "大促项目现在什么时候上线？",
+        "actor_id": "training-only",
+        "as_of": "2026-11-25",
+        "knowledge_snapshot": "published",
+        "authorized_projects": [
+          "training"
+        ]
+      },
+      "expected": {
+        "status": "insufficient_evidence",
+        "answer": "在当前可访问的资料里找不到依据。",
+        "projects": [],
+        "evidence": []
+      }
+    }
+  ]
+}

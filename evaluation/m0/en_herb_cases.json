@@ -1,0 +1,28 @@
+{
+  "dataset_id": "herb-monitorforce-m0",
+  "split": "smoke",
+  "source": "Salesforce/HERB, products/MonitorForce.json, unanswerable_questions[0], CC BY-NC 4.0. The expected status is normalized for the M0 Mock runner.",
+  "evidence": {},
+  "cases": [
+    {
+      "id": "monitorforce-unanswerable-0",
+      "request": {
+        "question": "What are the employee IDs of team members who shared demos of MonitorForce's competitor products?",
+        "actor_id": "herb-smoke",
+        "as_of": null,
+        "knowledge_snapshot": "MonitorForce.json",
+        "authorized_projects": [
+          "MonitorForce"
+        ]
+      },
+      "expected": {
+        "status": "insufficient_evidence",
+        "answer": "Insufficient evidence.",
+        "projects": [
+          "MonitorForce"
+        ],
+        "evidence": []
+      }
+    }
+  ]
+}

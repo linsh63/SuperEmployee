@@ -12,7 +12,7 @@
 | --- | --- | --- | --- |
 | M0 评测和原生环境 | 确定多项目样例、角色、预期证据与任务结果。建立开发集、留出集和权限专项。实测无 Docker 安装、Python 与 SQLite FTS5，约定首批 API 契约、测试替身和三组对照的共同输入。 | 可重复的原生安装说明、首批依赖锁和运行命令、带版本的样例与题集、明确断言和判分口径。 | Python 与依赖锁定方式、样例与题集格式、最小评测 CLI 契约。 |
 | M1 身份与多源接入 | 建立账号会话、项目授权、Markdown 图文与文本或 JSON 手动导入。用 `JobQueue` 处理大文档解析。提供 FTS5 索引、进程内缓存与限流、基本耗时和 `/healthz`。 | 注册登录和手动导入 API、可查的后台任务、授权原文与附件读取、SQLite 集成测试和本机健康状态。 | 会话和解析库、SQLite 任务领取与失败恢复、权限变更后的缓存失效实现。 |
-| M2 问答与诊断 | 接入 DeepSeek、模型替身与本地 BGE 中文模型，批量编码由 Worker 执行。实现 FTS5 与授权子集内精确向量混合检索，用 LangGraph 接通澄清、补搜、冲突处理和回答。 | 直接问答、基础 RAG 和完整 Harness 的可跑调用路径。评测结果可查证据、节点决策、各阶段毫秒耗时和实际降级。 | BGE 型号和本地推理运行时、中文分词及召回参数、问答图和超时预算。 |
+| M2 问答与诊断 | 接入 DeepSeek、模型替身与本地 BGE 中文模型，批量编码由 Worker 执行。先跑通直接问答和一次授权混合检索的基础 RAG，再在同一检索底座上用 LangGraph 接通澄清、补搜、冲突处理和回答。 | 三组能在同一批问题上实跑，记录证据、节点决策、耗时和实际降级。 | BGE 型号和本地推理运行时、中文分词及召回参数、问答图和超时预算。 |
 | M3 人工变更闭环 | 人工发起变更，展示 AI 建议和版本差异，授权 Owner 显性确认后发布，旧版置为 Deprecated。分组派发由人发起，批量执行与回归进入后台队列。成员逐条确认并可派生待办。 | 同一问题的版本前后对照和回归记录。成员待办尚未完成时，已生效新版可用于回答。验证重试、并发发布、版本失效和权限。 | 发布与回归任务的关联方式、批量派发去重和部分失败恢复、权限及发布版本失效验收。 |
 | M4 优化与复测 | 从三组结果和执行轨迹定位真实坏例，按 TDD 修复并复测。用不同底模交叉裁判和人工抽检，持续核对 0 泄露目标。 | 优化前后结果、冻结的知识和题集版本、模型配置、权限专项报告及坏例轨迹。 | 本次优化目标、异底模裁判和抽检方法、延迟与权限等指标的取舍。 |
 | M5 工作台与提交 | 后端闭环通过后确定前端框架，按 API 构建类飞书工作台。用同一浏览器的独立窗口走查问答、Owner 发布、站内待办和诊断。 | 通过实际运行验证的 Demo、模拟走查记录、汇总方案、配置、样例、运行、测评和演进的提交文档，以及贡献说明。 | 前端框架与组件、站内操作路径、最能体现闭环价值的 Demo 案例。 |
@@ -22,7 +22,82 @@
 - M0 先约定任务状态和权限断言，再逐段实现 M1 至 M3。每个业务节点以确定性测试推进，Mock LLM 的运行和实际模型评测分别记录。
 - M1 至 M5 持续运行权限专项，以 0 泄露为目标。每次记录检索、模型上下文、引用、待办、通知与轨迹的异常项并关联运行 ID，纳入后续回归。
 - M3 的知识回归固定 Harness 和题集，比较两版知识。M4 的优化复测固定知识快照、底模和评分口径，比较 Harness 版本。被用来分析坏例的留出题加入开发或回归集，并补充未见过的项目和规则。
+- HERB 和 EnterpriseRAG-Bench 各自按项目或共用证据划分开发集与测试集，分别报告结果。开发集用于调优。中文小闭环用于快速回归与演示。正式中文实验扩大到多项目、多角色、多来源和连续业务变更，并按项目或来源保留独立的留出用例。
 - M5 演示优先展示资料来源、实际使用场景和发布前后的结果，再展开为什么回答变了。跑通用户提问、Owner 发布和成员跟进三个身份的操作，并回查同一次运行的证据。站内工作台的视觉完善和正式提交以实跑结果为依据。
+
+### M0 评测骨架
+
+首批用例记录问题、身份、允许访问的项目、查询时点、知识快照和预期结果。Mock 回复独立保存，评测检查所选项目、检索候选、模型上下文和最终引用。事实来源与 Mock 结果均可回查。项目范围错误与越权证据单独报告，使得拥有两个项目权限的人选错项目时能够定位为串台。
+
+目标机以 Python 3.14.9 和 SQLite 3.53.4 通过内存 FTS5 探测。本阶段使用 Python 标准库及 `unittest`。
+
+```bash
+python3 -B -m unittest discover -s tests -v
+python3 -B -m harness.evaluation --suite evaluation/m0/en_herb_cases.json --mock-replies evaluation/m0/en_herb_mock_replies.json --output /tmp/harness-m0-en.json
+python3 -B -m harness.evaluation --suite evaluation/m0/zh_cases.json --mock-replies evaluation/m0/zh_mock_replies.json --output /tmp/harness-m0-zh.json
+```
+
+英文样例取自 HERB MonitorForce 的一道证据不足题，适配为本地 Mock 判分格式。中文用例使用模拟业务资料，覆盖待确认与正式发布前后的预期、项目澄清与越权。运行报告标注 Mock 模式，实际检索、权限强制校验和串台表现由后续真实服务的回归确定。 [HERB 原始项目数据](https://huggingface.co/datasets/Salesforce/HERB/blob/main/products/MonitorForce.json)
+
+### M1 本地 API 与导入 Worker
+
+依赖通过项目锁文件安装。先初始化管理员，再在两个终端分别启动 API 和 Worker。默认用 `.local/harness` 持久化数据，API 监听本机。管理员注册由本机命令完成，其他账号走注册 API。
+
+```bash
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements-m1.txt
+.venv/bin/python -B -m harness.backend bootstrap-admin admin@example.com
+.venv/bin/python -B -m unittest discover -s tests -v
+.venv/bin/python -B -m harness.backend serve
+```
+
+```bash
+.venv/bin/python -B -m harness.backend worker
+```
+
+打开本机 `http://127.0.0.1:8000/docs` 查看 API 契约。用登录返回的独立 Bearer 令牌调用业务接口。导入向项目上传 UTF-8 Markdown、文本或 JSON，图片等附件用文件名和 Base64 内容提交。导入接口返回源与任务 ID，可查任务状态，解析完成后按权限读原文、附件和全文检索结果。团队共享资料面向团队成员，Owner 可设置仅 Owner 可见的资料。M1 全文检索使用 FTS5 基础分词，中文分词和向量融合在 M2 接入。
+
+参考仓库位于 `/media/data2/linsih/compose_ref/backend`。FastAPI 模板 `f8c6c147` 的密码哈希采用相同的 pwdlib/Argon2 实现。Huey `7ea73730` 的 SQLite 短事务领取作为参考，领域状态由本地 JobQueue 保存。cachetools `321a3b6` 作为 TTL 缓存和限流基础，共用 SQLite 修订号校验跨进程缓存。三个源码仓库均带 MIT 许可证。 [FastAPI 模板](https://github.com/fastapi/full-stack-fastapi-template/blob/f8c6c147b12bb1c4d3253cc1b06f8b5ef81b10dd/backend/app/core/security.py) · [Huey SQLite 存储](https://github.com/coleifer/huey/blob/7ea73730b9b6d413effdd67880970eb3e674974c/huey/storage.py) · [cachetools](https://github.com/tkem/cachetools/blob/321a3b6bbece97b4b40ac92e72267067aad474d3/src/cachetools/__init__.py)
+
+### M2 问答与基线联调
+
+在 M1 的本地数据目录上安装 M2 的锁定依赖。准备一次 BGE 模型后，用带问答索引功能的 Worker 启动。它会补索引已入库的 M1 资料。当前运行使用 FastEmbed 的 `BAAI/bge-small-zh-v1.5`、jieba 搜索分词、FTS5 和授权范围内的余弦相似度，结果按 RRF 融合。
+
+```bash
+.venv/bin/python -m pip install -r requirements-m2.txt
+.venv/bin/python -B -m harness.backend prepare-embeddings
+.venv/bin/python -B -m unittest discover -s tests -v
+```
+
+API 进程需要提供 `DEEPSEEK_API_KEY` 和账号可用的 `DEEPSEEK_MODEL`。Worker 与 API 使用同一数据目录。若已经在其他位置准备了 BGE，可通过 `HARNESS_EMBEDDING_CACHE` 指定缓存目录。
+
+```bash
+# 终端一
+.venv/bin/python -B -m harness.backend serve
+# 终端二
+.venv/bin/python -B -m harness.backend worker --qa-index
+```
+
+在 `/docs` 里调用问答接口，或者用本地测试账号、已入库的两个项目 ID 与同一问题运行三组对照。
+
+```bash
+.venv/bin/python -B -m harness.qa --email admin@example.com --mode all \
+  --project PROJECT_A_ID --project PROJECT_B_ID --question 'A 项目的上线时间是什么？'
+```
+
+CLI 中途出错时会打印已完成的结果，并在错误信息中标出失败的对照组。模型请求错误附模型调用阶段、HTTP 状态码或网络异常类型。官方 DeepSeek 的 Flash 和 V4 Pro 在这条结构化问答链路中使用非思考模式，暂态请求失败时最多重试一次。
+
+参考源码位于 `/media/data2/linsih/compose_ref/rag`。LangGraph 的条件路由用于问答编排，FastEmbed 加载中文 BGE，检索先收窄项目范围的设计参考 SurfSense。 [LangGraph 路由](https://docs.langchain.com/oss/python/langgraph/workflows-agents#routing) · [FastEmbed 模型清单](https://qdrant.github.io/fastembed/examples/Supported_Models/) · [SurfSense 检索设计](https://github.com/MODSetter/SurfSense/blob/5d9e1294f59d58e8f037072fff5501885380101c/docs/architecture/search.md)
+
+2026 年 11 月 28 日，使用 `deepseek-flash` 在两个模拟项目上完成首题真实联调。用户同时选择大促上线和售后培训，询问大促已确认的上线日期。原始轨迹可在本机 `.local/m2-live-78tkp_ca/harness.sqlite3` 按以下 ID 查阅。
+
+| 对照组 | 实际结果 | 运行 ID |
+| --- | --- | --- |
+| 直接问答 | 返回证据不足。 | `1f3f510cf9064b2caecafd09e70fce89` |
+| 基础 RAG | 两个项目的证据都进入上下文。答对大促日期 12 月 3 日，并额外提到售后培训日期 12 月 9 日。引用来自大促。 | `6d6d92bfc7074a8f9c5b30163ac09bdd` |
+| 完整 Harness | 将检索范围收窄到大促，模型上下文和引用均来自大促，答对 12 月 3 日。 | `62b934c7df2a49c9b1f9dd1538dc70da` |
+
+这次运行验证了指定问题的模型调用和项目取证。正式效果对比按 M4 的固定留出集执行。
 
 ## V1 后的演进验证
 
