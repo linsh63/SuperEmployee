@@ -9,6 +9,7 @@ from cachetools import TTLCache
 
 
 timings = ContextVar("request_timings", default=None)
+request_started_at = ContextVar("request_started_at", default=None)
 
 
 @contextmanager

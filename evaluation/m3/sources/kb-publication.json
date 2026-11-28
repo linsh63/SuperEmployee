@@ -1,0 +1,14 @@
+{
+  "project_id": "kb",
+  "decisions": [
+    {
+      "id": "kb-publication-r1",
+      "at": "2026-12-01T09:00:00+08:00",
+      "actor_id": "kb-owner",
+      "action": "owner_manual",
+      "version": "v2",
+      "effective_from": "2026-12-04T09:00:00+08:00",
+      "text": "Owner 已正式发布规则 OP-KB-21 v2。自 2026 年 12 月 4 日 09:00 生效。试点资料复核周期为 14 天。适用范围为知识库重构专项。"
+    }
+  ]
+}

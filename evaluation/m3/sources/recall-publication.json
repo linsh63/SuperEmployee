@@ -1,0 +1,14 @@
+{
+  "project_id": "recall",
+  "decisions": [
+    {
+      "id": "recall-publication-r1",
+      "at": "2026-12-01T09:00:00+08:00",
+      "actor_id": "recall-owner",
+      "action": "owner_manual",
+      "version": "v2",
+      "effective_from": "2026-12-03T09:00:00+08:00",
+      "text": "Owner 已正式发布规则 NM-GR-17 v2。自 2026 年 12 月 3 日 09:00 生效。召回转化归因观察窗口为 48 小时。适用范围为沉默用户召回优化。"
+    }
+  ]
+}

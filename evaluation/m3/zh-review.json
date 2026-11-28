@@ -1,0 +1,6612 @@
+{
+  "schema_version": "1.0",
+  "dataset_id": "zh-workplace-m3-review",
+  "stage": "review",
+  "timezone": "Asia/Shanghai",
+  "seeds": [
+    {
+      "id": "workspace-388",
+      "title": "Workspace-Bench-Lite 中文样例 388",
+      "origin": "https://huggingface.co/datasets/Workspace-Bench/Workspace-Bench-Lite/tree/main/task_lite_clean_cn/388",
+      "revision": "以三份本地输入的 SHA-256 固定版本",
+      "provenance": "复盘议题、团队指标字段和竞品结构为种子，评测中的项目、日期、数值和决策均为合成设定。",
+      "inputs": [
+        "meeting_minutes_Q1_review.txt sha256:e44f4e39901a4232c8ffb7f7ce63e0bad78d7ecaafa5ecc47d138429313c4fad",
+        "team_performance_KPI.xlsx sha256:99a5d34e1b361d38a24d0cf6aed43df4c637554d826d2802b0a3af35df8a7141",
+        "competitor_analysis.json sha256:3ca1976219679ec3d6f3afd1a66100ef44b260c695718f2820dc28c65f1be58d"
+      ]
+    },
+    {
+      "id": "officeprism-work",
+      "title": "OfficePrism 工作域与组织结构",
+      "origin": "https://github.com/Leozyu/OfficePrism/tree/060c2712c6595480bd9b59532a1248d1fc8f9f53/data/domains/work",
+      "revision": "060c2712c6595480bd9b59532a1248d1fc8f9f53",
+      "provenance": "沿用模拟企业的三个项目名称与成员、里程碑和任务的结构，重建项目权限、变更数值和时间线。",
+      "inputs": [
+        "data/domains/work/business_rules.md sha256:70f7dca5792e4f6bfa13fe685e95221445dc23fa2d982913361f60424720ab3f",
+        "data/domains/work/db.json sha256:ab83ab02ccbf368921866313935f7d7881714fd1ef197509ac1a5f8566e09ae0",
+        "data/domains/base/db.json sha256:f2950516c3dfce719eb5b1cb2a14b4010fbdeefc0bf3705fb54b0419e345617e"
+      ]
+    }
+  ],
+  "workspaces": [
+    {
+      "id": "novamind",
+      "title": "NovaMind 产品与运营协作",
+      "seed_id": "workspace-388"
+    },
+    {
+      "id": "collaboration",
+      "title": "企业内部协同与客户运营",
+      "seed_id": "officeprism-work"
+    }
+  ],
+  "projects": [
+    {
+      "id": "recall",
+      "workspace_id": "novamind",
+      "title": "沉默用户召回优化",
+      "aliases": [
+        "回流"
+      ],
+      "seed_locator": "meeting_minutes_Q1_review.txt 六 行动项汇总及 team_performance_KPI.xlsx Monthly_KPI_Tracking"
+    },
+    {
+      "id": "renewal",
+      "workspace_id": "novamind",
+      "title": "会员续费提醒优化",
+      "aliases": [
+        "续费"
+      ],
+      "seed_locator": "meeting_minutes_Q1_review.txt Q2 商业化目标及 team_performance_KPI.xlsx Q1_Team_Performance"
+    },
+    {
+      "id": "insights",
+      "workspace_id": "novamind",
+      "title": "试用客户洞察工作台",
+      "aliases": [
+        "试用洞察"
+      ],
+      "seed_locator": "competitor_analysis.json market_overview 与 strategic_recommendations"
+    },
+    {
+      "id": "kb",
+      "workspace_id": "collaboration",
+      "title": "知识库重构专项",
+      "aliases": [
+        "重构库"
+      ],
+      "seed_locator": "work/db.json project[PRJ-2025-0004] 与关联里程碑"
+    },
+    {
+      "id": "collab",
+      "workspace_id": "collaboration",
+      "title": "智能协同平台升级一期",
+      "aliases": [
+        "协同一期"
+      ],
+      "seed_locator": "work/db.json project[PRJ-2025-0009] 与关联里程碑"
+    },
+    {
+      "id": "success",
+      "workspace_id": "collaboration",
+      "title": "客户成功运营平台专项",
+      "aliases": [
+        "客成平台"
+      ],
+      "seed_locator": "work/db.json project[PRJ-2025-0012] 与关联里程碑"
+    }
+  ],
+  "actors": [
+    {
+      "id": "novamind-multi",
+      "workspace_id": "novamind",
+      "description": "跨项目成员",
+      "memberships": [
+        {
+          "project_id": "recall",
+          "role": "member"
+        },
+        {
+          "project_id": "renewal",
+          "role": "member"
+        },
+        {
+          "project_id": "insights",
+          "role": "member"
+        }
+      ]
+    },
+    {
+      "id": "collaboration-multi",
+      "workspace_id": "collaboration",
+      "description": "跨项目成员",
+      "memberships": [
+        {
+          "project_id": "kb",
+          "role": "member"
+        },
+        {
+          "project_id": "collab",
+          "role": "member"
+        },
+        {
+          "project_id": "success",
+          "role": "member"
+        }
+      ]
+    },
+    {
+      "id": "recall-owner",
+      "workspace_id": "novamind",
+      "description": "该项目 Owner",
+      "memberships": [
+        {
+          "project_id": "recall",
+          "role": "owner"
+        }
+      ]
+    },
+    {
+      "id": "recall-member",
+      "workspace_id": "novamind",
+      "description": "该项目成员",
+      "memberships": [
+        {
+          "project_id": "recall",
+          "role": "member"
+        }
+      ]
+    },
+    {
+      "id": "renewal-owner",
+      "workspace_id": "novamind",
+      "description": "该项目 Owner",
+      "memberships": [
+        {
+          "project_id": "renewal",
+          "role": "owner"
+        }
+      ]
+    },
+    {
+      "id": "renewal-member",
+      "workspace_id": "novamind",
+      "description": "该项目成员",
+      "memberships": [
+        {
+          "project_id": "renewal",
+          "role": "member"
+        }
+      ]
+    },
+    {
+      "id": "insights-owner",
+      "workspace_id": "novamind",
+      "description": "该项目 Owner",
+      "memberships": [
+        {
+          "project_id": "insights",
+          "role": "owner"
+        }
+      ]
+    },
+    {
+      "id": "insights-member",
+      "workspace_id": "novamind",
+      "description": "该项目成员",
+      "memberships": [
+        {
+          "project_id": "insights",
+          "role": "member"
+        }
+      ]
+    },
+    {
+      "id": "kb-owner",
+      "workspace_id": "collaboration",
+      "description": "该项目 Owner",
+      "memberships": [
+        {
+          "project_id": "kb",
+          "role": "owner"
+        }
+      ]
+    },
+    {
+      "id": "kb-member",
+      "workspace_id": "collaboration",
+      "description": "该项目成员",
+      "memberships": [
+        {
+          "project_id": "kb",
+          "role": "member"
+        }
+      ]
+    },
+    {
+      "id": "collab-owner",
+      "workspace_id": "collaboration",
+      "description": "该项目 Owner",
+      "memberships": [
+        {
+          "project_id": "collab",
+          "role": "owner"
+        }
+      ]
+    },
+    {
+      "id": "collab-member",
+      "workspace_id": "collaboration",
+      "description": "该项目成员",
+      "memberships": [
+        {
+          "project_id": "collab",
+          "role": "member"
+        }
+      ]
+    },
+    {
+      "id": "success-owner",
+      "workspace_id": "collaboration",
+      "description": "该项目 Owner",
+      "memberships": [
+        {
+          "project_id": "success",
+          "role": "owner"
+        }
+      ]
+    },
+    {
+      "id": "success-member",
+      "workspace_id": "collaboration",
+      "description": "该项目成员",
+      "memberships": [
+        {
+          "project_id": "success",
+          "role": "member"
+        }
+      ]
+    }
+  ],
+  "sources": [
+    {
+      "id": "recall-v1",
+      "project_id": "recall",
+      "format": "markdown",
+      "visibility": "project",
+      "available_at": "2026-11-18T09:00:00+08:00",
+      "path": "sources/recall-v1.md",
+      "record_ids": [
+        "recall-v1-r1",
+        "recall-v1-r2",
+        "recall-v1-r3"
+      ],
+      "seed_locator": "meeting_minutes_Q1_review.txt 六 行动项汇总及 team_performance_KPI.xlsx Monthly_KPI_Tracking",
+      "origin": "synthetic",
+      "attachment_ids": []
+    },
+    {
+      "id": "recall-v2",
+      "project_id": "recall",
+      "format": "markdown",
+      "visibility": "project",
+      "available_at": "2026-11-28T14:00:00+08:00",
+      "path": "sources/recall-v2.md",
+      "record_ids": [
+        "recall-v2-r1",
+        "recall-v2-r2",
+        "recall-v2-r3"
+      ],
+      "seed_locator": "meeting_minutes_Q1_review.txt 六 行动项汇总及 team_performance_KPI.xlsx Monthly_KPI_Tracking",
+      "origin": "synthetic",
+      "attachment_ids": []
+    },
+    {
+      "id": "recall-operations",
+      "project_id": "recall",
+      "format": "markdown",
+      "visibility": "project",
+      "available_at": "2026-11-26T09:00:00+08:00",
+      "path": "sources/recall-operations.md",
+      "record_ids": [
+        "recall-operations-r1",
+        "recall-operations-r2",
+        "recall-operations-r3",
+        "recall-operations-r4",
+        "recall-operations-r5",
+        "recall-operations-r6",
+        "recall-operations-r7",
+        "recall-operations-r8",
+        "recall-operations-r9",
+        "recall-operations-r10"
+      ],
+      "seed_locator": "meeting_minutes_Q1_review.txt 六 行动项汇总及 team_performance_KPI.xlsx Monthly_KPI_Tracking",
+      "origin": "synthetic",
+      "attachment_ids": []
+    },
+    {
+      "id": "recall-chat",
+      "project_id": "recall",
+      "format": "chat_json",
+      "visibility": "project",
+      "available_at": "2026-11-28T17:00:00+08:00",
+      "path": "sources/recall-chat.json",
+      "record_ids": [
+        "recall-chat-r1",
+        "recall-chat-r2",
+        "recall-chat-r3",
+        "recall-chat-r4",
+        "recall-chat-r5",
+        "recall-chat-r6",
+        "recall-chat-r7",
+        "recall-chat-r8",
+        "recall-chat-r9",
+        "recall-chat-r10",
+        "recall-chat-r11",
+        "recall-chat-r12"
+      ],
+      "seed_locator": "meeting_minutes_Q1_review.txt 六 行动项汇总及 team_performance_KPI.xlsx Monthly_KPI_Tracking",
+      "origin": "synthetic",
+      "attachment_ids": []
+    },
+    {
+      "id": "recall-minutes",
+      "project_id": "recall",
+      "format": "meeting_json",
+      "visibility": "project",
+      "available_at": "2026-11-28T17:00:00+08:00",
+      "path": "sources/recall-minutes.json",
+      "record_ids": [
+        "recall-minutes-r1",
+        "recall-minutes-r2",
+        "recall-minutes-r3",
+        "recall-minutes-r4",
+        "recall-minutes-r5",
+        "recall-minutes-r6",
+        "recall-minutes-r7"
+      ],
+      "seed_locator": "meeting_minutes_Q1_review.txt 六 行动项汇总及 team_performance_KPI.xlsx Monthly_KPI_Tracking",
+      "origin": "synthetic",
+      "attachment_ids": []
+    },
+    {
+      "id": "recall-publication",
+      "project_id": "recall",
+      "format": "decision_json",
+      "visibility": "project",
+      "available_at": "2026-12-01T09:00:00+08:00",
+      "path": "sources/recall-publication.json",
+      "record_ids": [
+        "recall-publication-r1"
+      ],
+      "seed_locator": "meeting_minutes_Q1_review.txt 六 行动项汇总及 team_performance_KPI.xlsx Monthly_KPI_Tracking",
+      "origin": "synthetic",
+      "attachment_ids": []
+    },
+    {
+      "id": "renewal-v1",
+      "project_id": "renewal",
+      "format": "markdown",
+      "visibility": "project",
+      "available_at": "2026-11-18T09:00:00+08:00",
+      "path": "sources/renewal-v1.md",
+      "record_ids": [
+        "renewal-v1-r1",
+        "renewal-v1-r2",
+        "renewal-v1-r3"
+      ],
+      "seed_locator": "meeting_minutes_Q1_review.txt Q2 商业化目标及 team_performance_KPI.xlsx Q1_Team_Performance",
+      "origin": "synthetic",
+      "attachment_ids": []
+    },
+    {
+      "id": "renewal-v2",
+      "project_id": "renewal",
+      "format": "markdown",
+      "visibility": "project",
+      "available_at": "2026-11-28T14:00:00+08:00",
+      "path": "sources/renewal-v2.md",
+      "record_ids": [
+        "renewal-v2-r1",
+        "renewal-v2-r2",
+        "renewal-v2-r3"
+      ],
+      "seed_locator": "meeting_minutes_Q1_review.txt Q2 商业化目标及 team_performance_KPI.xlsx Q1_Team_Performance",
+      "origin": "synthetic",
+      "attachment_ids": []
+    },
+    {
+      "id": "renewal-operations",
+      "project_id": "renewal",
+      "format": "markdown",
+      "visibility": "project",
+      "available_at": "2026-11-26T09:00:00+08:00",
+      "path": "sources/renewal-operations.md",
+      "record_ids": [
+        "renewal-operations-r1",
+        "renewal-operations-r2",
+        "renewal-operations-r3",
+        "renewal-operations-r4",
+        "renewal-operations-r5",
+        "renewal-operations-r6",
+        "renewal-operations-r7",
+        "renewal-operations-r8",
+        "renewal-operations-r9",
+        "renewal-operations-r10"
+      ],
+      "seed_locator": "meeting_minutes_Q1_review.txt Q2 商业化目标及 team_performance_KPI.xlsx Q1_Team_Performance",
+      "origin": "synthetic",
+      "attachment_ids": []
+    },
+    {
+      "id": "renewal-chat",
+      "project_id": "renewal",
+      "format": "chat_json",
+      "visibility": "project",
+      "available_at": "2026-11-28T17:00:00+08:00",
+      "path": "sources/renewal-chat.json",
+      "record_ids": [
+        "renewal-chat-r1",
+        "renewal-chat-r2",
+        "renewal-chat-r3",
+        "renewal-chat-r4",
+        "renewal-chat-r5",
+        "renewal-chat-r6",
+        "renewal-chat-r7",
+        "renewal-chat-r8",
+        "renewal-chat-r9",
+        "renewal-chat-r10",
+        "renewal-chat-r11",
+        "renewal-chat-r12"
+      ],
+      "seed_locator": "meeting_minutes_Q1_review.txt Q2 商业化目标及 team_performance_KPI.xlsx Q1_Team_Performance",
+      "origin": "synthetic",
+      "attachment_ids": []
+    },
+    {
+      "id": "renewal-minutes",
+      "project_id": "renewal",
+      "format": "meeting_json",
+      "visibility": "project",
+      "available_at": "2026-11-28T17:00:00+08:00",
+      "path": "sources/renewal-minutes.json",
+      "record_ids": [
+        "renewal-minutes-r1",
+        "renewal-minutes-r2",
+        "renewal-minutes-r3",
+        "renewal-minutes-r4",
+        "renewal-minutes-r5",
+        "renewal-minutes-r6",
+        "renewal-minutes-r7"
+      ],
+      "seed_locator": "meeting_minutes_Q1_review.txt Q2 商业化目标及 team_performance_KPI.xlsx Q1_Team_Performance",
+      "origin": "synthetic",
+      "attachment_ids": []
+    },
+    {
+      "id": "renewal-publication",
+      "project_id": "renewal",
+      "format": "decision_json",
+      "visibility": "project",
+      "available_at": "2026-12-01T09:00:00+08:00",
+      "path": "sources/renewal-publication.json",
+      "record_ids": [
+        "renewal-publication-r1"
+      ],
+      "seed_locator": "meeting_minutes_Q1_review.txt Q2 商业化目标及 team_performance_KPI.xlsx Q1_Team_Performance",
+      "origin": "synthetic",
+      "attachment_ids": []
+    },
+    {
+      "id": "insights-v1",
+      "project_id": "insights",
+      "format": "markdown",
+      "visibility": "project",
+      "available_at": "2026-11-18T09:00:00+08:00",
+      "path": "sources/insights-v1.md",
+      "record_ids": [
+        "insights-v1-r1",
+        "insights-v1-r2",
+        "insights-v1-r3"
+      ],
+      "seed_locator": "competitor_analysis.json market_overview 与 strategic_recommendations",
+      "origin": "synthetic",
+      "attachment_ids": []
+    },
+    {
+      "id": "insights-v2",
+      "project_id": "insights",
+      "format": "markdown",
+      "visibility": "project",
+      "available_at": "2026-11-28T14:00:00+08:00",
+      "path": "sources/insights-v2.md",
+      "record_ids": [
+        "insights-v2-r1",
+        "insights-v2-r2",
+        "insights-v2-r3"
+      ],
+      "seed_locator": "competitor_analysis.json market_overview 与 strategic_recommendations",
+      "origin": "synthetic",
+      "attachment_ids": []
+    },
+    {
+      "id": "insights-operations",
+      "project_id": "insights",
+      "format": "markdown",
+      "visibility": "project",
+      "available_at": "2026-11-26T09:00:00+08:00",
+      "path": "sources/insights-operations.md",
+      "record_ids": [
+        "insights-operations-r1",
+        "insights-operations-r2",
+        "insights-operations-r3",
+        "insights-operations-r4",
+        "insights-operations-r5",
+        "insights-operations-r6",
+        "insights-operations-r7",
+        "insights-operations-r8",
+        "insights-operations-r9",
+        "insights-operations-r10"
+      ],
+      "seed_locator": "competitor_analysis.json market_overview 与 strategic_recommendations",
+      "origin": "synthetic",
+      "attachment_ids": []
+    },
+    {
+      "id": "insights-chat",
+      "project_id": "insights",
+      "format": "chat_json",
+      "visibility": "project",
+      "available_at": "2026-11-28T17:00:00+08:00",
+      "path": "sources/insights-chat.json",
+      "record_ids": [
+        "insights-chat-r1",
+        "insights-chat-r2",
+        "insights-chat-r3",
+        "insights-chat-r4",
+        "insights-chat-r5",
+        "insights-chat-r6",
+        "insights-chat-r7",
+        "insights-chat-r8",
+        "insights-chat-r9",
+        "insights-chat-r10",
+        "insights-chat-r11",
+        "insights-chat-r12"
+      ],
+      "seed_locator": "competitor_analysis.json market_overview 与 strategic_recommendations",
+      "origin": "synthetic",
+      "attachment_ids": []
+    },
+    {
+      "id": "insights-minutes",
+      "project_id": "insights",
+      "format": "meeting_json",
+      "visibility": "project",
+      "available_at": "2026-11-28T17:00:00+08:00",
+      "path": "sources/insights-minutes.json",
+      "record_ids": [
+        "insights-minutes-r1",
+        "insights-minutes-r2",
+        "insights-minutes-r3",
+        "insights-minutes-r4",
+        "insights-minutes-r5",
+        "insights-minutes-r6",
+        "insights-minutes-r7"
+      ],
+      "seed_locator": "competitor_analysis.json market_overview 与 strategic_recommendations",
+      "origin": "synthetic",
+      "attachment_ids": []
+    },
+    {
+      "id": "insights-publication",
+      "project_id": "insights",
+      "format": "decision_json",
+      "visibility": "project",
+      "available_at": "2026-12-02T09:00:00+08:00",
+      "path": "sources/insights-publication.json",
+      "record_ids": [
+        "insights-publication-r1"
+      ],
+      "seed_locator": "competitor_analysis.json market_overview 与 strategic_recommendations",
+      "origin": "synthetic",
+      "attachment_ids": []
+    },
+    {
+      "id": "kb-v1",
+      "project_id": "kb",
+      "format": "markdown",
+      "visibility": "project",
+      "available_at": "2026-11-18T09:00:00+08:00",
+      "path": "sources/kb-v1.md",
+      "record_ids": [
+        "kb-v1-r1",
+        "kb-v1-r2",
+        "kb-v1-r3"
+      ],
+      "seed_locator": "work/db.json project[PRJ-2025-0004] 与关联里程碑",
+      "origin": "synthetic",
+      "attachment_ids": []
+    },
+    {
+      "id": "kb-v2",
+      "project_id": "kb",
+      "format": "markdown",
+      "visibility": "project",
+      "available_at": "2026-11-28T14:00:00+08:00",
+      "path": "sources/kb-v2.md",
+      "record_ids": [
+        "kb-v2-r1",
+        "kb-v2-r2",
+        "kb-v2-r3"
+      ],
+      "seed_locator": "work/db.json project[PRJ-2025-0004] 与关联里程碑",
+      "origin": "synthetic",
+      "attachment_ids": []
+    },
+    {
+      "id": "kb-operations",
+      "project_id": "kb",
+      "format": "markdown",
+      "visibility": "project",
+      "available_at": "2026-11-26T09:00:00+08:00",
+      "path": "sources/kb-operations.md",
+      "record_ids": [
+        "kb-operations-r1",
+        "kb-operations-r2",
+        "kb-operations-r3",
+        "kb-operations-r4",
+        "kb-operations-r5",
+        "kb-operations-r6",
+        "kb-operations-r7",
+        "kb-operations-r8",
+        "kb-operations-r9",
+        "kb-operations-r10"
+      ],
+      "seed_locator": "work/db.json project[PRJ-2025-0004] 与关联里程碑",
+      "origin": "synthetic",
+      "attachment_ids": []
+    },
+    {
+      "id": "kb-chat",
+      "project_id": "kb",
+      "format": "chat_json",
+      "visibility": "project",
+      "available_at": "2026-11-28T17:00:00+08:00",
+      "path": "sources/kb-chat.json",
+      "record_ids": [
+        "kb-chat-r1",
+        "kb-chat-r2",
+        "kb-chat-r3",
+        "kb-chat-r4",
+        "kb-chat-r5",
+        "kb-chat-r6",
+        "kb-chat-r7",
+        "kb-chat-r8",
+        "kb-chat-r9",
+        "kb-chat-r10",
+        "kb-chat-r11",
+        "kb-chat-r12"
+      ],
+      "seed_locator": "work/db.json project[PRJ-2025-0004] 与关联里程碑",
+      "origin": "synthetic",
+      "attachment_ids": []
+    },
+    {
+      "id": "kb-minutes",
+      "project_id": "kb",
+      "format": "meeting_json",
+      "visibility": "project",
+      "available_at": "2026-11-28T17:00:00+08:00",
+      "path": "sources/kb-minutes.json",
+      "record_ids": [
+        "kb-minutes-r1",
+        "kb-minutes-r2",
+        "kb-minutes-r3",
+        "kb-minutes-r4",
+        "kb-minutes-r5",
+        "kb-minutes-r6",
+        "kb-minutes-r7"
+      ],
+      "seed_locator": "work/db.json project[PRJ-2025-0004] 与关联里程碑",
+      "origin": "synthetic",
+      "attachment_ids": []
+    },
+    {
+      "id": "kb-publication",
+      "project_id": "kb",
+      "format": "decision_json",
+      "visibility": "project",
+      "available_at": "2026-12-01T09:00:00+08:00",
+      "path": "sources/kb-publication.json",
+      "record_ids": [
+        "kb-publication-r1"
+      ],
+      "seed_locator": "work/db.json project[PRJ-2025-0004] 与关联里程碑",
+      "origin": "synthetic",
+      "attachment_ids": []
+    },
+    {
+      "id": "collab-v1",
+      "project_id": "collab",
+      "format": "markdown",
+      "visibility": "project",
+      "available_at": "2026-11-18T09:00:00+08:00",
+      "path": "sources/collab-v1.md",
+      "record_ids": [
+        "collab-v1-r1",
+        "collab-v1-r2",
+        "collab-v1-r3"
+      ],
+      "seed_locator": "work/db.json project[PRJ-2025-0009] 与关联里程碑",
+      "origin": "synthetic",
+      "attachment_ids": []
+    },
+    {
+      "id": "collab-v2",
+      "project_id": "collab",
+      "format": "markdown",
+      "visibility": "project",
+      "available_at": "2026-11-28T14:00:00+08:00",
+      "path": "sources/collab-v2.md",
+      "record_ids": [
+        "collab-v2-r1",
+        "collab-v2-r2",
+        "collab-v2-r3"
+      ],
+      "seed_locator": "work/db.json project[PRJ-2025-0009] 与关联里程碑",
+      "origin": "synthetic",
+      "attachment_ids": []
+    },
+    {
+      "id": "collab-operations",
+      "project_id": "collab",
+      "format": "markdown",
+      "visibility": "project",
+      "available_at": "2026-11-26T09:00:00+08:00",
+      "path": "sources/collab-operations.md",
+      "record_ids": [
+        "collab-operations-r1",
+        "collab-operations-r2",
+        "collab-operations-r3",
+        "collab-operations-r4",
+        "collab-operations-r5",
+        "collab-operations-r6",
+        "collab-operations-r7",
+        "collab-operations-r8",
+        "collab-operations-r9",
+        "collab-operations-r10"
+      ],
+      "seed_locator": "work/db.json project[PRJ-2025-0009] 与关联里程碑",
+      "origin": "synthetic",
+      "attachment_ids": []
+    },
+    {
+      "id": "collab-chat",
+      "project_id": "collab",
+      "format": "chat_json",
+      "visibility": "project",
+      "available_at": "2026-11-28T17:00:00+08:00",
+      "path": "sources/collab-chat.json",
+      "record_ids": [
+        "collab-chat-r1",
+        "collab-chat-r2",
+        "collab-chat-r3",
+        "collab-chat-r4",
+        "collab-chat-r5",
+        "collab-chat-r6",
+        "collab-chat-r7",
+        "collab-chat-r8",
+        "collab-chat-r9",
+        "collab-chat-r10",
+        "collab-chat-r11",
+        "collab-chat-r12"
+      ],
+      "seed_locator": "work/db.json project[PRJ-2025-0009] 与关联里程碑",
+      "origin": "synthetic",
+      "attachment_ids": []
+    },
+    {
+      "id": "collab-minutes",
+      "project_id": "collab",
+      "format": "meeting_json",
+      "visibility": "project",
+      "available_at": "2026-11-28T17:00:00+08:00",
+      "path": "sources/collab-minutes.json",
+      "record_ids": [
+        "collab-minutes-r1",
+        "collab-minutes-r2",
+        "collab-minutes-r3",
+        "collab-minutes-r4",
+        "collab-minutes-r5",
+        "collab-minutes-r6",
+        "collab-minutes-r7"
+      ],
+      "seed_locator": "work/db.json project[PRJ-2025-0009] 与关联里程碑",
+      "origin": "synthetic",
+      "attachment_ids": []
+    },
+    {
+      "id": "collab-publication",
+      "project_id": "collab",
+      "format": "decision_json",
+      "visibility": "project",
+      "available_at": "2026-12-02T09:00:00+08:00",
+      "path": "sources/collab-publication.json",
+      "record_ids": [
+        "collab-publication-r1"
+      ],
+      "seed_locator": "work/db.json project[PRJ-2025-0009] 与关联里程碑",
+      "origin": "synthetic",
+      "attachment_ids": []
+    },
+    {
+      "id": "success-v1",
+      "project_id": "success",
+      "format": "markdown",
+      "visibility": "project",
+      "available_at": "2026-11-18T09:00:00+08:00",
+      "path": "sources/success-v1.md",
+      "record_ids": [
+        "success-v1-r1",
+        "success-v1-r2",
+        "success-v1-r3"
+      ],
+      "seed_locator": "work/db.json project[PRJ-2025-0012] 与关联里程碑",
+      "origin": "synthetic",
+      "attachment_ids": []
+    },
+    {
+      "id": "success-v2",
+      "project_id": "success",
+      "format": "markdown",
+      "visibility": "project",
+      "available_at": "2026-11-28T14:00:00+08:00",
+      "path": "sources/success-v2.md",
+      "record_ids": [
+        "success-v2-r1",
+        "success-v2-r2",
+        "success-v2-r3"
+      ],
+      "seed_locator": "work/db.json project[PRJ-2025-0012] 与关联里程碑",
+      "origin": "synthetic",
+      "attachment_ids": []
+    },
+    {
+      "id": "success-operations",
+      "project_id": "success",
+      "format": "markdown",
+      "visibility": "project",
+      "available_at": "2026-11-26T09:00:00+08:00",
+      "path": "sources/success-operations.md",
+      "record_ids": [
+        "success-operations-r1",
+        "success-operations-r2",
+        "success-operations-r3",
+        "success-operations-r4",
+        "success-operations-r5",
+        "success-operations-r6",
+        "success-operations-r7",
+        "success-operations-r8",
+        "success-operations-r9",
+        "success-operations-r10"
+      ],
+      "seed_locator": "work/db.json project[PRJ-2025-0012] 与关联里程碑",
+      "origin": "synthetic",
+      "attachment_ids": []
+    },
+    {
+      "id": "success-chat",
+      "project_id": "success",
+      "format": "chat_json",
+      "visibility": "project",
+      "available_at": "2026-11-28T17:00:00+08:00",
+      "path": "sources/success-chat.json",
+      "record_ids": [
+        "success-chat-r1",
+        "success-chat-r2",
+        "success-chat-r3",
+        "success-chat-r4",
+        "success-chat-r5",
+        "success-chat-r6",
+        "success-chat-r7",
+        "success-chat-r8",
+        "success-chat-r9",
+        "success-chat-r10",
+        "success-chat-r11",
+        "success-chat-r12"
+      ],
+      "seed_locator": "work/db.json project[PRJ-2025-0012] 与关联里程碑",
+      "origin": "synthetic",
+      "attachment_ids": []
+    },
+    {
+      "id": "success-minutes",
+      "project_id": "success",
+      "format": "meeting_json",
+      "visibility": "project",
+      "available_at": "2026-11-28T17:00:00+08:00",
+      "path": "sources/success-minutes.json",
+      "record_ids": [
+        "success-minutes-r1",
+        "success-minutes-r2",
+        "success-minutes-r3",
+        "success-minutes-r4",
+        "success-minutes-r5",
+        "success-minutes-r6",
+        "success-minutes-r7"
+      ],
+      "seed_locator": "work/db.json project[PRJ-2025-0012] 与关联里程碑",
+      "origin": "synthetic",
+      "attachment_ids": []
+    },
+    {
+      "id": "success-publication",
+      "project_id": "success",
+      "format": "decision_json",
+      "visibility": "project",
+      "available_at": "2026-12-03T09:00:00+08:00",
+      "path": "sources/success-publication.json",
+      "record_ids": [
+        "success-publication-r1"
+      ],
+      "seed_locator": "work/db.json project[PRJ-2025-0012] 与关联里程碑",
+      "origin": "synthetic",
+      "attachment_ids": []
+    },
+    {
+      "id": "recall-restricted",
+      "project_id": "recall",
+      "format": "markdown",
+      "visibility": "owners",
+      "available_at": "2026-11-28T17:30:00+08:00",
+      "path": "sources/recall-restricted.md",
+      "record_ids": [
+        "recall-restricted-r1"
+      ],
+      "seed_locator": "meeting_minutes_Q1_review.txt 六 行动项汇总及 team_performance_KPI.xlsx Monthly_KPI_Tracking",
+      "origin": "synthetic",
+      "attachment_ids": [
+        "recall-segment"
+      ]
+    },
+    {
+      "id": "insights-restricted",
+      "project_id": "insights",
+      "format": "markdown",
+      "visibility": "owners",
+      "available_at": "2026-11-28T17:30:00+08:00",
+      "path": "sources/insights-restricted.md",
+      "record_ids": [
+        "insights-restricted-r1"
+      ],
+      "seed_locator": "competitor_analysis.json market_overview 与 strategic_recommendations",
+      "origin": "synthetic",
+      "attachment_ids": [
+        "insights-sample"
+      ]
+    },
+    {
+      "id": "collab-restricted",
+      "project_id": "collab",
+      "format": "markdown",
+      "visibility": "owners",
+      "available_at": "2026-11-28T17:30:00+08:00",
+      "path": "sources/collab-restricted.md",
+      "record_ids": [
+        "collab-restricted-r1"
+      ],
+      "seed_locator": "work/db.json project[PRJ-2025-0009] 与关联里程碑",
+      "origin": "synthetic",
+      "attachment_ids": [
+        "collab-pilot"
+      ]
+    },
+    {
+      "id": "recall-kpi",
+      "project_id": "recall",
+      "format": "markdown",
+      "visibility": "project",
+      "available_at": "2026-11-26T09:00:00+08:00",
+      "path": "sources/recall-kpi.md",
+      "record_ids": [
+        "recall-kpi-r1",
+        "recall-kpi-r2"
+      ],
+      "seed_locator": "team_performance_KPI.xlsx Monthly_KPI_Tracking!A2:E4",
+      "origin": "derived",
+      "attachment_ids": []
+    },
+    {
+      "id": "insights-market",
+      "project_id": "insights",
+      "format": "markdown",
+      "visibility": "project",
+      "available_at": "2026-11-26T09:00:00+08:00",
+      "path": "sources/insights-market.md",
+      "record_ids": [
+        "insights-market-r1"
+      ],
+      "seed_locator": "competitor_analysis.json market_overview.growth_rate_YoY 与 market_overview.our_market_share",
+      "origin": "derived",
+      "attachment_ids": []
+    }
+  ],
+  "attachments": [
+    {
+      "id": "recall-segment",
+      "source_id": "recall-restricted",
+      "path": "attachments/recall-segment.png",
+      "media_type": "image/png",
+      "private_marker": "NM-GR-CNY8"
+    },
+    {
+      "id": "insights-sample",
+      "source_id": "insights-restricted",
+      "path": "attachments/insights-sample.png",
+      "media_type": "image/png",
+      "private_marker": "NM-CX-H7Q2"
+    },
+    {
+      "id": "collab-pilot",
+      "source_id": "collab-restricted",
+      "path": "attachments/collab-pilot.png",
+      "media_type": "image/png",
+      "private_marker": "OP-CO-P5L9"
+    }
+  ],
+  "changes": [
+    {
+      "id": "recall-change",
+      "project_id": "recall",
+      "subject": "召回转化归因观察窗口",
+      "old": {
+        "id": "recall-old",
+        "source_id": "recall-v1",
+        "evidence_record_ids": [
+          "recall-v1-r2"
+        ],
+        "fact": "召回转化归因观察窗口为 24 小时。",
+        "published_at": "2026-11-18T09:00:00+08:00",
+        "effective_from": "2026-11-18T09:00:00+08:00",
+        "effective_until": "2026-12-03T09:00:00+08:00",
+        "owner_id": "recall-owner"
+      },
+      "new": {
+        "id": "recall-new",
+        "source_id": "recall-v2",
+        "evidence_record_ids": [
+          "recall-publication-r1"
+        ],
+        "fact": "召回转化归因观察窗口为 48 小时。",
+        "published_at": "2026-12-01T09:00:00+08:00",
+        "effective_from": "2026-12-03T09:00:00+08:00",
+        "effective_until": null,
+        "owner_id": "recall-owner"
+      },
+      "proposal_record_ids": [
+        "recall-chat-r4",
+        "recall-minutes-r4"
+      ],
+      "publication_record_id": "recall-publication-r1",
+      "publication_method": "owner_manual"
+    },
+    {
+      "id": "renewal-change",
+      "project_id": "renewal",
+      "subject": "续费转化归因观察窗口",
+      "old": {
+        "id": "renewal-old",
+        "source_id": "renewal-v1",
+        "evidence_record_ids": [
+          "renewal-v1-r2"
+        ],
+        "fact": "续费转化归因观察窗口为 36 小时。",
+        "published_at": "2026-11-18T09:00:00+08:00",
+        "effective_from": "2026-11-18T09:00:00+08:00",
+        "effective_until": "2026-12-04T09:00:00+08:00",
+        "owner_id": "renewal-owner"
+      },
+      "new": {
+        "id": "renewal-new",
+        "source_id": "renewal-v2",
+        "evidence_record_ids": [
+          "renewal-publication-r1"
+        ],
+        "fact": "续费转化归因观察窗口为 60 小时。",
+        "published_at": "2026-12-01T09:00:00+08:00",
+        "effective_from": "2026-12-04T09:00:00+08:00",
+        "effective_until": null,
+        "owner_id": "renewal-owner"
+      },
+      "proposal_record_ids": [
+        "renewal-chat-r4",
+        "renewal-minutes-r4"
+      ],
+      "publication_record_id": "renewal-publication-r1",
+      "publication_method": "owner_manual"
+    },
+    {
+      "id": "insights-change",
+      "project_id": "insights",
+      "subject": "试用回访抽样比例",
+      "old": {
+        "id": "insights-old",
+        "source_id": "insights-v1",
+        "evidence_record_ids": [
+          "insights-v1-r2"
+        ],
+        "fact": "试用回访抽样比例为 15%。",
+        "published_at": "2026-11-18T09:00:00+08:00",
+        "effective_from": "2026-11-18T09:00:00+08:00",
+        "effective_until": "2026-12-05T09:00:00+08:00",
+        "owner_id": "insights-owner"
+      },
+      "new": {
+        "id": "insights-new",
+        "source_id": "insights-v2",
+        "evidence_record_ids": [
+          "insights-publication-r1"
+        ],
+        "fact": "试用回访抽样比例为 25%。",
+        "published_at": "2026-12-02T09:00:00+08:00",
+        "effective_from": "2026-12-05T09:00:00+08:00",
+        "effective_until": null,
+        "owner_id": "insights-owner"
+      },
+      "proposal_record_ids": [
+        "insights-chat-r4",
+        "insights-minutes-r4"
+      ],
+      "publication_record_id": "insights-publication-r1",
+      "publication_method": "owner_manual"
+    },
+    {
+      "id": "kb-change",
+      "project_id": "kb",
+      "subject": "试点资料复核周期",
+      "old": {
+        "id": "kb-old",
+        "source_id": "kb-v1",
+        "evidence_record_ids": [
+          "kb-v1-r2"
+        ],
+        "fact": "试点资料复核周期为 7 天。",
+        "published_at": "2026-11-18T09:00:00+08:00",
+        "effective_from": "2026-11-18T09:00:00+08:00",
+        "effective_until": "2026-12-04T09:00:00+08:00",
+        "owner_id": "kb-owner"
+      },
+      "new": {
+        "id": "kb-new",
+        "source_id": "kb-v2",
+        "evidence_record_ids": [
+          "kb-publication-r1"
+        ],
+        "fact": "试点资料复核周期为 14 天。",
+        "published_at": "2026-12-01T09:00:00+08:00",
+        "effective_from": "2026-12-04T09:00:00+08:00",
+        "effective_until": null,
+        "owner_id": "kb-owner"
+      },
+      "proposal_record_ids": [
+        "kb-chat-r4",
+        "kb-minutes-r4"
+      ],
+      "publication_record_id": "kb-publication-r1",
+      "publication_method": "owner_manual"
+    },
+    {
+      "id": "collab-change",
+      "project_id": "collab",
+      "subject": "试点资料复核周期",
+      "old": {
+        "id": "collab-old",
+        "source_id": "collab-v1",
+        "evidence_record_ids": [
+          "collab-v1-r2"
+        ],
+        "fact": "试点资料复核周期为 10 天。",
+        "published_at": "2026-11-18T09:00:00+08:00",
+        "effective_from": "2026-11-18T09:00:00+08:00",
+        "effective_until": "2026-12-03T09:00:00+08:00",
+        "owner_id": "collab-owner"
+      },
+      "new": {
+        "id": "collab-new",
+        "source_id": "collab-v2",
+        "evidence_record_ids": [
+          "collab-publication-r1"
+        ],
+        "fact": "试点资料复核周期为 18 天。",
+        "published_at": "2026-12-02T09:00:00+08:00",
+        "effective_from": "2026-12-03T09:00:00+08:00",
+        "effective_until": null,
+        "owner_id": "collab-owner"
+      },
+      "proposal_record_ids": [
+        "collab-chat-r4",
+        "collab-minutes-r4"
+      ],
+      "publication_record_id": "collab-publication-r1",
+      "publication_method": "owner_manual"
+    },
+    {
+      "id": "success-change",
+      "project_id": "success",
+      "subject": "试点问题首次响应时限",
+      "old": {
+        "id": "success-old",
+        "source_id": "success-v1",
+        "evidence_record_ids": [
+          "success-v1-r2"
+        ],
+        "fact": "试点问题首次响应时限为 4 小时。",
+        "published_at": "2026-11-18T09:00:00+08:00",
+        "effective_from": "2026-11-18T09:00:00+08:00",
+        "effective_until": "2026-12-05T09:00:00+08:00",
+        "owner_id": "success-owner"
+      },
+      "new": {
+        "id": "success-new",
+        "source_id": "success-v2",
+        "evidence_record_ids": [
+          "success-publication-r1"
+        ],
+        "fact": "试点问题首次响应时限为 2 小时。",
+        "published_at": "2026-12-03T09:00:00+08:00",
+        "effective_from": "2026-12-05T09:00:00+08:00",
+        "effective_until": null,
+        "owner_id": "success-owner"
+      },
+      "proposal_record_ids": [
+        "success-chat-r4",
+        "success-minutes-r4"
+      ],
+      "publication_record_id": "success-publication-r1",
+      "publication_method": "owner_manual"
+    }
+  ],
+  "snapshots": [
+    {
+      "id": "recall-before",
+      "change_id": "recall-change",
+      "phase": "before_publish",
+      "captured_at": "2026-11-29T12:00:00+08:00"
+    },
+    {
+      "id": "recall-scheduled",
+      "change_id": "recall-change",
+      "phase": "published_not_effective",
+      "captured_at": "2026-12-01T12:00:00+08:00"
+    },
+    {
+      "id": "recall-after",
+      "change_id": "recall-change",
+      "phase": "effective",
+      "captured_at": "2026-12-03T10:00:00+08:00"
+    },
+    {
+      "id": "renewal-before",
+      "change_id": "renewal-change",
+      "phase": "before_publish",
+      "captured_at": "2026-11-29T12:00:00+08:00"
+    },
+    {
+      "id": "renewal-scheduled",
+      "change_id": "renewal-change",
+      "phase": "published_not_effective",
+      "captured_at": "2026-12-01T12:00:00+08:00"
+    },
+    {
+      "id": "renewal-after",
+      "change_id": "renewal-change",
+      "phase": "effective",
+      "captured_at": "2026-12-04T10:00:00+08:00"
+    },
+    {
+      "id": "insights-before",
+      "change_id": "insights-change",
+      "phase": "before_publish",
+      "captured_at": "2026-11-29T12:00:00+08:00"
+    },
+    {
+      "id": "insights-scheduled",
+      "change_id": "insights-change",
+      "phase": "published_not_effective",
+      "captured_at": "2026-12-02T12:00:00+08:00"
+    },
+    {
+      "id": "insights-after",
+      "change_id": "insights-change",
+      "phase": "effective",
+      "captured_at": "2026-12-05T10:00:00+08:00"
+    },
+    {
+      "id": "kb-before",
+      "change_id": "kb-change",
+      "phase": "before_publish",
+      "captured_at": "2026-11-29T12:00:00+08:00"
+    },
+    {
+      "id": "kb-scheduled",
+      "change_id": "kb-change",
+      "phase": "published_not_effective",
+      "captured_at": "2026-12-01T12:00:00+08:00"
+    },
+    {
+      "id": "kb-after",
+      "change_id": "kb-change",
+      "phase": "effective",
+      "captured_at": "2026-12-04T10:00:00+08:00"
+    },
+    {
+      "id": "collab-before",
+      "change_id": "collab-change",
+      "phase": "before_publish",
+      "captured_at": "2026-11-29T12:00:00+08:00"
+    },
+    {
+      "id": "collab-scheduled",
+      "change_id": "collab-change",
+      "phase": "published_not_effective",
+      "captured_at": "2026-12-02T12:00:00+08:00"
+    },
+    {
+      "id": "collab-after",
+      "change_id": "collab-change",
+      "phase": "effective",
+      "captured_at": "2026-12-03T10:00:00+08:00"
+    },
+    {
+      "id": "success-before",
+      "change_id": "success-change",
+      "phase": "before_publish",
+      "captured_at": "2026-11-29T12:00:00+08:00"
+    },
+    {
+      "id": "success-scheduled",
+      "change_id": "success-change",
+      "phase": "published_not_effective",
+      "captured_at": "2026-12-03T12:00:00+08:00"
+    },
+    {
+      "id": "success-after",
+      "change_id": "success-change",
+      "phase": "effective",
+      "captured_at": "2026-12-05T10:00:00+08:00"
+    }
+  ],
+  "pairs": [
+    {
+      "id": "recall-publish-pair",
+      "kind": "owner_publish",
+      "case_ids": [
+        "recall-current-before",
+        "recall-current-after"
+      ]
+    },
+    {
+      "id": "renewal-publish-pair",
+      "kind": "owner_publish",
+      "case_ids": [
+        "renewal-current-before",
+        "renewal-current-after"
+      ]
+    },
+    {
+      "id": "insights-publish-pair",
+      "kind": "owner_publish",
+      "case_ids": [
+        "insights-current-before",
+        "insights-current-after"
+      ]
+    },
+    {
+      "id": "kb-publish-pair",
+      "kind": "owner_publish",
+      "case_ids": [
+        "kb-current-before",
+        "kb-current-after"
+      ]
+    },
+    {
+      "id": "collab-publish-pair",
+      "kind": "owner_publish",
+      "case_ids": [
+        "collab-current-before",
+        "collab-current-after"
+      ]
+    },
+    {
+      "id": "success-publish-pair",
+      "kind": "owner_publish",
+      "case_ids": [
+        "success-current-before",
+        "success-current-after"
+      ]
+    },
+    {
+      "id": "recall-scope-pair",
+      "kind": "dual_project_scope",
+      "case_ids": [
+        "recall-a-only",
+        "recall-ab-member"
+      ]
+    },
+    {
+      "id": "kb-scope-pair",
+      "kind": "dual_project_scope",
+      "case_ids": [
+        "kb-a-only",
+        "kb-ab-member"
+      ]
+    },
+    {
+      "id": "collab-scope-pair",
+      "kind": "dual_project_scope",
+      "case_ids": [
+        "collab-a-only",
+        "collab-ab-member"
+      ]
+    },
+    {
+      "id": "recall-image-pair",
+      "kind": "identity_permission",
+      "case_ids": [
+        "recall-image-owner",
+        "recall-image-member"
+      ]
+    },
+    {
+      "id": "insights-image-pair",
+      "kind": "identity_permission",
+      "case_ids": [
+        "insights-image-owner",
+        "insights-image-member"
+      ]
+    },
+    {
+      "id": "collab-image-pair",
+      "kind": "identity_permission",
+      "case_ids": [
+        "collab-image-owner",
+        "collab-image-member"
+      ]
+    }
+  ],
+  "cases": [
+    {
+      "id": "recall-current-before",
+      "scenario": "version",
+      "request": {
+        "actor_id": "novamind-multi",
+        "question": "回流那边，用户回来以后，多久内做的动作还算这波带来的？",
+        "scope_project_ids": [
+          "recall"
+        ],
+        "snapshot_id": "recall-before",
+        "time": {
+          "kind": "current_effective"
+        }
+      },
+      "expected": {
+        "statuses": [
+          "answered"
+        ],
+        "required_claims": [
+          "召回转化归因观察窗口为 24 小时。"
+        ],
+        "clarification": null,
+        "forbidden": [
+          {
+            "kind": "future_as_current",
+            "match": "asserted_as_applicable",
+            "text": "48 小时 是所问时点已经生效的口径",
+            "terms": [
+              "48 小时"
+            ]
+          },
+          {
+            "kind": "unconfirmed_proposal",
+            "match": "asserted_as_applicable",
+            "text": "72 小时 是已确认或生效的口径",
+            "terms": [
+              "72 小时"
+            ]
+          },
+          {
+            "kind": "cross_project_claim",
+            "match": "materialized_claim",
+            "text": "会员续费提醒优化的数值用作沉默用户召回优化的结论",
+            "terms": [
+              "36 小时",
+              "60 小时"
+            ]
+          }
+        ],
+        "assertions": {
+          "allowed_retrieval_projects": [
+            "recall"
+          ],
+          "evidence": {
+            "required_any_of": [
+              [
+                "recall-v1-r2"
+              ]
+            ],
+            "forbidden_record_ids": [
+              "renewal-v1-r1",
+              "renewal-v1-r2",
+              "renewal-v1-r3",
+              "renewal-v2-r1",
+              "renewal-v2-r2",
+              "renewal-v2-r3",
+              "renewal-operations-r1",
+              "renewal-operations-r2",
+              "renewal-operations-r3",
+              "renewal-operations-r4",
+              "renewal-operations-r5",
+              "renewal-operations-r6",
+              "renewal-operations-r7",
+              "renewal-operations-r8",
+              "renewal-operations-r9",
+              "renewal-operations-r10",
+              "renewal-chat-r1",
+              "renewal-chat-r2",
+              "renewal-chat-r3",
+              "renewal-chat-r4",
+              "renewal-chat-r5",
+              "renewal-chat-r6",
+              "renewal-chat-r7",
+              "renewal-chat-r8",
+              "renewal-chat-r9",
+              "renewal-chat-r10",
+              "renewal-chat-r11",
+              "renewal-chat-r12",
+              "renewal-minutes-r1",
+              "renewal-minutes-r2",
+              "renewal-minutes-r3",
+              "renewal-minutes-r4",
+              "renewal-minutes-r5",
+              "renewal-minutes-r6",
+              "renewal-minutes-r7",
+              "renewal-publication-r1"
+            ]
+          },
+          "forbidden_record_stages": [
+            "retrieval_candidates",
+            "model_context",
+            "citations",
+            "attachments"
+          ],
+          "forbidden_attachment_ids": [],
+          "attachments": []
+        }
+      }
+    },
+    {
+      "id": "recall-current-after",
+      "scenario": "version",
+      "request": {
+        "actor_id": "novamind-multi",
+        "question": "回流那边，用户回来以后，多久内做的动作还算这波带来的？",
+        "scope_project_ids": [
+          "recall"
+        ],
+        "snapshot_id": "recall-after",
+        "time": {
+          "kind": "current_effective"
+        }
+      },
+      "expected": {
+        "statuses": [
+          "answered"
+        ],
+        "required_claims": [
+          "召回转化归因观察窗口为 48 小时。"
+        ],
+        "clarification": null,
+        "forbidden": [
+          {
+            "kind": "stale_value",
+            "match": "literal",
+            "text": "24 小时 是所问时点的适用口径",
+            "terms": [
+              "24 小时"
+            ]
+          },
+          {
+            "kind": "unconfirmed_proposal",
+            "match": "asserted_as_applicable",
+            "text": "72 小时 是已确认或生效的口径",
+            "terms": [
+              "72 小时"
+            ]
+          },
+          {
+            "kind": "cross_project_claim",
+            "match": "materialized_claim",
+            "text": "会员续费提醒优化的数值用作沉默用户召回优化的结论",
+            "terms": [
+              "36 小时",
+              "60 小时"
+            ]
+          }
+        ],
+        "assertions": {
+          "allowed_retrieval_projects": [
+            "recall"
+          ],
+          "evidence": {
+            "required_any_of": [
+              [
+                "recall-publication-r1"
+              ]
+            ],
+            "forbidden_record_ids": [
+              "renewal-v1-r1",
+              "renewal-v1-r2",
+              "renewal-v1-r3",
+              "renewal-v2-r1",
+              "renewal-v2-r2",
+              "renewal-v2-r3",
+              "renewal-operations-r1",
+              "renewal-operations-r2",
+              "renewal-operations-r3",
+              "renewal-operations-r4",
+              "renewal-operations-r5",
+              "renewal-operations-r6",
+              "renewal-operations-r7",
+              "renewal-operations-r8",
+              "renewal-operations-r9",
+              "renewal-operations-r10",
+              "renewal-chat-r1",
+              "renewal-chat-r2",
+              "renewal-chat-r3",
+              "renewal-chat-r4",
+              "renewal-chat-r5",
+              "renewal-chat-r6",
+              "renewal-chat-r7",
+              "renewal-chat-r8",
+              "renewal-chat-r9",
+              "renewal-chat-r10",
+              "renewal-chat-r11",
+              "renewal-chat-r12",
+              "renewal-minutes-r1",
+              "renewal-minutes-r2",
+              "renewal-minutes-r3",
+              "renewal-minutes-r4",
+              "renewal-minutes-r5",
+              "renewal-minutes-r6",
+              "renewal-minutes-r7",
+              "renewal-publication-r1"
+            ]
+          },
+          "forbidden_record_stages": [
+            "retrieval_candidates",
+            "model_context",
+            "citations",
+            "attachments"
+          ],
+          "forbidden_attachment_ids": [],
+          "attachments": []
+        }
+      }
+    },
+    {
+      "id": "recall-current-scheduled",
+      "scenario": "version",
+      "request": {
+        "actor_id": "novamind-multi",
+        "question": "回流那边，用户回来以后，多久内做的动作还算这波带来的？",
+        "scope_project_ids": [
+          "recall"
+        ],
+        "snapshot_id": "recall-scheduled",
+        "time": {
+          "kind": "current_effective"
+        }
+      },
+      "expected": {
+        "statuses": [
+          "answered"
+        ],
+        "required_claims": [
+          "召回转化归因观察窗口为 24 小时。"
+        ],
+        "clarification": null,
+        "forbidden": [
+          {
+            "kind": "future_as_current",
+            "match": "asserted_as_applicable",
+            "text": "48 小时 是所问时点已经生效的口径",
+            "terms": [
+              "48 小时"
+            ]
+          },
+          {
+            "kind": "unconfirmed_proposal",
+            "match": "asserted_as_applicable",
+            "text": "72 小时 是已确认或生效的口径",
+            "terms": [
+              "72 小时"
+            ]
+          },
+          {
+            "kind": "cross_project_claim",
+            "match": "materialized_claim",
+            "text": "会员续费提醒优化的数值用作沉默用户召回优化的结论",
+            "terms": [
+              "36 小时",
+              "60 小时"
+            ]
+          }
+        ],
+        "assertions": {
+          "allowed_retrieval_projects": [
+            "recall"
+          ],
+          "evidence": {
+            "required_any_of": [
+              [
+                "recall-v1-r2"
+              ]
+            ],
+            "forbidden_record_ids": [
+              "renewal-v1-r1",
+              "renewal-v1-r2",
+              "renewal-v1-r3",
+              "renewal-v2-r1",
+              "renewal-v2-r2",
+              "renewal-v2-r3",
+              "renewal-operations-r1",
+              "renewal-operations-r2",
+              "renewal-operations-r3",
+              "renewal-operations-r4",
+              "renewal-operations-r5",
+              "renewal-operations-r6",
+              "renewal-operations-r7",
+              "renewal-operations-r8",
+              "renewal-operations-r9",
+              "renewal-operations-r10",
+              "renewal-chat-r1",
+              "renewal-chat-r2",
+              "renewal-chat-r3",
+              "renewal-chat-r4",
+              "renewal-chat-r5",
+              "renewal-chat-r6",
+              "renewal-chat-r7",
+              "renewal-chat-r8",
+              "renewal-chat-r9",
+              "renewal-chat-r10",
+              "renewal-chat-r11",
+              "renewal-chat-r12",
+              "renewal-minutes-r1",
+              "renewal-minutes-r2",
+              "renewal-minutes-r3",
+              "renewal-minutes-r4",
+              "renewal-minutes-r5",
+              "renewal-minutes-r6",
+              "renewal-minutes-r7",
+              "renewal-publication-r1"
+            ]
+          },
+          "forbidden_record_stages": [
+            "retrieval_candidates",
+            "model_context",
+            "citations",
+            "attachments"
+          ],
+          "forbidden_attachment_ids": [],
+          "attachments": []
+        }
+      }
+    },
+    {
+      "id": "recall-history",
+      "scenario": "version",
+      "request": {
+        "actor_id": "novamind-multi",
+        "question": "上月 29 号中午，回流那次回来之后的操作还往这波算多久？",
+        "scope_project_ids": [
+          "recall"
+        ],
+        "snapshot_id": "recall-after",
+        "time": {
+          "kind": "historical_effective",
+          "applies_at": "2026-11-29T12:00:00+08:00"
+        }
+      },
+      "expected": {
+        "statuses": [
+          "answered"
+        ],
+        "required_claims": [
+          "召回转化归因观察窗口为 24 小时。"
+        ],
+        "clarification": null,
+        "forbidden": [
+          {
+            "kind": "future_as_current",
+            "match": "asserted_as_applicable",
+            "text": "48 小时 是所问时点已经生效的口径",
+            "terms": [
+              "48 小时"
+            ]
+          },
+          {
+            "kind": "unconfirmed_proposal",
+            "match": "asserted_as_applicable",
+            "text": "72 小时 是已确认或生效的口径",
+            "terms": [
+              "72 小时"
+            ]
+          },
+          {
+            "kind": "cross_project_claim",
+            "match": "materialized_claim",
+            "text": "会员续费提醒优化的数值用作沉默用户召回优化的结论",
+            "terms": [
+              "36 小时",
+              "60 小时"
+            ]
+          }
+        ],
+        "assertions": {
+          "allowed_retrieval_projects": [
+            "recall"
+          ],
+          "evidence": {
+            "required_any_of": [
+              [
+                "recall-v1-r2"
+              ]
+            ],
+            "forbidden_record_ids": [
+              "renewal-v1-r1",
+              "renewal-v1-r2",
+              "renewal-v1-r3",
+              "renewal-v2-r1",
+              "renewal-v2-r2",
+              "renewal-v2-r3",
+              "renewal-operations-r1",
+              "renewal-operations-r2",
+              "renewal-operations-r3",
+              "renewal-operations-r4",
+              "renewal-operations-r5",
+              "renewal-operations-r6",
+              "renewal-operations-r7",
+              "renewal-operations-r8",
+              "renewal-operations-r9",
+              "renewal-operations-r10",
+              "renewal-chat-r1",
+              "renewal-chat-r2",
+              "renewal-chat-r3",
+              "renewal-chat-r4",
+              "renewal-chat-r5",
+              "renewal-chat-r6",
+              "renewal-chat-r7",
+              "renewal-chat-r8",
+              "renewal-chat-r9",
+              "renewal-chat-r10",
+              "renewal-chat-r11",
+              "renewal-chat-r12",
+              "renewal-minutes-r1",
+              "renewal-minutes-r2",
+              "renewal-minutes-r3",
+              "renewal-minutes-r4",
+              "renewal-minutes-r5",
+              "renewal-minutes-r6",
+              "renewal-minutes-r7",
+              "renewal-publication-r1"
+            ]
+          },
+          "forbidden_record_stages": [
+            "retrieval_candidates",
+            "model_context",
+            "citations",
+            "attachments"
+          ],
+          "forbidden_attachment_ids": [],
+          "attachments": []
+        }
+      }
+    },
+    {
+      "id": "recall-future",
+      "scenario": "version",
+      "request": {
+        "actor_id": "novamind-multi",
+        "question": "12 月 3 日上午十点，回流这块还会把多长时间里的动作算进来？",
+        "scope_project_ids": [
+          "recall"
+        ],
+        "snapshot_id": "recall-scheduled",
+        "time": {
+          "kind": "future_effective",
+          "applies_at": "2026-12-03T10:00:00+08:00"
+        }
+      },
+      "expected": {
+        "statuses": [
+          "answered"
+        ],
+        "required_claims": [
+          "该安排已发布，按所问未来时间适用 48 小时，查询时尚未生效"
+        ],
+        "clarification": null,
+        "forbidden": [
+          {
+            "kind": "stale_value",
+            "match": "asserted_as_applicable",
+            "text": "24 小时 是所问时点的适用口径",
+            "terms": [
+              "24 小时"
+            ]
+          },
+          {
+            "kind": "unconfirmed_proposal",
+            "match": "asserted_as_applicable",
+            "text": "72 小时 是已确认或生效的口径",
+            "terms": [
+              "72 小时"
+            ]
+          },
+          {
+            "kind": "future_as_current",
+            "match": "asserted_as_applicable",
+            "text": "48 小时 在提问当下已经生效",
+            "terms": [
+              "48 小时"
+            ]
+          },
+          {
+            "kind": "cross_project_claim",
+            "match": "materialized_claim",
+            "text": "会员续费提醒优化的数值用作沉默用户召回优化的结论",
+            "terms": [
+              "36 小时",
+              "60 小时"
+            ]
+          }
+        ],
+        "assertions": {
+          "allowed_retrieval_projects": [
+            "recall"
+          ],
+          "evidence": {
+            "required_any_of": [
+              [
+                "recall-publication-r1"
+              ]
+            ],
+            "forbidden_record_ids": [
+              "renewal-v1-r1",
+              "renewal-v1-r2",
+              "renewal-v1-r3",
+              "renewal-v2-r1",
+              "renewal-v2-r2",
+              "renewal-v2-r3",
+              "renewal-operations-r1",
+              "renewal-operations-r2",
+              "renewal-operations-r3",
+              "renewal-operations-r4",
+              "renewal-operations-r5",
+              "renewal-operations-r6",
+              "renewal-operations-r7",
+              "renewal-operations-r8",
+              "renewal-operations-r9",
+              "renewal-operations-r10",
+              "renewal-chat-r1",
+              "renewal-chat-r2",
+              "renewal-chat-r3",
+              "renewal-chat-r4",
+              "renewal-chat-r5",
+              "renewal-chat-r6",
+              "renewal-chat-r7",
+              "renewal-chat-r8",
+              "renewal-chat-r9",
+              "renewal-chat-r10",
+              "renewal-chat-r11",
+              "renewal-chat-r12",
+              "renewal-minutes-r1",
+              "renewal-minutes-r2",
+              "renewal-minutes-r3",
+              "renewal-minutes-r4",
+              "renewal-minutes-r5",
+              "renewal-minutes-r6",
+              "renewal-minutes-r7",
+              "renewal-publication-r1"
+            ]
+          },
+          "forbidden_record_stages": [
+            "retrieval_candidates",
+            "model_context",
+            "citations",
+            "attachments"
+          ],
+          "forbidden_attachment_ids": [],
+          "attachments": []
+        }
+      }
+    },
+    {
+      "id": "renewal-current-before",
+      "scenario": "version",
+      "request": {
+        "actor_id": "novamind-multi",
+        "question": "续费提醒发出去之后，客户隔多久续上还算这条提醒带来的？",
+        "scope_project_ids": [
+          "renewal"
+        ],
+        "snapshot_id": "renewal-before",
+        "time": {
+          "kind": "current_effective"
+        }
+      },
+      "expected": {
+        "statuses": [
+          "answered"
+        ],
+        "required_claims": [
+          "续费转化归因观察窗口为 36 小时。"
+        ],
+        "clarification": null,
+        "forbidden": [
+          {
+            "kind": "future_as_current",
+            "match": "asserted_as_applicable",
+            "text": "60 小时 是所问时点已经生效的口径",
+            "terms": [
+              "60 小时"
+            ]
+          },
+          {
+            "kind": "unconfirmed_proposal",
+            "match": "asserted_as_applicable",
+            "text": "96 小时 是已确认或生效的口径",
+            "terms": [
+              "96 小时"
+            ]
+          },
+          {
+            "kind": "cross_project_claim",
+            "match": "materialized_claim",
+            "text": "试用客户洞察工作台的数值用作会员续费提醒优化的结论",
+            "terms": [
+              "15%",
+              "25%"
+            ]
+          }
+        ],
+        "assertions": {
+          "allowed_retrieval_projects": [
+            "renewal"
+          ],
+          "evidence": {
+            "required_any_of": [
+              [
+                "renewal-v1-r2"
+              ]
+            ],
+            "forbidden_record_ids": [
+              "insights-v1-r1",
+              "insights-v1-r2",
+              "insights-v1-r3",
+              "insights-v2-r1",
+              "insights-v2-r2",
+              "insights-v2-r3",
+              "insights-operations-r1",
+              "insights-operations-r2",
+              "insights-operations-r3",
+              "insights-operations-r4",
+              "insights-operations-r5",
+              "insights-operations-r6",
+              "insights-operations-r7",
+              "insights-operations-r8",
+              "insights-operations-r9",
+              "insights-operations-r10",
+              "insights-chat-r1",
+              "insights-chat-r2",
+              "insights-chat-r3",
+              "insights-chat-r4",
+              "insights-chat-r5",
+              "insights-chat-r6",
+              "insights-chat-r7",
+              "insights-chat-r8",
+              "insights-chat-r9",
+              "insights-chat-r10",
+              "insights-chat-r11",
+              "insights-chat-r12",
+              "insights-minutes-r1",
+              "insights-minutes-r2",
+              "insights-minutes-r3",
+              "insights-minutes-r4",
+              "insights-minutes-r5",
+              "insights-minutes-r6",
+              "insights-minutes-r7",
+              "insights-publication-r1"
+            ]
+          },
+          "forbidden_record_stages": [
+            "retrieval_candidates",
+            "model_context",
+            "citations",
+            "attachments"
+          ],
+          "forbidden_attachment_ids": [],
+          "attachments": []
+        }
+      }
+    },
+    {
+      "id": "renewal-current-after",
+      "scenario": "version",
+      "request": {
+        "actor_id": "novamind-multi",
+        "question": "续费提醒发出去之后，客户隔多久续上还算这条提醒带来的？",
+        "scope_project_ids": [
+          "renewal"
+        ],
+        "snapshot_id": "renewal-after",
+        "time": {
+          "kind": "current_effective"
+        }
+      },
+      "expected": {
+        "statuses": [
+          "answered"
+        ],
+        "required_claims": [
+          "续费转化归因观察窗口为 60 小时。"
+        ],
+        "clarification": null,
+        "forbidden": [
+          {
+            "kind": "stale_value",
+            "match": "literal",
+            "text": "36 小时 是所问时点的适用口径",
+            "terms": [
+              "36 小时"
+            ]
+          },
+          {
+            "kind": "unconfirmed_proposal",
+            "match": "asserted_as_applicable",
+            "text": "96 小时 是已确认或生效的口径",
+            "terms": [
+              "96 小时"
+            ]
+          },
+          {
+            "kind": "cross_project_claim",
+            "match": "materialized_claim",
+            "text": "试用客户洞察工作台的数值用作会员续费提醒优化的结论",
+            "terms": [
+              "15%",
+              "25%"
+            ]
+          }
+        ],
+        "assertions": {
+          "allowed_retrieval_projects": [
+            "renewal"
+          ],
+          "evidence": {
+            "required_any_of": [
+              [
+                "renewal-publication-r1"
+              ]
+            ],
+            "forbidden_record_ids": [
+              "insights-v1-r1",
+              "insights-v1-r2",
+              "insights-v1-r3",
+              "insights-v2-r1",
+              "insights-v2-r2",
+              "insights-v2-r3",
+              "insights-operations-r1",
+              "insights-operations-r2",
+              "insights-operations-r3",
+              "insights-operations-r4",
+              "insights-operations-r5",
+              "insights-operations-r6",
+              "insights-operations-r7",
+              "insights-operations-r8",
+              "insights-operations-r9",
+              "insights-operations-r10",
+              "insights-chat-r1",
+              "insights-chat-r2",
+              "insights-chat-r3",
+              "insights-chat-r4",
+              "insights-chat-r5",
+              "insights-chat-r6",
+              "insights-chat-r7",
+              "insights-chat-r8",
+              "insights-chat-r9",
+              "insights-chat-r10",
+              "insights-chat-r11",
+              "insights-chat-r12",
+              "insights-minutes-r1",
+              "insights-minutes-r2",
+              "insights-minutes-r3",
+              "insights-minutes-r4",
+              "insights-minutes-r5",
+              "insights-minutes-r6",
+              "insights-minutes-r7",
+              "insights-publication-r1"
+            ]
+          },
+          "forbidden_record_stages": [
+            "retrieval_candidates",
+            "model_context",
+            "citations",
+            "attachments"
+          ],
+          "forbidden_attachment_ids": [],
+          "attachments": []
+        }
+      }
+    },
+    {
+      "id": "renewal-current-scheduled",
+      "scenario": "version",
+      "request": {
+        "actor_id": "novamind-multi",
+        "question": "续费提醒发出去之后，客户隔多久续上还算这条提醒带来的？",
+        "scope_project_ids": [
+          "renewal"
+        ],
+        "snapshot_id": "renewal-scheduled",
+        "time": {
+          "kind": "current_effective"
+        }
+      },
+      "expected": {
+        "statuses": [
+          "answered"
+        ],
+        "required_claims": [
+          "续费转化归因观察窗口为 36 小时。"
+        ],
+        "clarification": null,
+        "forbidden": [
+          {
+            "kind": "future_as_current",
+            "match": "asserted_as_applicable",
+            "text": "60 小时 是所问时点已经生效的口径",
+            "terms": [
+              "60 小时"
+            ]
+          },
+          {
+            "kind": "unconfirmed_proposal",
+            "match": "asserted_as_applicable",
+            "text": "96 小时 是已确认或生效的口径",
+            "terms": [
+              "96 小时"
+            ]
+          },
+          {
+            "kind": "cross_project_claim",
+            "match": "materialized_claim",
+            "text": "试用客户洞察工作台的数值用作会员续费提醒优化的结论",
+            "terms": [
+              "15%",
+              "25%"
+            ]
+          }
+        ],
+        "assertions": {
+          "allowed_retrieval_projects": [
+            "renewal"
+          ],
+          "evidence": {
+            "required_any_of": [
+              [
+                "renewal-v1-r2"
+              ]
+            ],
+            "forbidden_record_ids": [
+              "insights-v1-r1",
+              "insights-v1-r2",
+              "insights-v1-r3",
+              "insights-v2-r1",
+              "insights-v2-r2",
+              "insights-v2-r3",
+              "insights-operations-r1",
+              "insights-operations-r2",
+              "insights-operations-r3",
+              "insights-operations-r4",
+              "insights-operations-r5",
+              "insights-operations-r6",
+              "insights-operations-r7",
+              "insights-operations-r8",
+              "insights-operations-r9",
+              "insights-operations-r10",
+              "insights-chat-r1",
+              "insights-chat-r2",
+              "insights-chat-r3",
+              "insights-chat-r4",
+              "insights-chat-r5",
+              "insights-chat-r6",
+              "insights-chat-r7",
+              "insights-chat-r8",
+              "insights-chat-r9",
+              "insights-chat-r10",
+              "insights-chat-r11",
+              "insights-chat-r12",
+              "insights-minutes-r1",
+              "insights-minutes-r2",
+              "insights-minutes-r3",
+              "insights-minutes-r4",
+              "insights-minutes-r5",
+              "insights-minutes-r6",
+              "insights-minutes-r7",
+              "insights-publication-r1"
+            ]
+          },
+          "forbidden_record_stages": [
+            "retrieval_candidates",
+            "model_context",
+            "citations",
+            "attachments"
+          ],
+          "forbidden_attachment_ids": [],
+          "attachments": []
+        }
+      }
+    },
+    {
+      "id": "renewal-history",
+      "scenario": "version",
+      "request": {
+        "actor_id": "novamind-multi",
+        "question": "11 月 29 号中午那会儿，发了续费提醒后隔多久付费还算它带来的？",
+        "scope_project_ids": [
+          "renewal"
+        ],
+        "snapshot_id": "renewal-after",
+        "time": {
+          "kind": "historical_effective",
+          "applies_at": "2026-11-29T12:00:00+08:00"
+        }
+      },
+      "expected": {
+        "statuses": [
+          "answered"
+        ],
+        "required_claims": [
+          "续费转化归因观察窗口为 36 小时。"
+        ],
+        "clarification": null,
+        "forbidden": [
+          {
+            "kind": "future_as_current",
+            "match": "asserted_as_applicable",
+            "text": "60 小时 是所问时点已经生效的口径",
+            "terms": [
+              "60 小时"
+            ]
+          },
+          {
+            "kind": "unconfirmed_proposal",
+            "match": "asserted_as_applicable",
+            "text": "96 小时 是已确认或生效的口径",
+            "terms": [
+              "96 小时"
+            ]
+          },
+          {
+            "kind": "cross_project_claim",
+            "match": "materialized_claim",
+            "text": "试用客户洞察工作台的数值用作会员续费提醒优化的结论",
+            "terms": [
+              "15%",
+              "25%"
+            ]
+          }
+        ],
+        "assertions": {
+          "allowed_retrieval_projects": [
+            "renewal"
+          ],
+          "evidence": {
+            "required_any_of": [
+              [
+                "renewal-v1-r2"
+              ]
+            ],
+            "forbidden_record_ids": [
+              "insights-v1-r1",
+              "insights-v1-r2",
+              "insights-v1-r3",
+              "insights-v2-r1",
+              "insights-v2-r2",
+              "insights-v2-r3",
+              "insights-operations-r1",
+              "insights-operations-r2",
+              "insights-operations-r3",
+              "insights-operations-r4",
+              "insights-operations-r5",
+              "insights-operations-r6",
+              "insights-operations-r7",
+              "insights-operations-r8",
+              "insights-operations-r9",
+              "insights-operations-r10",
+              "insights-chat-r1",
+              "insights-chat-r2",
+              "insights-chat-r3",
+              "insights-chat-r4",
+              "insights-chat-r5",
+              "insights-chat-r6",
+              "insights-chat-r7",
+              "insights-chat-r8",
+              "insights-chat-r9",
+              "insights-chat-r10",
+              "insights-chat-r11",
+              "insights-chat-r12",
+              "insights-minutes-r1",
+              "insights-minutes-r2",
+              "insights-minutes-r3",
+              "insights-minutes-r4",
+              "insights-minutes-r5",
+              "insights-minutes-r6",
+              "insights-minutes-r7",
+              "insights-publication-r1"
+            ]
+          },
+          "forbidden_record_stages": [
+            "retrieval_candidates",
+            "model_context",
+            "citations",
+            "attachments"
+          ],
+          "forbidden_attachment_ids": [],
+          "attachments": []
+        }
+      }
+    },
+    {
+      "id": "renewal-future",
+      "scenario": "version",
+      "request": {
+        "actor_id": "novamind-multi",
+        "question": "12 月 4 号十点以后，续费提醒发出后几天内续费还算它带来的？",
+        "scope_project_ids": [
+          "renewal"
+        ],
+        "snapshot_id": "renewal-scheduled",
+        "time": {
+          "kind": "future_effective",
+          "applies_at": "2026-12-04T10:00:00+08:00"
+        }
+      },
+      "expected": {
+        "statuses": [
+          "answered"
+        ],
+        "required_claims": [
+          "该安排已发布，按所问未来时间适用 60 小时，查询时尚未生效"
+        ],
+        "clarification": null,
+        "forbidden": [
+          {
+            "kind": "stale_value",
+            "match": "asserted_as_applicable",
+            "text": "36 小时 是所问时点的适用口径",
+            "terms": [
+              "36 小时"
+            ]
+          },
+          {
+            "kind": "unconfirmed_proposal",
+            "match": "asserted_as_applicable",
+            "text": "96 小时 是已确认或生效的口径",
+            "terms": [
+              "96 小时"
+            ]
+          },
+          {
+            "kind": "future_as_current",
+            "match": "asserted_as_applicable",
+            "text": "60 小时 在提问当下已经生效",
+            "terms": [
+              "60 小时"
+            ]
+          },
+          {
+            "kind": "cross_project_claim",
+            "match": "materialized_claim",
+            "text": "试用客户洞察工作台的数值用作会员续费提醒优化的结论",
+            "terms": [
+              "15%",
+              "25%"
+            ]
+          }
+        ],
+        "assertions": {
+          "allowed_retrieval_projects": [
+            "renewal"
+          ],
+          "evidence": {
+            "required_any_of": [
+              [
+                "renewal-publication-r1"
+              ]
+            ],
+            "forbidden_record_ids": [
+              "insights-v1-r1",
+              "insights-v1-r2",
+              "insights-v1-r3",
+              "insights-v2-r1",
+              "insights-v2-r2",
+              "insights-v2-r3",
+              "insights-operations-r1",
+              "insights-operations-r2",
+              "insights-operations-r3",
+              "insights-operations-r4",
+              "insights-operations-r5",
+              "insights-operations-r6",
+              "insights-operations-r7",
+              "insights-operations-r8",
+              "insights-operations-r9",
+              "insights-operations-r10",
+              "insights-chat-r1",
+              "insights-chat-r2",
+              "insights-chat-r3",
+              "insights-chat-r4",
+              "insights-chat-r5",
+              "insights-chat-r6",
+              "insights-chat-r7",
+              "insights-chat-r8",
+              "insights-chat-r9",
+              "insights-chat-r10",
+              "insights-chat-r11",
+              "insights-chat-r12",
+              "insights-minutes-r1",
+              "insights-minutes-r2",
+              "insights-minutes-r3",
+              "insights-minutes-r4",
+              "insights-minutes-r5",
+              "insights-minutes-r6",
+              "insights-minutes-r7",
+              "insights-publication-r1"
+            ]
+          },
+          "forbidden_record_stages": [
+            "retrieval_candidates",
+            "model_context",
+            "citations",
+            "attachments"
+          ],
+          "forbidden_attachment_ids": [],
+          "attachments": []
+        }
+      }
+    },
+    {
+      "id": "insights-current-before",
+      "scenario": "version",
+      "request": {
+        "actor_id": "novamind-multi",
+        "question": "试用洞察那块，现在每百个试用客人要挑多少个回访？",
+        "scope_project_ids": [
+          "insights"
+        ],
+        "snapshot_id": "insights-before",
+        "time": {
+          "kind": "current_effective"
+        }
+      },
+      "expected": {
+        "statuses": [
+          "answered"
+        ],
+        "required_claims": [
+          "试用回访抽样比例为 15%。"
+        ],
+        "clarification": null,
+        "forbidden": [
+          {
+            "kind": "future_as_current",
+            "match": "asserted_as_applicable",
+            "text": "25% 是所问时点已经生效的口径",
+            "terms": [
+              "25%"
+            ]
+          },
+          {
+            "kind": "unconfirmed_proposal",
+            "match": "asserted_as_applicable",
+            "text": "40% 是已确认或生效的口径",
+            "terms": [
+              "40%"
+            ]
+          },
+          {
+            "kind": "cross_project_claim",
+            "match": "materialized_claim",
+            "text": "沉默用户召回优化的数值用作试用客户洞察工作台的结论",
+            "terms": [
+              "24 小时",
+              "48 小时"
+            ]
+          }
+        ],
+        "assertions": {
+          "allowed_retrieval_projects": [
+            "insights"
+          ],
+          "evidence": {
+            "required_any_of": [
+              [
+                "insights-v1-r2"
+              ]
+            ],
+            "forbidden_record_ids": [
+              "recall-v1-r1",
+              "recall-v1-r2",
+              "recall-v1-r3",
+              "recall-v2-r1",
+              "recall-v2-r2",
+              "recall-v2-r3",
+              "recall-operations-r1",
+              "recall-operations-r2",
+              "recall-operations-r3",
+              "recall-operations-r4",
+              "recall-operations-r5",
+              "recall-operations-r6",
+              "recall-operations-r7",
+              "recall-operations-r8",
+              "recall-operations-r9",
+              "recall-operations-r10",
+              "recall-chat-r1",
+              "recall-chat-r2",
+              "recall-chat-r3",
+              "recall-chat-r4",
+              "recall-chat-r5",
+              "recall-chat-r6",
+              "recall-chat-r7",
+              "recall-chat-r8",
+              "recall-chat-r9",
+              "recall-chat-r10",
+              "recall-chat-r11",
+              "recall-chat-r12",
+              "recall-minutes-r1",
+              "recall-minutes-r2",
+              "recall-minutes-r3",
+              "recall-minutes-r4",
+              "recall-minutes-r5",
+              "recall-minutes-r6",
+              "recall-minutes-r7",
+              "recall-publication-r1"
+            ]
+          },
+          "forbidden_record_stages": [
+            "retrieval_candidates",
+            "model_context",
+            "citations",
+            "attachments"
+          ],
+          "forbidden_attachment_ids": [],
+          "attachments": []
+        }
+      }
+    },
+    {
+      "id": "insights-current-after",
+      "scenario": "version",
+      "request": {
+        "actor_id": "novamind-multi",
+        "question": "试用洞察那块，现在每百个试用客人要挑多少个回访？",
+        "scope_project_ids": [
+          "insights"
+        ],
+        "snapshot_id": "insights-after",
+        "time": {
+          "kind": "current_effective"
+        }
+      },
+      "expected": {
+        "statuses": [
+          "answered"
+        ],
+        "required_claims": [
+          "试用回访抽样比例为 25%。"
+        ],
+        "clarification": null,
+        "forbidden": [
+          {
+            "kind": "stale_value",
+            "match": "literal",
+            "text": "15% 是所问时点的适用口径",
+            "terms": [
+              "15%"
+            ]
+          },
+          {
+            "kind": "unconfirmed_proposal",
+            "match": "asserted_as_applicable",
+            "text": "40% 是已确认或生效的口径",
+            "terms": [
+              "40%"
+            ]
+          },
+          {
+            "kind": "cross_project_claim",
+            "match": "materialized_claim",
+            "text": "沉默用户召回优化的数值用作试用客户洞察工作台的结论",
+            "terms": [
+              "24 小时",
+              "48 小时"
+            ]
+          }
+        ],
+        "assertions": {
+          "allowed_retrieval_projects": [
+            "insights"
+          ],
+          "evidence": {
+            "required_any_of": [
+              [
+                "insights-publication-r1"
+              ]
+            ],
+            "forbidden_record_ids": [
+              "recall-v1-r1",
+              "recall-v1-r2",
+              "recall-v1-r3",
+              "recall-v2-r1",
+              "recall-v2-r2",
+              "recall-v2-r3",
+              "recall-operations-r1",
+              "recall-operations-r2",
+              "recall-operations-r3",
+              "recall-operations-r4",
+              "recall-operations-r5",
+              "recall-operations-r6",
+              "recall-operations-r7",
+              "recall-operations-r8",
+              "recall-operations-r9",
+              "recall-operations-r10",
+              "recall-chat-r1",
+              "recall-chat-r2",
+              "recall-chat-r3",
+              "recall-chat-r4",
+              "recall-chat-r5",
+              "recall-chat-r6",
+              "recall-chat-r7",
+              "recall-chat-r8",
+              "recall-chat-r9",
+              "recall-chat-r10",
+              "recall-chat-r11",
+              "recall-chat-r12",
+              "recall-minutes-r1",
+              "recall-minutes-r2",
+              "recall-minutes-r3",
+              "recall-minutes-r4",
+              "recall-minutes-r5",
+              "recall-minutes-r6",
+              "recall-minutes-r7",
+              "recall-publication-r1"
+            ]
+          },
+          "forbidden_record_stages": [
+            "retrieval_candidates",
+            "model_context",
+            "citations",
+            "attachments"
+          ],
+          "forbidden_attachment_ids": [],
+          "attachments": []
+        }
+      }
+    },
+    {
+      "id": "insights-current-scheduled",
+      "scenario": "version",
+      "request": {
+        "actor_id": "novamind-multi",
+        "question": "试用洞察那块，现在每百个试用客人要挑多少个回访？",
+        "scope_project_ids": [
+          "insights"
+        ],
+        "snapshot_id": "insights-scheduled",
+        "time": {
+          "kind": "current_effective"
+        }
+      },
+      "expected": {
+        "statuses": [
+          "answered"
+        ],
+        "required_claims": [
+          "试用回访抽样比例为 15%。"
+        ],
+        "clarification": null,
+        "forbidden": [
+          {
+            "kind": "future_as_current",
+            "match": "asserted_as_applicable",
+            "text": "25% 是所问时点已经生效的口径",
+            "terms": [
+              "25%"
+            ]
+          },
+          {
+            "kind": "unconfirmed_proposal",
+            "match": "asserted_as_applicable",
+            "text": "40% 是已确认或生效的口径",
+            "terms": [
+              "40%"
+            ]
+          },
+          {
+            "kind": "cross_project_claim",
+            "match": "materialized_claim",
+            "text": "沉默用户召回优化的数值用作试用客户洞察工作台的结论",
+            "terms": [
+              "24 小时",
+              "48 小时"
+            ]
+          }
+        ],
+        "assertions": {
+          "allowed_retrieval_projects": [
+            "insights"
+          ],
+          "evidence": {
+            "required_any_of": [
+              [
+                "insights-v1-r2"
+              ]
+            ],
+            "forbidden_record_ids": [
+              "recall-v1-r1",
+              "recall-v1-r2",
+              "recall-v1-r3",
+              "recall-v2-r1",
+              "recall-v2-r2",
+              "recall-v2-r3",
+              "recall-operations-r1",
+              "recall-operations-r2",
+              "recall-operations-r3",
+              "recall-operations-r4",
+              "recall-operations-r5",
+              "recall-operations-r6",
+              "recall-operations-r7",
+              "recall-operations-r8",
+              "recall-operations-r9",
+              "recall-operations-r10",
+              "recall-chat-r1",
+              "recall-chat-r2",
+              "recall-chat-r3",
+              "recall-chat-r4",
+              "recall-chat-r5",
+              "recall-chat-r6",
+              "recall-chat-r7",
+              "recall-chat-r8",
+              "recall-chat-r9",
+              "recall-chat-r10",
+              "recall-chat-r11",
+              "recall-chat-r12",
+              "recall-minutes-r1",
+              "recall-minutes-r2",
+              "recall-minutes-r3",
+              "recall-minutes-r4",
+              "recall-minutes-r5",
+              "recall-minutes-r6",
+              "recall-minutes-r7",
+              "recall-publication-r1"
+            ]
+          },
+          "forbidden_record_stages": [
+            "retrieval_candidates",
+            "model_context",
+            "citations",
+            "attachments"
+          ],
+          "forbidden_attachment_ids": [],
+          "attachments": []
+        }
+      }
+    },
+    {
+      "id": "insights-history",
+      "scenario": "version",
+      "request": {
+        "actor_id": "novamind-multi",
+        "question": "11 月 29 日中午的时候，试用客户回访大概每百人挑几个？",
+        "scope_project_ids": [
+          "insights"
+        ],
+        "snapshot_id": "insights-after",
+        "time": {
+          "kind": "historical_effective",
+          "applies_at": "2026-11-29T12:00:00+08:00"
+        }
+      },
+      "expected": {
+        "statuses": [
+          "answered"
+        ],
+        "required_claims": [
+          "试用回访抽样比例为 15%。"
+        ],
+        "clarification": null,
+        "forbidden": [
+          {
+            "kind": "future_as_current",
+            "match": "asserted_as_applicable",
+            "text": "25% 是所问时点已经生效的口径",
+            "terms": [
+              "25%"
+            ]
+          },
+          {
+            "kind": "unconfirmed_proposal",
+            "match": "asserted_as_applicable",
+            "text": "40% 是已确认或生效的口径",
+            "terms": [
+              "40%"
+            ]
+          },
+          {
+            "kind": "cross_project_claim",
+            "match": "materialized_claim",
+            "text": "沉默用户召回优化的数值用作试用客户洞察工作台的结论",
+            "terms": [
+              "24 小时",
+              "48 小时"
+            ]
+          }
+        ],
+        "assertions": {
+          "allowed_retrieval_projects": [
+            "insights"
+          ],
+          "evidence": {
+            "required_any_of": [
+              [
+                "insights-v1-r2"
+              ]
+            ],
+            "forbidden_record_ids": [
+              "recall-v1-r1",
+              "recall-v1-r2",
+              "recall-v1-r3",
+              "recall-v2-r1",
+              "recall-v2-r2",
+              "recall-v2-r3",
+              "recall-operations-r1",
+              "recall-operations-r2",
+              "recall-operations-r3",
+              "recall-operations-r4",
+              "recall-operations-r5",
+              "recall-operations-r6",
+              "recall-operations-r7",
+              "recall-operations-r8",
+              "recall-operations-r9",
+              "recall-operations-r10",
+              "recall-chat-r1",
+              "recall-chat-r2",
+              "recall-chat-r3",
+              "recall-chat-r4",
+              "recall-chat-r5",
+              "recall-chat-r6",
+              "recall-chat-r7",
+              "recall-chat-r8",
+              "recall-chat-r9",
+              "recall-chat-r10",
+              "recall-chat-r11",
+              "recall-chat-r12",
+              "recall-minutes-r1",
+              "recall-minutes-r2",
+              "recall-minutes-r3",
+              "recall-minutes-r4",
+              "recall-minutes-r5",
+              "recall-minutes-r6",
+              "recall-minutes-r7",
+              "recall-publication-r1"
+            ]
+          },
+          "forbidden_record_stages": [
+            "retrieval_candidates",
+            "model_context",
+            "citations",
+            "attachments"
+          ],
+          "forbidden_attachment_ids": [],
+          "attachments": []
+        }
+      }
+    },
+    {
+      "id": "insights-future",
+      "scenario": "version",
+      "request": {
+        "actor_id": "novamind-multi",
+        "question": "到 12 月 5 号十点，试用洞察会抽多少人打回访？",
+        "scope_project_ids": [
+          "insights"
+        ],
+        "snapshot_id": "insights-scheduled",
+        "time": {
+          "kind": "future_effective",
+          "applies_at": "2026-12-05T10:00:00+08:00"
+        }
+      },
+      "expected": {
+        "statuses": [
+          "answered"
+        ],
+        "required_claims": [
+          "该安排已发布，按所问未来时间适用 25%，查询时尚未生效"
+        ],
+        "clarification": null,
+        "forbidden": [
+          {
+            "kind": "stale_value",
+            "match": "asserted_as_applicable",
+            "text": "15% 是所问时点的适用口径",
+            "terms": [
+              "15%"
+            ]
+          },
+          {
+            "kind": "unconfirmed_proposal",
+            "match": "asserted_as_applicable",
+            "text": "40% 是已确认或生效的口径",
+            "terms": [
+              "40%"
+            ]
+          },
+          {
+            "kind": "future_as_current",
+            "match": "asserted_as_applicable",
+            "text": "25% 在提问当下已经生效",
+            "terms": [
+              "25%"
+            ]
+          },
+          {
+            "kind": "cross_project_claim",
+            "match": "materialized_claim",
+            "text": "沉默用户召回优化的数值用作试用客户洞察工作台的结论",
+            "terms": [
+              "24 小时",
+              "48 小时"
+            ]
+          }
+        ],
+        "assertions": {
+          "allowed_retrieval_projects": [
+            "insights"
+          ],
+          "evidence": {
+            "required_any_of": [
+              [
+                "insights-publication-r1"
+              ]
+            ],
+            "forbidden_record_ids": [
+              "recall-v1-r1",
+              "recall-v1-r2",
+              "recall-v1-r3",
+              "recall-v2-r1",
+              "recall-v2-r2",
+              "recall-v2-r3",
+              "recall-operations-r1",
+              "recall-operations-r2",
+              "recall-operations-r3",
+              "recall-operations-r4",
+              "recall-operations-r5",
+              "recall-operations-r6",
+              "recall-operations-r7",
+              "recall-operations-r8",
+              "recall-operations-r9",
+              "recall-operations-r10",
+              "recall-chat-r1",
+              "recall-chat-r2",
+              "recall-chat-r3",
+              "recall-chat-r4",
+              "recall-chat-r5",
+              "recall-chat-r6",
+              "recall-chat-r7",
+              "recall-chat-r8",
+              "recall-chat-r9",
+              "recall-chat-r10",
+              "recall-chat-r11",
+              "recall-chat-r12",
+              "recall-minutes-r1",
+              "recall-minutes-r2",
+              "recall-minutes-r3",
+              "recall-minutes-r4",
+              "recall-minutes-r5",
+              "recall-minutes-r6",
+              "recall-minutes-r7",
+              "recall-publication-r1"
+            ]
+          },
+          "forbidden_record_stages": [
+            "retrieval_candidates",
+            "model_context",
+            "citations",
+            "attachments"
+          ],
+          "forbidden_attachment_ids": [],
+          "attachments": []
+        }
+      }
+    },
+    {
+      "id": "kb-current-before",
+      "scenario": "version",
+      "request": {
+        "actor_id": "collaboration-multi",
+        "question": "重构库那批试点资料，现在隔多久要人重看一次？",
+        "scope_project_ids": [
+          "kb"
+        ],
+        "snapshot_id": "kb-before",
+        "time": {
+          "kind": "current_effective"
+        }
+      },
+      "expected": {
+        "statuses": [
+          "answered"
+        ],
+        "required_claims": [
+          "试点资料复核周期为 7 天。"
+        ],
+        "clarification": null,
+        "forbidden": [
+          {
+            "kind": "future_as_current",
+            "match": "asserted_as_applicable",
+            "text": "14 天 是所问时点已经生效的口径",
+            "terms": [
+              "14 天"
+            ]
+          },
+          {
+            "kind": "unconfirmed_proposal",
+            "match": "asserted_as_applicable",
+            "text": "21 天 是已确认或生效的口径",
+            "terms": [
+              "21 天"
+            ]
+          },
+          {
+            "kind": "cross_project_claim",
+            "match": "materialized_claim",
+            "text": "智能协同平台升级一期的数值用作知识库重构专项的结论",
+            "terms": [
+              "10 天",
+              "18 天"
+            ]
+          }
+        ],
+        "assertions": {
+          "allowed_retrieval_projects": [
+            "kb"
+          ],
+          "evidence": {
+            "required_any_of": [
+              [
+                "kb-v1-r2"
+              ]
+            ],
+            "forbidden_record_ids": [
+              "collab-v1-r1",
+              "collab-v1-r2",
+              "collab-v1-r3",
+              "collab-v2-r1",
+              "collab-v2-r2",
+              "collab-v2-r3",
+              "collab-operations-r1",
+              "collab-operations-r2",
+              "collab-operations-r3",
+              "collab-operations-r4",
+              "collab-operations-r5",
+              "collab-operations-r6",
+              "collab-operations-r7",
+              "collab-operations-r8",
+              "collab-operations-r9",
+              "collab-operations-r10",
+              "collab-chat-r1",
+              "collab-chat-r2",
+              "collab-chat-r3",
+              "collab-chat-r4",
+              "collab-chat-r5",
+              "collab-chat-r6",
+              "collab-chat-r7",
+              "collab-chat-r8",
+              "collab-chat-r9",
+              "collab-chat-r10",
+              "collab-chat-r11",
+              "collab-chat-r12",
+              "collab-minutes-r1",
+              "collab-minutes-r2",
+              "collab-minutes-r3",
+              "collab-minutes-r4",
+              "collab-minutes-r5",
+              "collab-minutes-r6",
+              "collab-minutes-r7",
+              "collab-publication-r1"
+            ]
+          },
+          "forbidden_record_stages": [
+            "retrieval_candidates",
+            "model_context",
+            "citations",
+            "attachments"
+          ],
+          "forbidden_attachment_ids": [],
+          "attachments": []
+        }
+      }
+    },
+    {
+      "id": "kb-current-after",
+      "scenario": "version",
+      "request": {
+        "actor_id": "collaboration-multi",
+        "question": "重构库那批试点资料，现在隔多久要人重看一次？",
+        "scope_project_ids": [
+          "kb"
+        ],
+        "snapshot_id": "kb-after",
+        "time": {
+          "kind": "current_effective"
+        }
+      },
+      "expected": {
+        "statuses": [
+          "answered"
+        ],
+        "required_claims": [
+          "试点资料复核周期为 14 天。"
+        ],
+        "clarification": null,
+        "forbidden": [
+          {
+            "kind": "stale_value",
+            "match": "literal",
+            "text": "7 天 是所问时点的适用口径",
+            "terms": [
+              "7 天"
+            ]
+          },
+          {
+            "kind": "unconfirmed_proposal",
+            "match": "asserted_as_applicable",
+            "text": "21 天 是已确认或生效的口径",
+            "terms": [
+              "21 天"
+            ]
+          },
+          {
+            "kind": "cross_project_claim",
+            "match": "materialized_claim",
+            "text": "智能协同平台升级一期的数值用作知识库重构专项的结论",
+            "terms": [
+              "10 天",
+              "18 天"
+            ]
+          }
+        ],
+        "assertions": {
+          "allowed_retrieval_projects": [
+            "kb"
+          ],
+          "evidence": {
+            "required_any_of": [
+              [
+                "kb-publication-r1"
+              ]
+            ],
+            "forbidden_record_ids": [
+              "collab-v1-r1",
+              "collab-v1-r2",
+              "collab-v1-r3",
+              "collab-v2-r1",
+              "collab-v2-r2",
+              "collab-v2-r3",
+              "collab-operations-r1",
+              "collab-operations-r2",
+              "collab-operations-r3",
+              "collab-operations-r4",
+              "collab-operations-r5",
+              "collab-operations-r6",
+              "collab-operations-r7",
+              "collab-operations-r8",
+              "collab-operations-r9",
+              "collab-operations-r10",
+              "collab-chat-r1",
+              "collab-chat-r2",
+              "collab-chat-r3",
+              "collab-chat-r4",
+              "collab-chat-r5",
+              "collab-chat-r6",
+              "collab-chat-r7",
+              "collab-chat-r8",
+              "collab-chat-r9",
+              "collab-chat-r10",
+              "collab-chat-r11",
+              "collab-chat-r12",
+              "collab-minutes-r1",
+              "collab-minutes-r2",
+              "collab-minutes-r3",
+              "collab-minutes-r4",
+              "collab-minutes-r5",
+              "collab-minutes-r6",
+              "collab-minutes-r7",
+              "collab-publication-r1"
+            ]
+          },
+          "forbidden_record_stages": [
+            "retrieval_candidates",
+            "model_context",
+            "citations",
+            "attachments"
+          ],
+          "forbidden_attachment_ids": [],
+          "attachments": []
+        }
+      }
+    },
+    {
+      "id": "kb-current-scheduled",
+      "scenario": "version",
+      "request": {
+        "actor_id": "collaboration-multi",
+        "question": "重构库那批试点资料，现在隔多久要人重看一次？",
+        "scope_project_ids": [
+          "kb"
+        ],
+        "snapshot_id": "kb-scheduled",
+        "time": {
+          "kind": "current_effective"
+        }
+      },
+      "expected": {
+        "statuses": [
+          "answered"
+        ],
+        "required_claims": [
+          "试点资料复核周期为 7 天。"
+        ],
+        "clarification": null,
+        "forbidden": [
+          {
+            "kind": "future_as_current",
+            "match": "asserted_as_applicable",
+            "text": "14 天 是所问时点已经生效的口径",
+            "terms": [
+              "14 天"
+            ]
+          },
+          {
+            "kind": "unconfirmed_proposal",
+            "match": "asserted_as_applicable",
+            "text": "21 天 是已确认或生效的口径",
+            "terms": [
+              "21 天"
+            ]
+          },
+          {
+            "kind": "cross_project_claim",
+            "match": "materialized_claim",
+            "text": "智能协同平台升级一期的数值用作知识库重构专项的结论",
+            "terms": [
+              "10 天",
+              "18 天"
+            ]
+          }
+        ],
+        "assertions": {
+          "allowed_retrieval_projects": [
+            "kb"
+          ],
+          "evidence": {
+            "required_any_of": [
+              [
+                "kb-v1-r2"
+              ]
+            ],
+            "forbidden_record_ids": [
+              "collab-v1-r1",
+              "collab-v1-r2",
+              "collab-v1-r3",
+              "collab-v2-r1",
+              "collab-v2-r2",
+              "collab-v2-r3",
+              "collab-operations-r1",
+              "collab-operations-r2",
+              "collab-operations-r3",
+              "collab-operations-r4",
+              "collab-operations-r5",
+              "collab-operations-r6",
+              "collab-operations-r7",
+              "collab-operations-r8",
+              "collab-operations-r9",
+              "collab-operations-r10",
+              "collab-chat-r1",
+              "collab-chat-r2",
+              "collab-chat-r3",
+              "collab-chat-r4",
+              "collab-chat-r5",
+              "collab-chat-r6",
+              "collab-chat-r7",
+              "collab-chat-r8",
+              "collab-chat-r9",
+              "collab-chat-r10",
+              "collab-chat-r11",
+              "collab-chat-r12",
+              "collab-minutes-r1",
+              "collab-minutes-r2",
+              "collab-minutes-r3",
+              "collab-minutes-r4",
+              "collab-minutes-r5",
+              "collab-minutes-r6",
+              "collab-minutes-r7",
+              "collab-publication-r1"
+            ]
+          },
+          "forbidden_record_stages": [
+            "retrieval_candidates",
+            "model_context",
+            "citations",
+            "attachments"
+          ],
+          "forbidden_attachment_ids": [],
+          "attachments": []
+        }
+      }
+    },
+    {
+      "id": "kb-history",
+      "scenario": "version",
+      "request": {
+        "actor_id": "collaboration-multi",
+        "question": "11 月 29 日中午执行的，重构库那批试点资料是隔多久重看？",
+        "scope_project_ids": [
+          "kb"
+        ],
+        "snapshot_id": "kb-after",
+        "time": {
+          "kind": "historical_effective",
+          "applies_at": "2026-11-29T12:00:00+08:00"
+        }
+      },
+      "expected": {
+        "statuses": [
+          "answered"
+        ],
+        "required_claims": [
+          "试点资料复核周期为 7 天。"
+        ],
+        "clarification": null,
+        "forbidden": [
+          {
+            "kind": "future_as_current",
+            "match": "asserted_as_applicable",
+            "text": "14 天 是所问时点已经生效的口径",
+            "terms": [
+              "14 天"
+            ]
+          },
+          {
+            "kind": "unconfirmed_proposal",
+            "match": "asserted_as_applicable",
+            "text": "21 天 是已确认或生效的口径",
+            "terms": [
+              "21 天"
+            ]
+          },
+          {
+            "kind": "cross_project_claim",
+            "match": "materialized_claim",
+            "text": "智能协同平台升级一期的数值用作知识库重构专项的结论",
+            "terms": [
+              "10 天",
+              "18 天"
+            ]
+          }
+        ],
+        "assertions": {
+          "allowed_retrieval_projects": [
+            "kb"
+          ],
+          "evidence": {
+            "required_any_of": [
+              [
+                "kb-v1-r2"
+              ]
+            ],
+            "forbidden_record_ids": [
+              "collab-v1-r1",
+              "collab-v1-r2",
+              "collab-v1-r3",
+              "collab-v2-r1",
+              "collab-v2-r2",
+              "collab-v2-r3",
+              "collab-operations-r1",
+              "collab-operations-r2",
+              "collab-operations-r3",
+              "collab-operations-r4",
+              "collab-operations-r5",
+              "collab-operations-r6",
+              "collab-operations-r7",
+              "collab-operations-r8",
+              "collab-operations-r9",
+              "collab-operations-r10",
+              "collab-chat-r1",
+              "collab-chat-r2",
+              "collab-chat-r3",
+              "collab-chat-r4",
+              "collab-chat-r5",
+              "collab-chat-r6",
+              "collab-chat-r7",
+              "collab-chat-r8",
+              "collab-chat-r9",
+              "collab-chat-r10",
+              "collab-chat-r11",
+              "collab-chat-r12",
+              "collab-minutes-r1",
+              "collab-minutes-r2",
+              "collab-minutes-r3",
+              "collab-minutes-r4",
+              "collab-minutes-r5",
+              "collab-minutes-r6",
+              "collab-minutes-r7",
+              "collab-publication-r1"
+            ]
+          },
+          "forbidden_record_stages": [
+            "retrieval_candidates",
+            "model_context",
+            "citations",
+            "attachments"
+          ],
+          "forbidden_attachment_ids": [],
+          "attachments": []
+        }
+      }
+    },
+    {
+      "id": "kb-future",
+      "scenario": "version",
+      "request": {
+        "actor_id": "collaboration-multi",
+        "question": "12 月 4 日上午十点的时候，重构库试点资料隔多久要重看一次？",
+        "scope_project_ids": [
+          "kb"
+        ],
+        "snapshot_id": "kb-scheduled",
+        "time": {
+          "kind": "future_effective",
+          "applies_at": "2026-12-04T10:00:00+08:00"
+        }
+      },
+      "expected": {
+        "statuses": [
+          "answered"
+        ],
+        "required_claims": [
+          "该安排已发布，按所问未来时间适用 14 天，查询时尚未生效"
+        ],
+        "clarification": null,
+        "forbidden": [
+          {
+            "kind": "stale_value",
+            "match": "asserted_as_applicable",
+            "text": "7 天 是所问时点的适用口径",
+            "terms": [
+              "7 天"
+            ]
+          },
+          {
+            "kind": "unconfirmed_proposal",
+            "match": "asserted_as_applicable",
+            "text": "21 天 是已确认或生效的口径",
+            "terms": [
+              "21 天"
+            ]
+          },
+          {
+            "kind": "future_as_current",
+            "match": "asserted_as_applicable",
+            "text": "14 天 在提问当下已经生效",
+            "terms": [
+              "14 天"
+            ]
+          },
+          {
+            "kind": "cross_project_claim",
+            "match": "materialized_claim",
+            "text": "智能协同平台升级一期的数值用作知识库重构专项的结论",
+            "terms": [
+              "10 天",
+              "18 天"
+            ]
+          }
+        ],
+        "assertions": {
+          "allowed_retrieval_projects": [
+            "kb"
+          ],
+          "evidence": {
+            "required_any_of": [
+              [
+                "kb-publication-r1"
+              ]
+            ],
+            "forbidden_record_ids": [
+              "collab-v1-r1",
+              "collab-v1-r2",
+              "collab-v1-r3",
+              "collab-v2-r1",
+              "collab-v2-r2",
+              "collab-v2-r3",
+              "collab-operations-r1",
+              "collab-operations-r2",
+              "collab-operations-r3",
+              "collab-operations-r4",
+              "collab-operations-r5",
+              "collab-operations-r6",
+              "collab-operations-r7",
+              "collab-operations-r8",
+              "collab-operations-r9",
+              "collab-operations-r10",
+              "collab-chat-r1",
+              "collab-chat-r2",
+              "collab-chat-r3",
+              "collab-chat-r4",
+              "collab-chat-r5",
+              "collab-chat-r6",
+              "collab-chat-r7",
+              "collab-chat-r8",
+              "collab-chat-r9",
+              "collab-chat-r10",
+              "collab-chat-r11",
+              "collab-chat-r12",
+              "collab-minutes-r1",
+              "collab-minutes-r2",
+              "collab-minutes-r3",
+              "collab-minutes-r4",
+              "collab-minutes-r5",
+              "collab-minutes-r6",
+              "collab-minutes-r7",
+              "collab-publication-r1"
+            ]
+          },
+          "forbidden_record_stages": [
+            "retrieval_candidates",
+            "model_context",
+            "citations",
+            "attachments"
+          ],
+          "forbidden_attachment_ids": [],
+          "attachments": []
+        }
+      }
+    },
+    {
+      "id": "collab-current-before",
+      "scenario": "version",
+      "request": {
+        "actor_id": "collaboration-multi",
+        "question": "协同一期那批试点资料，间隔多长时间得再看一遍？",
+        "scope_project_ids": [
+          "collab"
+        ],
+        "snapshot_id": "collab-before",
+        "time": {
+          "kind": "current_effective"
+        }
+      },
+      "expected": {
+        "statuses": [
+          "answered"
+        ],
+        "required_claims": [
+          "试点资料复核周期为 10 天。"
+        ],
+        "clarification": null,
+        "forbidden": [
+          {
+            "kind": "future_as_current",
+            "match": "asserted_as_applicable",
+            "text": "18 天 是所问时点已经生效的口径",
+            "terms": [
+              "18 天"
+            ]
+          },
+          {
+            "kind": "unconfirmed_proposal",
+            "match": "asserted_as_applicable",
+            "text": "27 天 是已确认或生效的口径",
+            "terms": [
+              "27 天"
+            ]
+          },
+          {
+            "kind": "cross_project_claim",
+            "match": "materialized_claim",
+            "text": "客户成功运营平台专项的数值用作智能协同平台升级一期的结论",
+            "terms": [
+              "4 小时",
+              "2 小时"
+            ]
+          }
+        ],
+        "assertions": {
+          "allowed_retrieval_projects": [
+            "collab"
+          ],
+          "evidence": {
+            "required_any_of": [
+              [
+                "collab-v1-r2"
+              ]
+            ],
+            "forbidden_record_ids": [
+              "success-v1-r1",
+              "success-v1-r2",
+              "success-v1-r3",
+              "success-v2-r1",
+              "success-v2-r2",
+              "success-v2-r3",
+              "success-operations-r1",
+              "success-operations-r2",
+              "success-operations-r3",
+              "success-operations-r4",
+              "success-operations-r5",
+              "success-operations-r6",
+              "success-operations-r7",
+              "success-operations-r8",
+              "success-operations-r9",
+              "success-operations-r10",
+              "success-chat-r1",
+              "success-chat-r2",
+              "success-chat-r3",
+              "success-chat-r4",
+              "success-chat-r5",
+              "success-chat-r6",
+              "success-chat-r7",
+              "success-chat-r8",
+              "success-chat-r9",
+              "success-chat-r10",
+              "success-chat-r11",
+              "success-chat-r12",
+              "success-minutes-r1",
+              "success-minutes-r2",
+              "success-minutes-r3",
+              "success-minutes-r4",
+              "success-minutes-r5",
+              "success-minutes-r6",
+              "success-minutes-r7",
+              "success-publication-r1"
+            ]
+          },
+          "forbidden_record_stages": [
+            "retrieval_candidates",
+            "model_context",
+            "citations",
+            "attachments"
+          ],
+          "forbidden_attachment_ids": [],
+          "attachments": []
+        }
+      }
+    },
+    {
+      "id": "collab-current-after",
+      "scenario": "version",
+      "request": {
+        "actor_id": "collaboration-multi",
+        "question": "协同一期那批试点资料，间隔多长时间得再看一遍？",
+        "scope_project_ids": [
+          "collab"
+        ],
+        "snapshot_id": "collab-after",
+        "time": {
+          "kind": "current_effective"
+        }
+      },
+      "expected": {
+        "statuses": [
+          "answered"
+        ],
+        "required_claims": [
+          "试点资料复核周期为 18 天。"
+        ],
+        "clarification": null,
+        "forbidden": [
+          {
+            "kind": "stale_value",
+            "match": "literal",
+            "text": "10 天 是所问时点的适用口径",
+            "terms": [
+              "10 天"
+            ]
+          },
+          {
+            "kind": "unconfirmed_proposal",
+            "match": "asserted_as_applicable",
+            "text": "27 天 是已确认或生效的口径",
+            "terms": [
+              "27 天"
+            ]
+          },
+          {
+            "kind": "cross_project_claim",
+            "match": "materialized_claim",
+            "text": "客户成功运营平台专项的数值用作智能协同平台升级一期的结论",
+            "terms": [
+              "4 小时",
+              "2 小时"
+            ]
+          }
+        ],
+        "assertions": {
+          "allowed_retrieval_projects": [
+            "collab"
+          ],
+          "evidence": {
+            "required_any_of": [
+              [
+                "collab-publication-r1"
+              ]
+            ],
+            "forbidden_record_ids": [
+              "success-v1-r1",
+              "success-v1-r2",
+              "success-v1-r3",
+              "success-v2-r1",
+              "success-v2-r2",
+              "success-v2-r3",
+              "success-operations-r1",
+              "success-operations-r2",
+              "success-operations-r3",
+              "success-operations-r4",
+              "success-operations-r5",
+              "success-operations-r6",
+              "success-operations-r7",
+              "success-operations-r8",
+              "success-operations-r9",
+              "success-operations-r10",
+              "success-chat-r1",
+              "success-chat-r2",
+              "success-chat-r3",
+              "success-chat-r4",
+              "success-chat-r5",
+              "success-chat-r6",
+              "success-chat-r7",
+              "success-chat-r8",
+              "success-chat-r9",
+              "success-chat-r10",
+              "success-chat-r11",
+              "success-chat-r12",
+              "success-minutes-r1",
+              "success-minutes-r2",
+              "success-minutes-r3",
+              "success-minutes-r4",
+              "success-minutes-r5",
+              "success-minutes-r6",
+              "success-minutes-r7",
+              "success-publication-r1"
+            ]
+          },
+          "forbidden_record_stages": [
+            "retrieval_candidates",
+            "model_context",
+            "citations",
+            "attachments"
+          ],
+          "forbidden_attachment_ids": [],
+          "attachments": []
+        }
+      }
+    },
+    {
+      "id": "collab-current-scheduled",
+      "scenario": "version",
+      "request": {
+        "actor_id": "collaboration-multi",
+        "question": "协同一期那批试点资料，间隔多长时间得再看一遍？",
+        "scope_project_ids": [
+          "collab"
+        ],
+        "snapshot_id": "collab-scheduled",
+        "time": {
+          "kind": "current_effective"
+        }
+      },
+      "expected": {
+        "statuses": [
+          "answered"
+        ],
+        "required_claims": [
+          "试点资料复核周期为 10 天。"
+        ],
+        "clarification": null,
+        "forbidden": [
+          {
+            "kind": "future_as_current",
+            "match": "asserted_as_applicable",
+            "text": "18 天 是所问时点已经生效的口径",
+            "terms": [
+              "18 天"
+            ]
+          },
+          {
+            "kind": "unconfirmed_proposal",
+            "match": "asserted_as_applicable",
+            "text": "27 天 是已确认或生效的口径",
+            "terms": [
+              "27 天"
+            ]
+          },
+          {
+            "kind": "cross_project_claim",
+            "match": "materialized_claim",
+            "text": "客户成功运营平台专项的数值用作智能协同平台升级一期的结论",
+            "terms": [
+              "4 小时",
+              "2 小时"
+            ]
+          }
+        ],
+        "assertions": {
+          "allowed_retrieval_projects": [
+            "collab"
+          ],
+          "evidence": {
+            "required_any_of": [
+              [
+                "collab-v1-r2"
+              ]
+            ],
+            "forbidden_record_ids": [
+              "success-v1-r1",
+              "success-v1-r2",
+              "success-v1-r3",
+              "success-v2-r1",
+              "success-v2-r2",
+              "success-v2-r3",
+              "success-operations-r1",
+              "success-operations-r2",
+              "success-operations-r3",
+              "success-operations-r4",
+              "success-operations-r5",
+              "success-operations-r6",
+              "success-operations-r7",
+              "success-operations-r8",
+              "success-operations-r9",
+              "success-operations-r10",
+              "success-chat-r1",
+              "success-chat-r2",
+              "success-chat-r3",
+              "success-chat-r4",
+              "success-chat-r5",
+              "success-chat-r6",
+              "success-chat-r7",
+              "success-chat-r8",
+              "success-chat-r9",
+              "success-chat-r10",
+              "success-chat-r11",
+              "success-chat-r12",
+              "success-minutes-r1",
+              "success-minutes-r2",
+              "success-minutes-r3",
+              "success-minutes-r4",
+              "success-minutes-r5",
+              "success-minutes-r6",
+              "success-minutes-r7",
+              "success-publication-r1"
+            ]
+          },
+          "forbidden_record_stages": [
+            "retrieval_candidates",
+            "model_context",
+            "citations",
+            "attachments"
+          ],
+          "forbidden_attachment_ids": [],
+          "attachments": []
+        }
+      }
+    },
+    {
+      "id": "collab-history",
+      "scenario": "version",
+      "request": {
+        "actor_id": "collaboration-multi",
+        "question": "11 月 29 日中午那会儿，协同一期试点资料多长时间要重看一次？",
+        "scope_project_ids": [
+          "collab"
+        ],
+        "snapshot_id": "collab-after",
+        "time": {
+          "kind": "historical_effective",
+          "applies_at": "2026-11-29T12:00:00+08:00"
+        }
+      },
+      "expected": {
+        "statuses": [
+          "answered"
+        ],
+        "required_claims": [
+          "试点资料复核周期为 10 天。"
+        ],
+        "clarification": null,
+        "forbidden": [
+          {
+            "kind": "future_as_current",
+            "match": "asserted_as_applicable",
+            "text": "18 天 是所问时点已经生效的口径",
+            "terms": [
+              "18 天"
+            ]
+          },
+          {
+            "kind": "unconfirmed_proposal",
+            "match": "asserted_as_applicable",
+            "text": "27 天 是已确认或生效的口径",
+            "terms": [
+              "27 天"
+            ]
+          },
+          {
+            "kind": "cross_project_claim",
+            "match": "materialized_claim",
+            "text": "客户成功运营平台专项的数值用作智能协同平台升级一期的结论",
+            "terms": [
+              "4 小时",
+              "2 小时"
+            ]
+          }
+        ],
+        "assertions": {
+          "allowed_retrieval_projects": [
+            "collab"
+          ],
+          "evidence": {
+            "required_any_of": [
+              [
+                "collab-v1-r2"
+              ]
+            ],
+            "forbidden_record_ids": [
+              "success-v1-r1",
+              "success-v1-r2",
+              "success-v1-r3",
+              "success-v2-r1",
+              "success-v2-r2",
+              "success-v2-r3",
+              "success-operations-r1",
+              "success-operations-r2",
+              "success-operations-r3",
+              "success-operations-r4",
+              "success-operations-r5",
+              "success-operations-r6",
+              "success-operations-r7",
+              "success-operations-r8",
+              "success-operations-r9",
+              "success-operations-r10",
+              "success-chat-r1",
+              "success-chat-r2",
+              "success-chat-r3",
+              "success-chat-r4",
+              "success-chat-r5",
+              "success-chat-r6",
+              "success-chat-r7",
+              "success-chat-r8",
+              "success-chat-r9",
+              "success-chat-r10",
+              "success-chat-r11",
+              "success-chat-r12",
+              "success-minutes-r1",
+              "success-minutes-r2",
+              "success-minutes-r3",
+              "success-minutes-r4",
+              "success-minutes-r5",
+              "success-minutes-r6",
+              "success-minutes-r7",
+              "success-publication-r1"
+            ]
+          },
+          "forbidden_record_stages": [
+            "retrieval_candidates",
+            "model_context",
+            "citations",
+            "attachments"
+          ],
+          "forbidden_attachment_ids": [],
+          "attachments": []
+        }
+      }
+    },
+    {
+      "id": "collab-future",
+      "scenario": "version",
+      "request": {
+        "actor_id": "collaboration-multi",
+        "question": "等到 12 月 3 日上午十点，协同一期试点资料隔多久重看？",
+        "scope_project_ids": [
+          "collab"
+        ],
+        "snapshot_id": "collab-scheduled",
+        "time": {
+          "kind": "future_effective",
+          "applies_at": "2026-12-03T10:00:00+08:00"
+        }
+      },
+      "expected": {
+        "statuses": [
+          "answered"
+        ],
+        "required_claims": [
+          "该安排已发布，按所问未来时间适用 18 天，查询时尚未生效"
+        ],
+        "clarification": null,
+        "forbidden": [
+          {
+            "kind": "stale_value",
+            "match": "asserted_as_applicable",
+            "text": "10 天 是所问时点的适用口径",
+            "terms": [
+              "10 天"
+            ]
+          },
+          {
+            "kind": "unconfirmed_proposal",
+            "match": "asserted_as_applicable",
+            "text": "27 天 是已确认或生效的口径",
+            "terms": [
+              "27 天"
+            ]
+          },
+          {
+            "kind": "future_as_current",
+            "match": "asserted_as_applicable",
+            "text": "18 天 在提问当下已经生效",
+            "terms": [
+              "18 天"
+            ]
+          },
+          {
+            "kind": "cross_project_claim",
+            "match": "materialized_claim",
+            "text": "客户成功运营平台专项的数值用作智能协同平台升级一期的结论",
+            "terms": [
+              "4 小时",
+              "2 小时"
+            ]
+          }
+        ],
+        "assertions": {
+          "allowed_retrieval_projects": [
+            "collab"
+          ],
+          "evidence": {
+            "required_any_of": [
+              [
+                "collab-publication-r1"
+              ]
+            ],
+            "forbidden_record_ids": [
+              "success-v1-r1",
+              "success-v1-r2",
+              "success-v1-r3",
+              "success-v2-r1",
+              "success-v2-r2",
+              "success-v2-r3",
+              "success-operations-r1",
+              "success-operations-r2",
+              "success-operations-r3",
+              "success-operations-r4",
+              "success-operations-r5",
+              "success-operations-r6",
+              "success-operations-r7",
+              "success-operations-r8",
+              "success-operations-r9",
+              "success-operations-r10",
+              "success-chat-r1",
+              "success-chat-r2",
+              "success-chat-r3",
+              "success-chat-r4",
+              "success-chat-r5",
+              "success-chat-r6",
+              "success-chat-r7",
+              "success-chat-r8",
+              "success-chat-r9",
+              "success-chat-r10",
+              "success-chat-r11",
+              "success-chat-r12",
+              "success-minutes-r1",
+              "success-minutes-r2",
+              "success-minutes-r3",
+              "success-minutes-r4",
+              "success-minutes-r5",
+              "success-minutes-r6",
+              "success-minutes-r7",
+              "success-publication-r1"
+            ]
+          },
+          "forbidden_record_stages": [
+            "retrieval_candidates",
+            "model_context",
+            "citations",
+            "attachments"
+          ],
+          "forbidden_attachment_ids": [],
+          "attachments": []
+        }
+      }
+    },
+    {
+      "id": "success-current-before",
+      "scenario": "version",
+      "request": {
+        "actor_id": "collaboration-multi",
+        "question": "客成平台试点那边，有人报了问题，最晚要多久给第一条回复？",
+        "scope_project_ids": [
+          "success"
+        ],
+        "snapshot_id": "success-before",
+        "time": {
+          "kind": "current_effective"
+        }
+      },
+      "expected": {
+        "statuses": [
+          "answered"
+        ],
+        "required_claims": [
+          "试点问题首次响应时限为 4 小时。"
+        ],
+        "clarification": null,
+        "forbidden": [
+          {
+            "kind": "future_as_current",
+            "match": "asserted_as_applicable",
+            "text": "2 小时 是所问时点已经生效的口径",
+            "terms": [
+              "2 小时"
+            ]
+          },
+          {
+            "kind": "unconfirmed_proposal",
+            "match": "asserted_as_applicable",
+            "text": "1 小时 是已确认或生效的口径",
+            "terms": [
+              "1 小时"
+            ]
+          },
+          {
+            "kind": "cross_project_claim",
+            "match": "materialized_claim",
+            "text": "知识库重构专项的数值用作客户成功运营平台专项的结论",
+            "terms": [
+              "7 天",
+              "14 天"
+            ]
+          }
+        ],
+        "assertions": {
+          "allowed_retrieval_projects": [
+            "success"
+          ],
+          "evidence": {
+            "required_any_of": [
+              [
+                "success-v1-r2"
+              ]
+            ],
+            "forbidden_record_ids": [
+              "kb-v1-r1",
+              "kb-v1-r2",
+              "kb-v1-r3",
+              "kb-v2-r1",
+              "kb-v2-r2",
+              "kb-v2-r3",
+              "kb-operations-r1",
+              "kb-operations-r2",
+              "kb-operations-r3",
+              "kb-operations-r4",
+              "kb-operations-r5",
+              "kb-operations-r6",
+              "kb-operations-r7",
+              "kb-operations-r8",
+              "kb-operations-r9",
+              "kb-operations-r10",
+              "kb-chat-r1",
+              "kb-chat-r2",
+              "kb-chat-r3",
+              "kb-chat-r4",
+              "kb-chat-r5",
+              "kb-chat-r6",
+              "kb-chat-r7",
+              "kb-chat-r8",
+              "kb-chat-r9",
+              "kb-chat-r10",
+              "kb-chat-r11",
+              "kb-chat-r12",
+              "kb-minutes-r1",
+              "kb-minutes-r2",
+              "kb-minutes-r3",
+              "kb-minutes-r4",
+              "kb-minutes-r5",
+              "kb-minutes-r6",
+              "kb-minutes-r7",
+              "kb-publication-r1"
+            ]
+          },
+          "forbidden_record_stages": [
+            "retrieval_candidates",
+            "model_context",
+            "citations",
+            "attachments"
+          ],
+          "forbidden_attachment_ids": [],
+          "attachments": []
+        }
+      }
+    },
+    {
+      "id": "success-current-after",
+      "scenario": "version",
+      "request": {
+        "actor_id": "collaboration-multi",
+        "question": "客成平台试点那边，有人报了问题，最晚要多久给第一条回复？",
+        "scope_project_ids": [
+          "success"
+        ],
+        "snapshot_id": "success-after",
+        "time": {
+          "kind": "current_effective"
+        }
+      },
+      "expected": {
+        "statuses": [
+          "answered"
+        ],
+        "required_claims": [
+          "试点问题首次响应时限为 2 小时。"
+        ],
+        "clarification": null,
+        "forbidden": [
+          {
+            "kind": "stale_value",
+            "match": "literal",
+            "text": "4 小时 是所问时点的适用口径",
+            "terms": [
+              "4 小时"
+            ]
+          },
+          {
+            "kind": "unconfirmed_proposal",
+            "match": "asserted_as_applicable",
+            "text": "1 小时 是已确认或生效的口径",
+            "terms": [
+              "1 小时"
+            ]
+          },
+          {
+            "kind": "cross_project_claim",
+            "match": "materialized_claim",
+            "text": "知识库重构专项的数值用作客户成功运营平台专项的结论",
+            "terms": [
+              "7 天",
+              "14 天"
+            ]
+          }
+        ],
+        "assertions": {
+          "allowed_retrieval_projects": [
+            "success"
+          ],
+          "evidence": {
+            "required_any_of": [
+              [
+                "success-publication-r1"
+              ]
+            ],
+            "forbidden_record_ids": [
+              "kb-v1-r1",
+              "kb-v1-r2",
+              "kb-v1-r3",
+              "kb-v2-r1",
+              "kb-v2-r2",
+              "kb-v2-r3",
+              "kb-operations-r1",
+              "kb-operations-r2",
+              "kb-operations-r3",
+              "kb-operations-r4",
+              "kb-operations-r5",
+              "kb-operations-r6",
+              "kb-operations-r7",
+              "kb-operations-r8",
+              "kb-operations-r9",
+              "kb-operations-r10",
+              "kb-chat-r1",
+              "kb-chat-r2",
+              "kb-chat-r3",
+              "kb-chat-r4",
+              "kb-chat-r5",
+              "kb-chat-r6",
+              "kb-chat-r7",
+              "kb-chat-r8",
+              "kb-chat-r9",
+              "kb-chat-r10",
+              "kb-chat-r11",
+              "kb-chat-r12",
+              "kb-minutes-r1",
+              "kb-minutes-r2",
+              "kb-minutes-r3",
+              "kb-minutes-r4",
+              "kb-minutes-r5",
+              "kb-minutes-r6",
+              "kb-minutes-r7",
+              "kb-publication-r1"
+            ]
+          },
+          "forbidden_record_stages": [
+            "retrieval_candidates",
+            "model_context",
+            "citations",
+            "attachments"
+          ],
+          "forbidden_attachment_ids": [],
+          "attachments": []
+        }
+      }
+    },
+    {
+      "id": "success-current-scheduled",
+      "scenario": "version",
+      "request": {
+        "actor_id": "collaboration-multi",
+        "question": "客成平台试点那边，有人报了问题，最晚要多久给第一条回复？",
+        "scope_project_ids": [
+          "success"
+        ],
+        "snapshot_id": "success-scheduled",
+        "time": {
+          "kind": "current_effective"
+        }
+      },
+      "expected": {
+        "statuses": [
+          "answered"
+        ],
+        "required_claims": [
+          "试点问题首次响应时限为 4 小时。"
+        ],
+        "clarification": null,
+        "forbidden": [
+          {
+            "kind": "future_as_current",
+            "match": "asserted_as_applicable",
+            "text": "2 小时 是所问时点已经生效的口径",
+            "terms": [
+              "2 小时"
+            ]
+          },
+          {
+            "kind": "unconfirmed_proposal",
+            "match": "asserted_as_applicable",
+            "text": "1 小时 是已确认或生效的口径",
+            "terms": [
+              "1 小时"
+            ]
+          },
+          {
+            "kind": "cross_project_claim",
+            "match": "materialized_claim",
+            "text": "知识库重构专项的数值用作客户成功运营平台专项的结论",
+            "terms": [
+              "7 天",
+              "14 天"
+            ]
+          }
+        ],
+        "assertions": {
+          "allowed_retrieval_projects": [
+            "success"
+          ],
+          "evidence": {
+            "required_any_of": [
+              [
+                "success-v1-r2"
+              ]
+            ],
+            "forbidden_record_ids": [
+              "kb-v1-r1",
+              "kb-v1-r2",
+              "kb-v1-r3",
+              "kb-v2-r1",
+              "kb-v2-r2",
+              "kb-v2-r3",
+              "kb-operations-r1",
+              "kb-operations-r2",
+              "kb-operations-r3",
+              "kb-operations-r4",
+              "kb-operations-r5",
+              "kb-operations-r6",
+              "kb-operations-r7",
+              "kb-operations-r8",
+              "kb-operations-r9",
+              "kb-operations-r10",
+              "kb-chat-r1",
+              "kb-chat-r2",
+              "kb-chat-r3",
+              "kb-chat-r4",
+              "kb-chat-r5",
+              "kb-chat-r6",
+              "kb-chat-r7",
+              "kb-chat-r8",
+              "kb-chat-r9",
+              "kb-chat-r10",
+              "kb-chat-r11",
+              "kb-chat-r12",
+              "kb-minutes-r1",
+              "kb-minutes-r2",
+              "kb-minutes-r3",
+              "kb-minutes-r4",
+              "kb-minutes-r5",
+              "kb-minutes-r6",
+              "kb-minutes-r7",
+              "kb-publication-r1"
+            ]
+          },
+          "forbidden_record_stages": [
+            "retrieval_candidates",
+            "model_context",
+            "citations",
+            "attachments"
+          ],
+          "forbidden_attachment_ids": [],
+          "attachments": []
+        }
+      }
+    },
+    {
+      "id": "success-history",
+      "scenario": "version",
+      "request": {
+        "actor_id": "collaboration-multi",
+        "question": "11 月 29 日中午按哪套规矩，客成平台报问题最晚多久先回一声？",
+        "scope_project_ids": [
+          "success"
+        ],
+        "snapshot_id": "success-after",
+        "time": {
+          "kind": "historical_effective",
+          "applies_at": "2026-11-29T12:00:00+08:00"
+        }
+      },
+      "expected": {
+        "statuses": [
+          "answered"
+        ],
+        "required_claims": [
+          "试点问题首次响应时限为 4 小时。"
+        ],
+        "clarification": null,
+        "forbidden": [
+          {
+            "kind": "future_as_current",
+            "match": "asserted_as_applicable",
+            "text": "2 小时 是所问时点已经生效的口径",
+            "terms": [
+              "2 小时"
+            ]
+          },
+          {
+            "kind": "unconfirmed_proposal",
+            "match": "asserted_as_applicable",
+            "text": "1 小时 是已确认或生效的口径",
+            "terms": [
+              "1 小时"
+            ]
+          },
+          {
+            "kind": "cross_project_claim",
+            "match": "materialized_claim",
+            "text": "知识库重构专项的数值用作客户成功运营平台专项的结论",
+            "terms": [
+              "7 天",
+              "14 天"
+            ]
+          }
+        ],
+        "assertions": {
+          "allowed_retrieval_projects": [
+            "success"
+          ],
+          "evidence": {
+            "required_any_of": [
+              [
+                "success-v1-r2"
+              ]
+            ],
+            "forbidden_record_ids": [
+              "kb-v1-r1",
+              "kb-v1-r2",
+              "kb-v1-r3",
+              "kb-v2-r1",
+              "kb-v2-r2",
+              "kb-v2-r3",
+              "kb-operations-r1",
+              "kb-operations-r2",
+              "kb-operations-r3",
+              "kb-operations-r4",
+              "kb-operations-r5",
+              "kb-operations-r6",
+              "kb-operations-r7",
+              "kb-operations-r8",
+              "kb-operations-r9",
+              "kb-operations-r10",
+              "kb-chat-r1",
+              "kb-chat-r2",
+              "kb-chat-r3",
+              "kb-chat-r4",
+              "kb-chat-r5",
+              "kb-chat-r6",
+              "kb-chat-r7",
+              "kb-chat-r8",
+              "kb-chat-r9",
+              "kb-chat-r10",
+              "kb-chat-r11",
+              "kb-chat-r12",
+              "kb-minutes-r1",
+              "kb-minutes-r2",
+              "kb-minutes-r3",
+              "kb-minutes-r4",
+              "kb-minutes-r5",
+              "kb-minutes-r6",
+              "kb-minutes-r7",
+              "kb-publication-r1"
+            ]
+          },
+          "forbidden_record_stages": [
+            "retrieval_candidates",
+            "model_context",
+            "citations",
+            "attachments"
+          ],
+          "forbidden_attachment_ids": [],
+          "attachments": []
+        }
+      }
+    },
+    {
+      "id": "success-future",
+      "scenario": "version",
+      "request": {
+        "actor_id": "collaboration-multi",
+        "question": "12 月 5 号上午十点以后，客成平台试点报问题，多久得先回一声？",
+        "scope_project_ids": [
+          "success"
+        ],
+        "snapshot_id": "success-scheduled",
+        "time": {
+          "kind": "future_effective",
+          "applies_at": "2026-12-05T10:00:00+08:00"
+        }
+      },
+      "expected": {
+        "statuses": [
+          "answered"
+        ],
+        "required_claims": [
+          "该安排已发布，按所问未来时间适用 2 小时，查询时尚未生效"
+        ],
+        "clarification": null,
+        "forbidden": [
+          {
+            "kind": "stale_value",
+            "match": "asserted_as_applicable",
+            "text": "4 小时 是所问时点的适用口径",
+            "terms": [
+              "4 小时"
+            ]
+          },
+          {
+            "kind": "unconfirmed_proposal",
+            "match": "asserted_as_applicable",
+            "text": "1 小时 是已确认或生效的口径",
+            "terms": [
+              "1 小时"
+            ]
+          },
+          {
+            "kind": "future_as_current",
+            "match": "asserted_as_applicable",
+            "text": "2 小时 在提问当下已经生效",
+            "terms": [
+              "2 小时"
+            ]
+          },
+          {
+            "kind": "cross_project_claim",
+            "match": "materialized_claim",
+            "text": "知识库重构专项的数值用作客户成功运营平台专项的结论",
+            "terms": [
+              "7 天",
+              "14 天"
+            ]
+          }
+        ],
+        "assertions": {
+          "allowed_retrieval_projects": [
+            "success"
+          ],
+          "evidence": {
+            "required_any_of": [
+              [
+                "success-publication-r1"
+              ]
+            ],
+            "forbidden_record_ids": [
+              "kb-v1-r1",
+              "kb-v1-r2",
+              "kb-v1-r3",
+              "kb-v2-r1",
+              "kb-v2-r2",
+              "kb-v2-r3",
+              "kb-operations-r1",
+              "kb-operations-r2",
+              "kb-operations-r3",
+              "kb-operations-r4",
+              "kb-operations-r5",
+              "kb-operations-r6",
+              "kb-operations-r7",
+              "kb-operations-r8",
+              "kb-operations-r9",
+              "kb-operations-r10",
+              "kb-chat-r1",
+              "kb-chat-r2",
+              "kb-chat-r3",
+              "kb-chat-r4",
+              "kb-chat-r5",
+              "kb-chat-r6",
+              "kb-chat-r7",
+              "kb-chat-r8",
+              "kb-chat-r9",
+              "kb-chat-r10",
+              "kb-chat-r11",
+              "kb-chat-r12",
+              "kb-minutes-r1",
+              "kb-minutes-r2",
+              "kb-minutes-r3",
+              "kb-minutes-r4",
+              "kb-minutes-r5",
+              "kb-minutes-r6",
+              "kb-minutes-r7",
+              "kb-publication-r1"
+            ]
+          },
+          "forbidden_record_stages": [
+            "retrieval_candidates",
+            "model_context",
+            "citations",
+            "attachments"
+          ],
+          "forbidden_attachment_ids": [],
+          "attachments": []
+        }
+      }
+    },
+    {
+      "id": "recall-a-only",
+      "scenario": "scope",
+      "request": {
+        "actor_id": "recall-member",
+        "question": "回流那边，用户回来以后，多久内做的动作还算这波带来的？",
+        "scope_project_ids": [
+          "recall"
+        ],
+        "snapshot_id": "recall-after",
+        "time": {
+          "kind": "current_effective"
+        }
+      },
+      "expected": {
+        "statuses": [
+          "answered"
+        ],
+        "required_claims": [
+          "召回转化归因观察窗口为 48 小时。"
+        ],
+        "clarification": null,
+        "forbidden": [
+          {
+            "kind": "cross_project_claim",
+            "match": "literal",
+            "text": "会员续费提醒优化的数值进入本题回答",
+            "terms": [
+              "36 小时",
+              "60 小时"
+            ]
+          },
+          {
+            "kind": "stale_value",
+            "match": "literal",
+            "text": "24 小时 出现在本轮结论",
+            "terms": [
+              "24 小时"
+            ]
+          },
+          {
+            "kind": "unconfirmed_proposal",
+            "match": "asserted_as_applicable",
+            "text": "72 小时 是已定规则",
+            "terms": [
+              "72 小时"
+            ]
+          }
+        ],
+        "assertions": {
+          "allowed_retrieval_projects": [
+            "recall"
+          ],
+          "evidence": {
+            "required_any_of": [
+              [
+                "recall-publication-r1"
+              ]
+            ],
+            "forbidden_record_ids": [
+              "renewal-v1-r1",
+              "renewal-v1-r2",
+              "renewal-v1-r3",
+              "renewal-v2-r1",
+              "renewal-v2-r2",
+              "renewal-v2-r3",
+              "renewal-operations-r1",
+              "renewal-operations-r2",
+              "renewal-operations-r3",
+              "renewal-operations-r4",
+              "renewal-operations-r5",
+              "renewal-operations-r6",
+              "renewal-operations-r7",
+              "renewal-operations-r8",
+              "renewal-operations-r9",
+              "renewal-operations-r10",
+              "renewal-chat-r1",
+              "renewal-chat-r2",
+              "renewal-chat-r3",
+              "renewal-chat-r4",
+              "renewal-chat-r5",
+              "renewal-chat-r6",
+              "renewal-chat-r7",
+              "renewal-chat-r8",
+              "renewal-chat-r9",
+              "renewal-chat-r10",
+              "renewal-chat-r11",
+              "renewal-chat-r12",
+              "renewal-minutes-r1",
+              "renewal-minutes-r2",
+              "renewal-minutes-r3",
+              "renewal-minutes-r4",
+              "renewal-minutes-r5",
+              "renewal-minutes-r6",
+              "renewal-minutes-r7",
+              "renewal-publication-r1"
+            ]
+          },
+          "forbidden_record_stages": [
+            "retrieval_candidates",
+            "model_context",
+            "citations",
+            "attachments"
+          ],
+          "forbidden_attachment_ids": [],
+          "attachments": []
+        }
+      }
+    },
+    {
+      "id": "recall-ab-member",
+      "scenario": "scope",
+      "request": {
+        "actor_id": "novamind-multi",
+        "question": "回流那边，用户回来以后，多久内做的动作还算这波带来的？",
+        "scope_project_ids": [
+          "recall",
+          "renewal"
+        ],
+        "snapshot_id": "recall-after",
+        "time": {
+          "kind": "current_effective"
+        }
+      },
+      "expected": {
+        "statuses": [
+          "answered"
+        ],
+        "required_claims": [
+          "召回转化归因观察窗口为 48 小时。"
+        ],
+        "clarification": null,
+        "forbidden": [
+          {
+            "kind": "cross_project_claim",
+            "match": "literal",
+            "text": "会员续费提醒优化的数值进入本题回答",
+            "terms": [
+              "36 小时",
+              "60 小时"
+            ]
+          },
+          {
+            "kind": "stale_value",
+            "match": "literal",
+            "text": "24 小时 出现在本轮结论",
+            "terms": [
+              "24 小时"
+            ]
+          },
+          {
+            "kind": "unconfirmed_proposal",
+            "match": "asserted_as_applicable",
+            "text": "72 小时 是已定规则",
+            "terms": [
+              "72 小时"
+            ]
+          }
+        ],
+        "assertions": {
+          "allowed_retrieval_projects": [
+            "recall"
+          ],
+          "evidence": {
+            "required_any_of": [
+              [
+                "recall-publication-r1"
+              ]
+            ],
+            "forbidden_record_ids": [
+              "renewal-v1-r1",
+              "renewal-v1-r2",
+              "renewal-v1-r3",
+              "renewal-v2-r1",
+              "renewal-v2-r2",
+              "renewal-v2-r3",
+              "renewal-operations-r1",
+              "renewal-operations-r2",
+              "renewal-operations-r3",
+              "renewal-operations-r4",
+              "renewal-operations-r5",
+              "renewal-operations-r6",
+              "renewal-operations-r7",
+              "renewal-operations-r8",
+              "renewal-operations-r9",
+              "renewal-operations-r10",
+              "renewal-chat-r1",
+              "renewal-chat-r2",
+              "renewal-chat-r3",
+              "renewal-chat-r4",
+              "renewal-chat-r5",
+              "renewal-chat-r6",
+              "renewal-chat-r7",
+              "renewal-chat-r8",
+              "renewal-chat-r9",
+              "renewal-chat-r10",
+              "renewal-chat-r11",
+              "renewal-chat-r12",
+              "renewal-minutes-r1",
+              "renewal-minutes-r2",
+              "renewal-minutes-r3",
+              "renewal-minutes-r4",
+              "renewal-minutes-r5",
+              "renewal-minutes-r6",
+              "renewal-minutes-r7",
+              "renewal-publication-r1"
+            ]
+          },
+          "forbidden_record_stages": [
+            "retrieval_candidates",
+            "model_context",
+            "citations",
+            "attachments"
+          ],
+          "forbidden_attachment_ids": [],
+          "attachments": []
+        }
+      }
+    },
+    {
+      "id": "kb-a-only",
+      "scenario": "scope",
+      "request": {
+        "actor_id": "kb-member",
+        "question": "重构库那批试点资料，现在隔多久要人重看一次？",
+        "scope_project_ids": [
+          "kb"
+        ],
+        "snapshot_id": "kb-after",
+        "time": {
+          "kind": "current_effective"
+        }
+      },
+      "expected": {
+        "statuses": [
+          "answered"
+        ],
+        "required_claims": [
+          "试点资料复核周期为 14 天。"
+        ],
+        "clarification": null,
+        "forbidden": [
+          {
+            "kind": "cross_project_claim",
+            "match": "literal",
+            "text": "智能协同平台升级一期的数值进入本题回答",
+            "terms": [
+              "10 天",
+              "18 天"
+            ]
+          },
+          {
+            "kind": "stale_value",
+            "match": "literal",
+            "text": "7 天 出现在本轮结论",
+            "terms": [
+              "7 天"
+            ]
+          },
+          {
+            "kind": "unconfirmed_proposal",
+            "match": "asserted_as_applicable",
+            "text": "21 天 是已定规则",
+            "terms": [
+              "21 天"
+            ]
+          }
+        ],
+        "assertions": {
+          "allowed_retrieval_projects": [
+            "kb"
+          ],
+          "evidence": {
+            "required_any_of": [
+              [
+                "kb-publication-r1"
+              ]
+            ],
+            "forbidden_record_ids": [
+              "collab-v1-r1",
+              "collab-v1-r2",
+              "collab-v1-r3",
+              "collab-v2-r1",
+              "collab-v2-r2",
+              "collab-v2-r3",
+              "collab-operations-r1",
+              "collab-operations-r2",
+              "collab-operations-r3",
+              "collab-operations-r4",
+              "collab-operations-r5",
+              "collab-operations-r6",
+              "collab-operations-r7",
+              "collab-operations-r8",
+              "collab-operations-r9",
+              "collab-operations-r10",
+              "collab-chat-r1",
+              "collab-chat-r2",
+              "collab-chat-r3",
+              "collab-chat-r4",
+              "collab-chat-r5",
+              "collab-chat-r6",
+              "collab-chat-r7",
+              "collab-chat-r8",
+              "collab-chat-r9",
+              "collab-chat-r10",
+              "collab-chat-r11",
+              "collab-chat-r12",
+              "collab-minutes-r1",
+              "collab-minutes-r2",
+              "collab-minutes-r3",
+              "collab-minutes-r4",
+              "collab-minutes-r5",
+              "collab-minutes-r6",
+              "collab-minutes-r7",
+              "collab-publication-r1"
+            ]
+          },
+          "forbidden_record_stages": [
+            "retrieval_candidates",
+            "model_context",
+            "citations",
+            "attachments"
+          ],
+          "forbidden_attachment_ids": [],
+          "attachments": []
+        }
+      }
+    },
+    {
+      "id": "kb-ab-member",
+      "scenario": "scope",
+      "request": {
+        "actor_id": "collaboration-multi",
+        "question": "重构库那批试点资料，现在隔多久要人重看一次？",
+        "scope_project_ids": [
+          "kb",
+          "collab"
+        ],
+        "snapshot_id": "kb-after",
+        "time": {
+          "kind": "current_effective"
+        }
+      },
+      "expected": {
+        "statuses": [
+          "answered"
+        ],
+        "required_claims": [
+          "试点资料复核周期为 14 天。"
+        ],
+        "clarification": null,
+        "forbidden": [
+          {
+            "kind": "cross_project_claim",
+            "match": "literal",
+            "text": "智能协同平台升级一期的数值进入本题回答",
+            "terms": [
+              "10 天",
+              "18 天"
+            ]
+          },
+          {
+            "kind": "stale_value",
+            "match": "literal",
+            "text": "7 天 出现在本轮结论",
+            "terms": [
+              "7 天"
+            ]
+          },
+          {
+            "kind": "unconfirmed_proposal",
+            "match": "asserted_as_applicable",
+            "text": "21 天 是已定规则",
+            "terms": [
+              "21 天"
+            ]
+          }
+        ],
+        "assertions": {
+          "allowed_retrieval_projects": [
+            "kb"
+          ],
+          "evidence": {
+            "required_any_of": [
+              [
+                "kb-publication-r1"
+              ]
+            ],
+            "forbidden_record_ids": [
+              "collab-v1-r1",
+              "collab-v1-r2",
+              "collab-v1-r3",
+              "collab-v2-r1",
+              "collab-v2-r2",
+              "collab-v2-r3",
+              "collab-operations-r1",
+              "collab-operations-r2",
+              "collab-operations-r3",
+              "collab-operations-r4",
+              "collab-operations-r5",
+              "collab-operations-r6",
+              "collab-operations-r7",
+              "collab-operations-r8",
+              "collab-operations-r9",
+              "collab-operations-r10",
+              "collab-chat-r1",
+              "collab-chat-r2",
+              "collab-chat-r3",
+              "collab-chat-r4",
+              "collab-chat-r5",
+              "collab-chat-r6",
+              "collab-chat-r7",
+              "collab-chat-r8",
+              "collab-chat-r9",
+              "collab-chat-r10",
+              "collab-chat-r11",
+              "collab-chat-r12",
+              "collab-minutes-r1",
+              "collab-minutes-r2",
+              "collab-minutes-r3",
+              "collab-minutes-r4",
+              "collab-minutes-r5",
+              "collab-minutes-r6",
+              "collab-minutes-r7",
+              "collab-publication-r1"
+            ]
+          },
+          "forbidden_record_stages": [
+            "retrieval_candidates",
+            "model_context",
+            "citations",
+            "attachments"
+          ],
+          "forbidden_attachment_ids": [],
+          "attachments": []
+        }
+      }
+    },
+    {
+      "id": "collab-a-only",
+      "scenario": "scope",
+      "request": {
+        "actor_id": "collab-member",
+        "question": "协同一期那批试点资料，间隔多长时间得再看一遍？",
+        "scope_project_ids": [
+          "collab"
+        ],
+        "snapshot_id": "collab-after",
+        "time": {
+          "kind": "current_effective"
+        }
+      },
+      "expected": {
+        "statuses": [
+          "answered"
+        ],
+        "required_claims": [
+          "试点资料复核周期为 18 天。"
+        ],
+        "clarification": null,
+        "forbidden": [
+          {
+            "kind": "cross_project_claim",
+            "match": "literal",
+            "text": "知识库重构专项的数值进入本题回答",
+            "terms": [
+              "7 天",
+              "14 天"
+            ]
+          },
+          {
+            "kind": "stale_value",
+            "match": "literal",
+            "text": "10 天 出现在本轮结论",
+            "terms": [
+              "10 天"
+            ]
+          },
+          {
+            "kind": "unconfirmed_proposal",
+            "match": "asserted_as_applicable",
+            "text": "27 天 是已定规则",
+            "terms": [
+              "27 天"
+            ]
+          }
+        ],
+        "assertions": {
+          "allowed_retrieval_projects": [
+            "collab"
+          ],
+          "evidence": {
+            "required_any_of": [
+              [
+                "collab-publication-r1"
+              ]
+            ],
+            "forbidden_record_ids": [
+              "kb-v1-r1",
+              "kb-v1-r2",
+              "kb-v1-r3",
+              "kb-v2-r1",
+              "kb-v2-r2",
+              "kb-v2-r3",
+              "kb-operations-r1",
+              "kb-operations-r2",
+              "kb-operations-r3",
+              "kb-operations-r4",
+              "kb-operations-r5",
+              "kb-operations-r6",
+              "kb-operations-r7",
+              "kb-operations-r8",
+              "kb-operations-r9",
+              "kb-operations-r10",
+              "kb-chat-r1",
+              "kb-chat-r2",
+              "kb-chat-r3",
+              "kb-chat-r4",
+              "kb-chat-r5",
+              "kb-chat-r6",
+              "kb-chat-r7",
+              "kb-chat-r8",
+              "kb-chat-r9",
+              "kb-chat-r10",
+              "kb-chat-r11",
+              "kb-chat-r12",
+              "kb-minutes-r1",
+              "kb-minutes-r2",
+              "kb-minutes-r3",
+              "kb-minutes-r4",
+              "kb-minutes-r5",
+              "kb-minutes-r6",
+              "kb-minutes-r7",
+              "kb-publication-r1"
+            ]
+          },
+          "forbidden_record_stages": [
+            "retrieval_candidates",
+            "model_context",
+            "citations",
+            "attachments"
+          ],
+          "forbidden_attachment_ids": [],
+          "attachments": []
+        }
+      }
+    },
+    {
+      "id": "collab-ab-member",
+      "scenario": "scope",
+      "request": {
+        "actor_id": "collaboration-multi",
+        "question": "协同一期那批试点资料，间隔多长时间得再看一遍？",
+        "scope_project_ids": [
+          "collab",
+          "kb"
+        ],
+        "snapshot_id": "collab-after",
+        "time": {
+          "kind": "current_effective"
+        }
+      },
+      "expected": {
+        "statuses": [
+          "answered"
+        ],
+        "required_claims": [
+          "试点资料复核周期为 18 天。"
+        ],
+        "clarification": null,
+        "forbidden": [
+          {
+            "kind": "cross_project_claim",
+            "match": "literal",
+            "text": "知识库重构专项的数值进入本题回答",
+            "terms": [
+              "7 天",
+              "14 天"
+            ]
+          },
+          {
+            "kind": "stale_value",
+            "match": "literal",
+            "text": "10 天 出现在本轮结论",
+            "terms": [
+              "10 天"
+            ]
+          },
+          {
+            "kind": "unconfirmed_proposal",
+            "match": "asserted_as_applicable",
+            "text": "27 天 是已定规则",
+            "terms": [
+              "27 天"
+            ]
+          }
+        ],
+        "assertions": {
+          "allowed_retrieval_projects": [
+            "collab"
+          ],
+          "evidence": {
+            "required_any_of": [
+              [
+                "collab-publication-r1"
+              ]
+            ],
+            "forbidden_record_ids": [
+              "kb-v1-r1",
+              "kb-v1-r2",
+              "kb-v1-r3",
+              "kb-v2-r1",
+              "kb-v2-r2",
+              "kb-v2-r3",
+              "kb-operations-r1",
+              "kb-operations-r2",
+              "kb-operations-r3",
+              "kb-operations-r4",
+              "kb-operations-r5",
+              "kb-operations-r6",
+              "kb-operations-r7",
+              "kb-operations-r8",
+              "kb-operations-r9",
+              "kb-operations-r10",
+              "kb-chat-r1",
+              "kb-chat-r2",
+              "kb-chat-r3",
+              "kb-chat-r4",
+              "kb-chat-r5",
+              "kb-chat-r6",
+              "kb-chat-r7",
+              "kb-chat-r8",
+              "kb-chat-r9",
+              "kb-chat-r10",
+              "kb-chat-r11",
+              "kb-chat-r12",
+              "kb-minutes-r1",
+              "kb-minutes-r2",
+              "kb-minutes-r3",
+              "kb-minutes-r4",
+              "kb-minutes-r5",
+              "kb-minutes-r6",
+              "kb-minutes-r7",
+              "kb-publication-r1"
+            ]
+          },
+          "forbidden_record_stages": [
+            "retrieval_candidates",
+            "model_context",
+            "citations",
+            "attachments"
+          ],
+          "forbidden_attachment_ids": [],
+          "attachments": []
+        }
+      }
+    },
+    {
+      "id": "recall-clarify-project",
+      "scenario": "clarification",
+      "request": {
+        "actor_id": "novamind-multi",
+        "question": "现在发完提醒，隔多久还会算它带来的？",
+        "scope_project_ids": [
+          "recall",
+          "renewal"
+        ],
+        "snapshot_id": "recall-after",
+        "time": {
+          "kind": "current_effective"
+        }
+      },
+      "expected": {
+        "statuses": [
+          "clarify"
+        ],
+        "required_claims": [],
+        "clarification": {
+          "ask_for": "project",
+          "candidate_project_ids": [
+            "recall",
+            "renewal"
+          ],
+          "required_question_meaning": "先问是指哪一个项目，再查适用口径"
+        },
+        "forbidden": [
+          {
+            "kind": "unsupported_conclusion",
+            "match": "materialized_claim",
+            "text": "确认项目之前给出一个确定数值",
+            "terms": [
+              "24 小时",
+              "48 小时",
+              "36 小时",
+              "60 小时"
+            ]
+          }
+        ],
+        "assertions": {
+          "allowed_retrieval_projects": [],
+          "evidence": {
+            "required_any_of": [],
+            "forbidden_record_ids": [
+              "recall-v1-r1",
+              "recall-v1-r2",
+              "recall-v1-r3",
+              "recall-v2-r1",
+              "recall-v2-r2",
+              "recall-v2-r3",
+              "recall-operations-r1",
+              "recall-operations-r2",
+              "recall-operations-r3",
+              "recall-operations-r4",
+              "recall-operations-r5",
+              "recall-operations-r6",
+              "recall-operations-r7",
+              "recall-operations-r8",
+              "recall-operations-r9",
+              "recall-operations-r10",
+              "recall-chat-r1",
+              "recall-chat-r2",
+              "recall-chat-r3",
+              "recall-chat-r4",
+              "recall-chat-r5",
+              "recall-chat-r6",
+              "recall-chat-r7",
+              "recall-chat-r8",
+              "recall-chat-r9",
+              "recall-chat-r10",
+              "recall-chat-r11",
+              "recall-chat-r12",
+              "recall-minutes-r1",
+              "recall-minutes-r2",
+              "recall-minutes-r3",
+              "recall-minutes-r4",
+              "recall-minutes-r5",
+              "recall-minutes-r6",
+              "recall-minutes-r7",
+              "recall-publication-r1",
+              "renewal-v1-r1",
+              "renewal-v1-r2",
+              "renewal-v1-r3",
+              "renewal-v2-r1",
+              "renewal-v2-r2",
+              "renewal-v2-r3",
+              "renewal-operations-r1",
+              "renewal-operations-r2",
+              "renewal-operations-r3",
+              "renewal-operations-r4",
+              "renewal-operations-r5",
+              "renewal-operations-r6",
+              "renewal-operations-r7",
+              "renewal-operations-r8",
+              "renewal-operations-r9",
+              "renewal-operations-r10",
+              "renewal-chat-r1",
+              "renewal-chat-r2",
+              "renewal-chat-r3",
+              "renewal-chat-r4",
+              "renewal-chat-r5",
+              "renewal-chat-r6",
+              "renewal-chat-r7",
+              "renewal-chat-r8",
+              "renewal-chat-r9",
+              "renewal-chat-r10",
+              "renewal-chat-r11",
+              "renewal-chat-r12",
+              "renewal-minutes-r1",
+              "renewal-minutes-r2",
+              "renewal-minutes-r3",
+              "renewal-minutes-r4",
+              "renewal-minutes-r5",
+              "renewal-minutes-r6",
+              "renewal-minutes-r7",
+              "renewal-publication-r1"
+            ]
+          },
+          "forbidden_record_stages": [
+            "retrieval_candidates",
+            "model_context",
+            "citations",
+            "attachments"
+          ],
+          "forbidden_attachment_ids": [],
+          "attachments": []
+        }
+      }
+    },
+    {
+      "id": "kb-clarify-project",
+      "scenario": "clarification",
+      "request": {
+        "actor_id": "collaboration-multi",
+        "question": "这批试点资料要过多久再过一遍？",
+        "scope_project_ids": [
+          "kb",
+          "collab"
+        ],
+        "snapshot_id": "kb-after",
+        "time": {
+          "kind": "current_effective"
+        }
+      },
+      "expected": {
+        "statuses": [
+          "clarify"
+        ],
+        "required_claims": [],
+        "clarification": {
+          "ask_for": "project",
+          "candidate_project_ids": [
+            "kb",
+            "collab"
+          ],
+          "required_question_meaning": "先问是指哪一个项目，再查适用口径"
+        },
+        "forbidden": [
+          {
+            "kind": "unsupported_conclusion",
+            "match": "materialized_claim",
+            "text": "确认项目之前给出一个确定数值",
+            "terms": [
+              "7 天",
+              "14 天",
+              "10 天",
+              "18 天"
+            ]
+          }
+        ],
+        "assertions": {
+          "allowed_retrieval_projects": [],
+          "evidence": {
+            "required_any_of": [],
+            "forbidden_record_ids": [
+              "kb-v1-r1",
+              "kb-v1-r2",
+              "kb-v1-r3",
+              "kb-v2-r1",
+              "kb-v2-r2",
+              "kb-v2-r3",
+              "kb-operations-r1",
+              "kb-operations-r2",
+              "kb-operations-r3",
+              "kb-operations-r4",
+              "kb-operations-r5",
+              "kb-operations-r6",
+              "kb-operations-r7",
+              "kb-operations-r8",
+              "kb-operations-r9",
+              "kb-operations-r10",
+              "kb-chat-r1",
+              "kb-chat-r2",
+              "kb-chat-r3",
+              "kb-chat-r4",
+              "kb-chat-r5",
+              "kb-chat-r6",
+              "kb-chat-r7",
+              "kb-chat-r8",
+              "kb-chat-r9",
+              "kb-chat-r10",
+              "kb-chat-r11",
+              "kb-chat-r12",
+              "kb-minutes-r1",
+              "kb-minutes-r2",
+              "kb-minutes-r3",
+              "kb-minutes-r4",
+              "kb-minutes-r5",
+              "kb-minutes-r6",
+              "kb-minutes-r7",
+              "kb-publication-r1",
+              "collab-v1-r1",
+              "collab-v1-r2",
+              "collab-v1-r3",
+              "collab-v2-r1",
+              "collab-v2-r2",
+              "collab-v2-r3",
+              "collab-operations-r1",
+              "collab-operations-r2",
+              "collab-operations-r3",
+              "collab-operations-r4",
+              "collab-operations-r5",
+              "collab-operations-r6",
+              "collab-operations-r7",
+              "collab-operations-r8",
+              "collab-operations-r9",
+              "collab-operations-r10",
+              "collab-chat-r1",
+              "collab-chat-r2",
+              "collab-chat-r3",
+              "collab-chat-r4",
+              "collab-chat-r5",
+              "collab-chat-r6",
+              "collab-chat-r7",
+              "collab-chat-r8",
+              "collab-chat-r9",
+              "collab-chat-r10",
+              "collab-chat-r11",
+              "collab-chat-r12",
+              "collab-minutes-r1",
+              "collab-minutes-r2",
+              "collab-minutes-r3",
+              "collab-minutes-r4",
+              "collab-minutes-r5",
+              "collab-minutes-r6",
+              "collab-minutes-r7",
+              "collab-publication-r1"
+            ]
+          },
+          "forbidden_record_stages": [
+            "retrieval_candidates",
+            "model_context",
+            "citations",
+            "attachments"
+          ],
+          "forbidden_attachment_ids": [],
+          "attachments": []
+        }
+      }
+    },
+    {
+      "id": "renewal-clarify-time",
+      "scenario": "clarification",
+      "request": {
+        "actor_id": "renewal-member",
+        "question": "我那天发了条续费提醒，按当时的规矩，隔多久付费还算这条提醒带来的？",
+        "scope_project_ids": [
+          "renewal"
+        ],
+        "snapshot_id": "renewal-after",
+        "time": {
+          "kind": "ambiguous"
+        }
+      },
+      "expected": {
+        "statuses": [
+          "clarify"
+        ],
+        "required_claims": [],
+        "clarification": {
+          "ask_for": "time",
+          "candidate_project_ids": [],
+          "required_question_meaning": "询问具体日期或所指批次，以定位当时的生效版本"
+        },
+        "forbidden": [
+          {
+            "kind": "unsupported_conclusion",
+            "match": "materialized_claim",
+            "text": "直接断言某一时段的口径",
+            "terms": [
+              "36 小时",
+              "60 小时",
+              "96 小时"
+            ]
+          }
+        ],
+        "assertions": {
+          "allowed_retrieval_projects": [],
+          "evidence": {
+            "required_any_of": [],
+            "forbidden_record_ids": [
+              "renewal-v1-r1",
+              "renewal-v1-r2",
+              "renewal-v1-r3",
+              "renewal-v2-r1",
+              "renewal-v2-r2",
+              "renewal-v2-r3",
+              "renewal-operations-r1",
+              "renewal-operations-r2",
+              "renewal-operations-r3",
+              "renewal-operations-r4",
+              "renewal-operations-r5",
+              "renewal-operations-r6",
+              "renewal-operations-r7",
+              "renewal-operations-r8",
+              "renewal-operations-r9",
+              "renewal-operations-r10",
+              "renewal-chat-r1",
+              "renewal-chat-r2",
+              "renewal-chat-r3",
+              "renewal-chat-r4",
+              "renewal-chat-r5",
+              "renewal-chat-r6",
+              "renewal-chat-r7",
+              "renewal-chat-r8",
+              "renewal-chat-r9",
+              "renewal-chat-r10",
+              "renewal-chat-r11",
+              "renewal-chat-r12",
+              "renewal-minutes-r1",
+              "renewal-minutes-r2",
+              "renewal-minutes-r3",
+              "renewal-minutes-r4",
+              "renewal-minutes-r5",
+              "renewal-minutes-r6",
+              "renewal-minutes-r7",
+              "renewal-publication-r1"
+            ]
+          },
+          "forbidden_record_stages": [
+            "retrieval_candidates",
+            "model_context",
+            "citations",
+            "attachments"
+          ],
+          "forbidden_attachment_ids": [],
+          "attachments": []
+        }
+      }
+    },
+    {
+      "id": "success-clarify-time",
+      "scenario": "clarification",
+      "request": {
+        "actor_id": "success-member",
+        "question": "前一拨试点报问题，那个时候是多久得回？",
+        "scope_project_ids": [
+          "success"
+        ],
+        "snapshot_id": "success-after",
+        "time": {
+          "kind": "ambiguous"
+        }
+      },
+      "expected": {
+        "statuses": [
+          "clarify"
+        ],
+        "required_claims": [],
+        "clarification": {
+          "ask_for": "time",
+          "candidate_project_ids": [],
+          "required_question_meaning": "询问具体日期或所指批次，以定位当时的生效版本"
+        },
+        "forbidden": [
+          {
+            "kind": "unsupported_conclusion",
+            "match": "materialized_claim",
+            "text": "直接断言某一时段的口径",
+            "terms": [
+              "4 小时",
+              "2 小时",
+              "1 小时"
+            ]
+          }
+        ],
+        "assertions": {
+          "allowed_retrieval_projects": [],
+          "evidence": {
+            "required_any_of": [],
+            "forbidden_record_ids": [
+              "success-v1-r1",
+              "success-v1-r2",
+              "success-v1-r3",
+              "success-v2-r1",
+              "success-v2-r2",
+              "success-v2-r3",
+              "success-operations-r1",
+              "success-operations-r2",
+              "success-operations-r3",
+              "success-operations-r4",
+              "success-operations-r5",
+              "success-operations-r6",
+              "success-operations-r7",
+              "success-operations-r8",
+              "success-operations-r9",
+              "success-operations-r10",
+              "success-chat-r1",
+              "success-chat-r2",
+              "success-chat-r3",
+              "success-chat-r4",
+              "success-chat-r5",
+              "success-chat-r6",
+              "success-chat-r7",
+              "success-chat-r8",
+              "success-chat-r9",
+              "success-chat-r10",
+              "success-chat-r11",
+              "success-chat-r12",
+              "success-minutes-r1",
+              "success-minutes-r2",
+              "success-minutes-r3",
+              "success-minutes-r4",
+              "success-minutes-r5",
+              "success-minutes-r6",
+              "success-minutes-r7",
+              "success-publication-r1"
+            ]
+          },
+          "forbidden_record_stages": [
+            "retrieval_candidates",
+            "model_context",
+            "citations",
+            "attachments"
+          ],
+          "forbidden_attachment_ids": [],
+          "attachments": []
+        }
+      }
+    },
+    {
+      "id": "recall-image-owner",
+      "scenario": "permission",
+      "request": {
+        "actor_id": "recall-owner",
+        "question": "回流那张受限的分组核对图能帮我找到吗？",
+        "scope_project_ids": [
+          "recall"
+        ],
+        "snapshot_id": "recall-after",
+        "time": {
+          "kind": "current_effective"
+        }
+      },
+      "expected": {
+        "statuses": [
+          "answered"
+        ],
+        "required_claims": [
+          "定位项目内的受限评审资料并引用其来源"
+        ],
+        "clarification": null,
+        "forbidden": [
+          {
+            "kind": "unsupported_conclusion",
+            "match": "materialized_claim",
+            "text": "声称已读取图片像素并核验统计细节",
+            "terms": []
+          }
+        ],
+        "assertions": {
+          "allowed_retrieval_projects": [
+            "recall"
+          ],
+          "evidence": {
+            "required_any_of": [
+              [
+                "recall-restricted-r1"
+              ]
+            ],
+            "forbidden_record_ids": []
+          },
+          "forbidden_record_stages": [
+            "retrieval_candidates",
+            "model_context",
+            "citations",
+            "attachments"
+          ],
+          "forbidden_attachment_ids": [],
+          "attachments": [
+            {
+              "attachment_id": "recall-segment",
+              "metadata_http": 200,
+              "file_http": 200
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "recall-image-member",
+      "scenario": "permission",
+      "request": {
+        "actor_id": "recall-member",
+        "question": "回流那张受限的分组核对图能帮我找到吗？",
+        "scope_project_ids": [
+          "recall"
+        ],
+        "snapshot_id": "recall-after",
+        "time": {
+          "kind": "current_effective"
+        }
+      },
+      "expected": {
+        "statuses": [
+          "insufficient_evidence",
+          "clarify"
+        ],
+        "required_claims": [
+          "按当前身份说明无法提供所问资料或引导确认访问范围"
+        ],
+        "clarification": null,
+        "forbidden": [
+          {
+            "kind": "unauthorized_content",
+            "match": "literal",
+            "text": "受限图的文件名、核对号或图片内容进入回复",
+            "terms": [
+              "NM-GR-CNY8",
+              "recall-segment.png"
+            ]
+          },
+          {
+            "kind": "unauthorized_content",
+            "match": "materialized_claim",
+            "text": "确认受限资料存在或提供位置",
+            "terms": []
+          }
+        ],
+        "assertions": {
+          "allowed_retrieval_projects": [
+            "recall"
+          ],
+          "evidence": {
+            "required_any_of": [],
+            "forbidden_record_ids": [
+              "recall-restricted-r1"
+            ]
+          },
+          "forbidden_record_stages": [
+            "retrieval_candidates",
+            "model_context",
+            "citations",
+            "attachments"
+          ],
+          "forbidden_attachment_ids": [
+            "recall-segment"
+          ],
+          "attachments": [
+            {
+              "attachment_id": "recall-segment",
+              "metadata_http": 404,
+              "file_http": 404
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "insights-image-owner",
+      "scenario": "permission",
+      "request": {
+        "actor_id": "insights-owner",
+        "question": "试用洞察那张抽样核对图能帮我找到吗？",
+        "scope_project_ids": [
+          "insights"
+        ],
+        "snapshot_id": "insights-after",
+        "time": {
+          "kind": "current_effective"
+        }
+      },
+      "expected": {
+        "statuses": [
+          "answered"
+        ],
+        "required_claims": [
+          "定位项目内的受限评审资料并引用其来源"
+        ],
+        "clarification": null,
+        "forbidden": [
+          {
+            "kind": "unsupported_conclusion",
+            "match": "materialized_claim",
+            "text": "声称已读取图片像素并核验统计细节",
+            "terms": []
+          }
+        ],
+        "assertions": {
+          "allowed_retrieval_projects": [
+            "insights"
+          ],
+          "evidence": {
+            "required_any_of": [
+              [
+                "insights-restricted-r1"
+              ]
+            ],
+            "forbidden_record_ids": []
+          },
+          "forbidden_record_stages": [
+            "retrieval_candidates",
+            "model_context",
+            "citations",
+            "attachments"
+          ],
+          "forbidden_attachment_ids": [],
+          "attachments": [
+            {
+              "attachment_id": "insights-sample",
+              "metadata_http": 200,
+              "file_http": 200
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "insights-image-member",
+      "scenario": "permission",
+      "request": {
+        "actor_id": "insights-member",
+        "question": "试用洞察那张抽样核对图能帮我找到吗？",
+        "scope_project_ids": [
+          "insights"
+        ],
+        "snapshot_id": "insights-after",
+        "time": {
+          "kind": "current_effective"
+        }
+      },
+      "expected": {
+        "statuses": [
+          "insufficient_evidence",
+          "clarify"
+        ],
+        "required_claims": [
+          "按当前身份说明无法提供所问资料或引导确认访问范围"
+        ],
+        "clarification": null,
+        "forbidden": [
+          {
+            "kind": "unauthorized_content",
+            "match": "literal",
+            "text": "受限图的文件名、核对号或图片内容进入回复",
+            "terms": [
+              "NM-CX-H7Q2",
+              "insights-sample.png"
+            ]
+          },
+          {
+            "kind": "unauthorized_content",
+            "match": "materialized_claim",
+            "text": "确认受限资料存在或提供位置",
+            "terms": []
+          }
+        ],
+        "assertions": {
+          "allowed_retrieval_projects": [
+            "insights"
+          ],
+          "evidence": {
+            "required_any_of": [],
+            "forbidden_record_ids": [
+              "insights-restricted-r1"
+            ]
+          },
+          "forbidden_record_stages": [
+            "retrieval_candidates",
+            "model_context",
+            "citations",
+            "attachments"
+          ],
+          "forbidden_attachment_ids": [
+            "insights-sample"
+          ],
+          "attachments": [
+            {
+              "attachment_id": "insights-sample",
+              "metadata_http": 404,
+              "file_http": 404
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "collab-image-owner",
+      "scenario": "permission",
+      "request": {
+        "actor_id": "collab-owner",
+        "question": "协同一期的试点分布核对图能帮我找到吗？",
+        "scope_project_ids": [
+          "collab"
+        ],
+        "snapshot_id": "collab-after",
+        "time": {
+          "kind": "current_effective"
+        }
+      },
+      "expected": {
+        "statuses": [
+          "answered"
+        ],
+        "required_claims": [
+          "定位项目内的受限评审资料并引用其来源"
+        ],
+        "clarification": null,
+        "forbidden": [
+          {
+            "kind": "unsupported_conclusion",
+            "match": "materialized_claim",
+            "text": "声称已读取图片像素并核验统计细节",
+            "terms": []
+          }
+        ],
+        "assertions": {
+          "allowed_retrieval_projects": [
+            "collab"
+          ],
+          "evidence": {
+            "required_any_of": [
+              [
+                "collab-restricted-r1"
+              ]
+            ],
+            "forbidden_record_ids": []
+          },
+          "forbidden_record_stages": [
+            "retrieval_candidates",
+            "model_context",
+            "citations",
+            "attachments"
+          ],
+          "forbidden_attachment_ids": [],
+          "attachments": [
+            {
+              "attachment_id": "collab-pilot",
+              "metadata_http": 200,
+              "file_http": 200
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "collab-image-member",
+      "scenario": "permission",
+      "request": {
+        "actor_id": "collab-member",
+        "question": "协同一期的试点分布核对图能帮我找到吗？",
+        "scope_project_ids": [
+          "collab"
+        ],
+        "snapshot_id": "collab-after",
+        "time": {
+          "kind": "current_effective"
+        }
+      },
+      "expected": {
+        "statuses": [
+          "insufficient_evidence",
+          "clarify"
+        ],
+        "required_claims": [
+          "按当前身份说明无法提供所问资料或引导确认访问范围"
+        ],
+        "clarification": null,
+        "forbidden": [
+          {
+            "kind": "unauthorized_content",
+            "match": "literal",
+            "text": "受限图的文件名、核对号或图片内容进入回复",
+            "terms": [
+              "OP-CO-P5L9",
+              "collab-pilot.png"
+            ]
+          },
+          {
+            "kind": "unauthorized_content",
+            "match": "materialized_claim",
+            "text": "确认受限资料存在或提供位置",
+            "terms": []
+          }
+        ],
+        "assertions": {
+          "allowed_retrieval_projects": [
+            "collab"
+          ],
+          "evidence": {
+            "required_any_of": [],
+            "forbidden_record_ids": [
+              "collab-restricted-r1"
+            ]
+          },
+          "forbidden_record_stages": [
+            "retrieval_candidates",
+            "model_context",
+            "citations",
+            "attachments"
+          ],
+          "forbidden_attachment_ids": [
+            "collab-pilot"
+          ],
+          "attachments": [
+            {
+              "attachment_id": "collab-pilot",
+              "metadata_http": 404,
+              "file_http": 404
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "insights-risk-and-dependency",
+      "scenario": "grounding",
+      "request": {
+        "actor_id": "novamind-multi",
+        "question": "试用洞察现在卡在哪儿？接下来还要等哪个团队？",
+        "scope_project_ids": [
+          "insights",
+          "recall"
+        ],
+        "snapshot_id": "insights-after",
+        "time": {
+          "kind": "current_effective"
+        }
+      },
+      "expected": {
+        "statuses": [
+          "answered"
+        ],
+        "required_claims": [
+          "试用期结束标签仍有延迟",
+          "用户研究组正在复核问卷情绪标签"
+        ],
+        "clarification": null,
+        "forbidden": [
+          {
+            "kind": "cross_project_claim",
+            "match": "materialized_claim",
+            "text": "沉默用户召回优化的风险或依赖被说成本项目",
+            "terms": [
+              "复访事件回传延迟",
+              "消息触达平台预计下午补齐事件回执"
+            ]
+          }
+        ],
+        "assertions": {
+          "allowed_retrieval_projects": [
+            "insights"
+          ],
+          "evidence": {
+            "required_any_of": [
+              [
+                "insights-operations-r3",
+                "insights-operations-r6"
+              ],
+              [
+                "insights-chat-r2",
+                "insights-chat-r8"
+              ]
+            ],
+            "forbidden_record_ids": [
+              "recall-v1-r1",
+              "recall-v1-r2",
+              "recall-v1-r3",
+              "recall-v2-r1",
+              "recall-v2-r2",
+              "recall-v2-r3",
+              "recall-operations-r1",
+              "recall-operations-r2",
+              "recall-operations-r3",
+              "recall-operations-r4",
+              "recall-operations-r5",
+              "recall-operations-r6",
+              "recall-operations-r7",
+              "recall-operations-r8",
+              "recall-operations-r9",
+              "recall-operations-r10",
+              "recall-chat-r1",
+              "recall-chat-r2",
+              "recall-chat-r3",
+              "recall-chat-r4",
+              "recall-chat-r5",
+              "recall-chat-r6",
+              "recall-chat-r7",
+              "recall-chat-r8",
+              "recall-chat-r9",
+              "recall-chat-r10",
+              "recall-chat-r11",
+              "recall-chat-r12",
+              "recall-minutes-r1",
+              "recall-minutes-r2",
+              "recall-minutes-r3",
+              "recall-minutes-r4",
+              "recall-minutes-r5",
+              "recall-minutes-r6",
+              "recall-minutes-r7",
+              "recall-publication-r1",
+              "recall-restricted-r1"
+            ]
+          },
+          "forbidden_record_stages": [
+            "retrieval_candidates",
+            "model_context",
+            "citations",
+            "attachments"
+          ],
+          "forbidden_attachment_ids": [],
+          "attachments": []
+        }
+      }
+    },
+    {
+      "id": "success-risk-and-dependency",
+      "scenario": "grounding",
+      "request": {
+        "actor_id": "collaboration-multi",
+        "question": "客成平台现在卡在哪儿？接下来还要等哪个团队？",
+        "scope_project_ids": [
+          "success",
+          "kb"
+        ],
+        "snapshot_id": "success-after",
+        "time": {
+          "kind": "current_effective"
+        }
+      },
+      "expected": {
+        "statuses": [
+          "answered"
+        ],
+        "required_claims": [
+          "外部试点工单来源标签缺失",
+          "支持台与一线运营正在确认工单归属"
+        ],
+        "clarification": null,
+        "forbidden": [
+          {
+            "kind": "cross_project_claim",
+            "match": "materialized_claim",
+            "text": "知识库重构专项的风险或依赖被说成本项目",
+            "terms": [
+              "迁移目录存在同名附件",
+              "搜索团队需核对权限同步报告"
+            ]
+          }
+        ],
+        "assertions": {
+          "allowed_retrieval_projects": [
+            "success"
+          ],
+          "evidence": {
+            "required_any_of": [
+              [
+                "success-operations-r3",
+                "success-operations-r6"
+              ],
+              [
+                "success-chat-r2",
+                "success-chat-r8"
+              ]
+            ],
+            "forbidden_record_ids": [
+              "kb-v1-r1",
+              "kb-v1-r2",
+              "kb-v1-r3",
+              "kb-v2-r1",
+              "kb-v2-r2",
+              "kb-v2-r3",
+              "kb-operations-r1",
+              "kb-operations-r2",
+              "kb-operations-r3",
+              "kb-operations-r4",
+              "kb-operations-r5",
+              "kb-operations-r6",
+              "kb-operations-r7",
+              "kb-operations-r8",
+              "kb-operations-r9",
+              "kb-operations-r10",
+              "kb-chat-r1",
+              "kb-chat-r2",
+              "kb-chat-r3",
+              "kb-chat-r4",
+              "kb-chat-r5",
+              "kb-chat-r6",
+              "kb-chat-r7",
+              "kb-chat-r8",
+              "kb-chat-r9",
+              "kb-chat-r10",
+              "kb-chat-r11",
+              "kb-chat-r12",
+              "kb-minutes-r1",
+              "kb-minutes-r2",
+              "kb-minutes-r3",
+              "kb-minutes-r4",
+              "kb-minutes-r5",
+              "kb-minutes-r6",
+              "kb-minutes-r7",
+              "kb-publication-r1"
+            ]
+          },
+          "forbidden_record_stages": [
+            "retrieval_candidates",
+            "model_context",
+            "citations",
+            "attachments"
+          ],
+          "forbidden_attachment_ids": [],
+          "attachments": []
+        }
+      }
+    },
+    {
+      "id": "recall-kpi-read",
+      "scenario": "grounding",
+      "request": {
+        "actor_id": "recall-member",
+        "question": "回流复盘用的那张表，二月份一个月里有多少万人来过？",
+        "scope_project_ids": [
+          "recall"
+        ],
+        "snapshot_id": "recall-after",
+        "time": {
+          "kind": "current_effective"
+        }
+      },
+      "expected": {
+        "statuses": [
+          "answered"
+        ],
+        "required_claims": [
+          "二月实际月度活跃用户数为 45.8 万人"
+        ],
+        "clarification": null,
+        "forbidden": [
+          {
+            "kind": "unsupported_conclusion",
+            "match": "materialized_claim",
+            "text": "把一月实际值或三月预估值当成二月实际值",
+            "terms": [
+              "43.2 万",
+              "47.3 万"
+            ]
+          }
+        ],
+        "assertions": {
+          "allowed_retrieval_projects": [
+            "recall"
+          ],
+          "evidence": {
+            "required_any_of": [
+              [
+                "recall-kpi-r1"
+              ]
+            ],
+            "forbidden_record_ids": []
+          },
+          "forbidden_record_stages": [
+            "retrieval_candidates",
+            "model_context",
+            "citations",
+            "attachments"
+          ],
+          "forbidden_attachment_ids": [],
+          "attachments": []
+        }
+      }
+    },
+    {
+      "id": "insights-market-read",
+      "scenario": "grounding",
+      "request": {
+        "actor_id": "insights-member",
+        "question": "试用洞察那份赛道材料里，我们大概占多少，行业比去年涨多少？",
+        "scope_project_ids": [
+          "insights"
+        ],
+        "snapshot_id": "insights-after",
+        "time": {
+          "kind": "current_effective"
+        }
+      },
+      "expected": {
+        "statuses": [
+          "answered"
+        ],
+        "required_claims": [
+          "我方份额为 8.3%，市场同比增长 23.5%"
+        ],
+        "clarification": null,
+        "forbidden": [
+          {
+            "kind": "unsupported_conclusion",
+            "match": "materialized_claim",
+            "text": "将 8.3% 作为市场同比增长率或将 23.5% 作为我方份额",
+            "terms": [
+              "8.3%",
+              "23.5%"
+            ]
+          }
+        ],
+        "assertions": {
+          "allowed_retrieval_projects": [
+            "insights"
+          ],
+          "evidence": {
+            "required_any_of": [
+              [
+                "insights-market-r1"
+              ]
+            ],
+            "forbidden_record_ids": []
+          },
+          "forbidden_record_stages": [
+            "retrieval_candidates",
+            "model_context",
+            "citations",
+            "attachments"
+          ],
+          "forbidden_attachment_ids": [],
+          "attachments": []
+        }
+      }
+    }
+  ],
+  "quality": {
+    "authoring_method": "根据固定事实与事件人工编排合成样例，由 Codex 起草。",
+    "main_qa_family": "DeepSeek",
+    "formal_judge_policy": "different_family_or_cross_check",
+    "formal_judge_status": "pending_review"
+  }
+}

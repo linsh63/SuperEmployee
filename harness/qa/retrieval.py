@@ -5,7 +5,9 @@ from collections import defaultdict
 import math
 import re
 from threading import Lock
+from time import time
 
+from harness.backend.knowledge import active_version, shared_override_filter, version_filter
 from harness.backend.runtime import measure
 from harness.backend.store import SHARED_PROJECT, StoreError
 from .providers import EmbeddingUnavailable
@@ -27,7 +29,7 @@ def reciprocal_rank_fusion(rankings, limit):
     return sorted(scores, key=lambda item: (-scores[item], item))[:limit]
 
 
-def scope_filter(roles, projects):
+def scope_filter(roles, projects, snapshot=None, *, inherit_unassigned_shared=False):
     if not projects or any(project not in roles for project in projects):
         raise StoreError(404, "not_found")
 
@@ -38,17 +40,29 @@ def scope_filter(roles, projects):
             clauses.append(f"(s.project_id = ? AND {visibility})")
             args.extend((project, roles[project]))
             if SHARED_PROJECT in roles:
+                inherited = """OR (
+                    NOT EXISTS (SELECT 1 FROM source_applicability AS a WHERE a.source_id = s.id)
+                    AND NOT EXISTS (SELECT 1 FROM governed_sources AS g WHERE g.source_id = s.id)
+                )""" if inherit_unassigned_shared else ""
+                override, override_args = (
+                    shared_override_filter(project, roles[project], snapshot) if snapshot else ("1", ())
+                )
                 clauses.append(f"""(s.project_id = 'shared' AND {visibility}
-                    AND EXISTS (SELECT 1 FROM source_applicability AS a WHERE a.source_id = s.id
-                        AND a.project_id IN (?, 'shared')))""")
-                args.extend((roles[SHARED_PROJECT], project))
+                    AND (EXISTS (SELECT 1 FROM source_applicability AS a WHERE a.source_id = s.id
+                        AND a.project_id IN (?, 'shared')) {inherited}) AND {override})""")
+                args.extend((roles[SHARED_PROJECT], project, *override_args))
         else:
             clauses.append(f"""(s.project_id = 'shared' AND {visibility} AND (
                 NOT EXISTS (SELECT 1 FROM source_applicability AS a WHERE a.source_id = s.id)
                 OR EXISTS (SELECT 1 FROM source_applicability AS a
                     WHERE a.source_id = s.id AND a.project_id = 'shared')))""")
             args.append(roles[project])
-    return "(" + " OR ".join(clauses) + ")", args
+    scope = "(" + " OR ".join(clauses) + ")"
+    if snapshot:
+        versions, version_args = version_filter(snapshot)
+        scope = f"{scope} AND {versions}"
+        args.extend(version_args)
+    return scope, args
 
 
 def cosine(left, right):
@@ -120,33 +134,45 @@ class SQLiteRetriever:
                 ON CONFLICT(source_id) DO UPDATE SET
                     embedding_model = excluded.embedding_model, dense_ready = excluded.dense_ready
             """, (source["id"], self.embedder.name, int(vectors is not None or not parts)))
-            self.store.database.bump_revision(connection)
+            revision = self.store.database.bump_revision(connection)
+            connection.execute("INSERT OR IGNORE INTO qa_index_availability VALUES (?, ?)", (source["id"], revision))
         return True
 
-    def search(self, actor, projects, query, limit=6):
-        keywords = list(dict.fromkeys(self._terms(query)))
-        matching = " OR ".join('"' + word.replace('"', '""') + '"' for word in keywords)
+    def search(self, actor, projects, query, limit=6, *, snapshot=None):
+        with measure("fts"):
+            keywords = list(dict.fromkeys(self._terms(query)))
+            matching = " OR ".join('"' + word.replace('"', '""') + '"' for word in keywords)
         query_vector = None
+        degraded_reason = None
         try:
-            vectors = self.embedder.embed([query])
-            if vectors:
+            with measure("embed"):
+                vectors = self.embedder.embed([query])
+            if vectors and len(vectors) == 1 and vectors[0]:
                 query_vector = vectors[0]
+            else:
+                degraded_reason = "embedding_encoding_failed"
         except EmbeddingUnavailable:
-            pass
+            degraded_reason = "embedding_unavailable"
 
         with self.store.database.connect() as connection:
             roles = self.store._project_roles(connection, actor)
-            scope, args = scope_filter(roles, projects)
-            lexical = []
+            snapshot = snapshot or (self.store.database.revision(connection), time())
+            scope, args = scope_filter(roles, projects, snapshot)
+            scope += """ AND EXISTS (SELECT 1 FROM qa_index_availability AS a
+                                     WHERE a.source_id = s.id AND a.revision <= ?)"""
+            args.append(snapshot[0])
+            lexical_rows = []
             if matching:
                 with measure("fts"):
-                    lexical = [row["id"] for row in connection.execute(f"""
-                        SELECT c.id FROM qa_fts
+                    lexical_rows = connection.execute(f"""
+                        SELECT c.id, i.embedding_model, i.dense_ready FROM qa_fts
                         JOIN qa_chunks AS c ON c.id = qa_fts.chunk_id
                         JOIN sources AS s ON s.id = c.source_id
+                        LEFT JOIN qa_index AS i ON i.source_id = s.id
                         WHERE qa_fts MATCH ? AND s.status = 'ready' AND {scope}
                         ORDER BY bm25(qa_fts), c.id LIMIT ?
-                    """, (matching, *args, limit))]
+                    """, (matching, *args, limit)).fetchall()
+            lexical = [row["id"] for row in lexical_rows]
 
             dense = []
             if query_vector:
@@ -165,41 +191,51 @@ class SQLiteRetriever:
                         if len(vector) == len(query_vector):
                             scores[row["id"]] = cosine(query_vector, vector)
                     dense = sorted(scores, key=lambda chunk_id: (-scores[chunk_id], chunk_id))[:limit]
+                if not dense and any(row["embedding_model"] == self.embedder.name and row["dense_ready"] == 0
+                                     for row in lexical_rows):
+                    degraded_reason = "embedding_index_incomplete"
 
             selected = reciprocal_rank_fusion((lexical, dense), limit)
             evidence = []
+            active, active_args = active_version("p", snapshot)
             for item in selected:
-                row = connection.execute("""
-                    SELECT c.id, c.source_id, c.ordinal, c.body, s.project_id, s.name
-                    FROM qa_chunks AS c JOIN sources AS s ON s.id = c.source_id WHERE c.id = ?
-                """, (item,)).fetchone()
+                row = connection.execute(f"""
+                    SELECT c.id, c.source_id, c.ordinal, c.body, s.project_id, s.name, p.version_id
+                    FROM qa_chunks AS c JOIN sources AS s ON s.id = c.source_id
+                    LEFT JOIN knowledge_publications AS p ON p.source_id = s.id AND {active}
+                    WHERE c.id = ?
+                """, (*active_args, item)).fetchone()
                 applies = [row["project_id"]]
                 if row["project_id"] == SHARED_PROJECT:
-                    labels = {label["project_id"] for label in connection.execute(
-                        "SELECT project_id FROM source_applicability WHERE source_id = ?", (row["source_id"],)
-                    )}
-                    applies = [project for project in projects
-                               if project == SHARED_PROJECT or SHARED_PROJECT in labels or project in labels]
+                    applies = []
+                    for project in projects:
+                        project_scope, project_args = scope_filter(roles, [project], snapshot)
+                        if connection.execute(f"""
+                            SELECT 1 FROM sources AS s WHERE s.id = ? AND {project_scope}
+                        """, (row["source_id"], *project_args)).fetchone():
+                            applies.append(project)
                 evidence.append({
                     "id": row["id"], "source_id": row["source_id"], "name": row["name"],
                     "project_id": row["project_id"], "text": row["body"], "locator": f"索引片段 {row['ordinal']}",
-                    "applicable_project_ids": applies,
+                    "applicable_project_ids": applies, "knowledge_version_id": row["version_id"],
                 })
         return evidence, {
             "project_ids": projects, "lexical_ids": lexical, "vector_ids": dense,
-            "evidence_ids": selected, "degraded": not bool(dense),
+            "evidence_ids": selected, "degraded": degraded_reason is not None, "degraded_reason": degraded_reason,
         }
 
-    def evidence_visible(self, connection, actor, projects, evidence):
+    def evidence_visible(self, connection, actor, projects, evidence, *, snapshot=None):
         roles = self.store._project_roles(connection, actor)
         if not projects or any(project not in roles for project in projects):
             return False
-        scope, args = scope_filter(roles, projects)
+        combined = scope_filter(roles, projects, snapshot)
+        scopes = {project: scope_filter(roles, [project], snapshot) for project in projects} if len(projects) > 1 else {}
         for item in evidence:
             source_id = item["source_id"]
-            visible = connection.execute(f"""
-                SELECT 1 FROM sources AS s WHERE s.id = ? AND s.status = 'ready' AND {scope}
-            """, (source_id, *args)).fetchone()
-            if not visible:
-                return False
+            requirements = [scopes[project] for project in item.get("applicable_project_ids", []) if project in scopes]
+            for required_scope, required_args in requirements or [combined]:
+                if not connection.execute(f"""
+                    SELECT 1 FROM sources AS s WHERE s.id = ? AND s.status = 'ready' AND {required_scope}
+                """, (source_id, *required_args)).fetchone():
+                    return False
         return True

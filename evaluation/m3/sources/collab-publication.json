@@ -1,0 +1,14 @@
+{
+  "project_id": "collab",
+  "decisions": [
+    {
+      "id": "collab-publication-r1",
+      "at": "2026-12-02T09:00:00+08:00",
+      "actor_id": "collab-owner",
+      "action": "owner_manual",
+      "version": "v2",
+      "effective_from": "2026-12-03T09:00:00+08:00",
+      "text": "Owner 已正式发布规则 OP-COL-21 v2。自 2026 年 12 月 3 日 09:00 生效。试点资料复核周期为 18 天。适用范围为智能协同平台升级一期。"
+    }
+  ]
+}

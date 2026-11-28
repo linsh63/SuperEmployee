@@ -1,6 +1,7 @@
 """Run an answer or baseline for a designated local test account."""
 
 import argparse
+from datetime import datetime
 import json
 from pathlib import Path
 
@@ -18,7 +19,10 @@ def main():
     scope_group.add_argument("--project", action="append")
     scope_group.add_argument("--team-shared", action="store_true")
     parser.add_argument("--question", required=True)
+    parser.add_argument("--knowledge-at", type=datetime.fromisoformat, help="Rule effective time with UTC offset")
     args = parser.parse_args()
+    if args.knowledge_at is not None and args.knowledge_at.utcoffset() is None:
+        parser.error("--knowledge-at requires a UTC offset")
 
     store = BackendStore(args.data_dir)
     with store.database.connect() as connection:
@@ -33,7 +37,8 @@ def main():
     completed = {}
     for mode in modes:
         try:
-            completed[mode] = service.answer(dict(actor), args.question, scope, mode=mode)
+            options = {"knowledge_at": args.knowledge_at} if args.knowledge_at is not None else {}
+            completed[mode] = service.answer(dict(actor), args.question, scope, mode=mode, **options)
         except StoreError as error:
             if completed:
                 print(json.dumps(completed, ensure_ascii=False, indent=2), flush=True)

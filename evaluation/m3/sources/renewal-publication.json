@@ -1,0 +1,14 @@
+{
+  "project_id": "renewal",
+  "decisions": [
+    {
+      "id": "renewal-publication-r1",
+      "at": "2026-12-01T09:00:00+08:00",
+      "actor_id": "renewal-owner",
+      "action": "owner_manual",
+      "version": "v2",
+      "effective_from": "2026-12-04T09:00:00+08:00",
+      "text": "Owner 已正式发布规则 NM-BI-17 v2。自 2026 年 12 月 4 日 09:00 生效。续费转化归因观察窗口为 60 小时。适用范围为会员续费提醒优化。"
+    }
+  ]
+}

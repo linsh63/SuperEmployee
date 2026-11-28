@@ -75,6 +75,12 @@ CREATE TABLE IF NOT EXISTS qa_index (
     embedding_model TEXT NOT NULL,
     dense_ready INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS qa_index_availability (
+    source_id TEXT PRIMARY KEY REFERENCES sources(id),
+    revision INTEGER NOT NULL
+);
+INSERT OR IGNORE INTO qa_index_availability(source_id, revision)
+    SELECT source_id, 0 FROM qa_index;
 CREATE TABLE IF NOT EXISTS qa_chunks (
     id TEXT PRIMARY KEY,
     source_id TEXT NOT NULL REFERENCES sources(id),
@@ -92,6 +98,89 @@ CREATE TABLE IF NOT EXISTS qa_runs (
     record TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS qa_runs_history ON qa_runs(conversation_id, created_at);
+CREATE TABLE IF NOT EXISTS governed_sources (
+    source_id TEXT PRIMARY KEY REFERENCES sources(id)
+);
+CREATE TABLE IF NOT EXISTS feedback (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id),
+    run_id TEXT NOT NULL REFERENCES qa_runs(id),
+    author_id TEXT NOT NULL REFERENCES users(id),
+    message TEXT NOT NULL,
+    created_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS knowledge_changes (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id),
+    rule_key TEXT NOT NULL,
+    source_id TEXT NOT NULL REFERENCES governed_sources(source_id),
+    base_version_id TEXT REFERENCES knowledge_publications(version_id),
+    feedback_id TEXT REFERENCES feedback(id),
+    author_id TEXT NOT NULL REFERENCES users(id),
+    summary TEXT NOT NULL,
+    allow_project_override INTEGER NOT NULL CHECK (allow_project_override IN (0, 1)),
+    created_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS knowledge_publications (
+    version_id TEXT PRIMARY KEY REFERENCES knowledge_changes(id),
+    project_id TEXT NOT NULL REFERENCES projects(id),
+    rule_key TEXT NOT NULL,
+    source_id TEXT NOT NULL REFERENCES governed_sources(source_id),
+    owner_id TEXT NOT NULL REFERENCES users(id),
+    request_id TEXT NOT NULL,
+    revision INTEGER NOT NULL UNIQUE,
+    published_at REAL NOT NULL,
+    effective_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS publications_source ON knowledge_publications(source_id);
+CREATE INDEX IF NOT EXISTS publications_timeline
+    ON knowledge_publications(project_id, rule_key, effective_at, revision);
+CREATE TABLE IF NOT EXISTS change_regressions (
+    id TEXT PRIMARY KEY,
+    version_id TEXT NOT NULL UNIQUE REFERENCES knowledge_publications(version_id),
+    actor_id TEXT NOT NULL REFERENCES users(id),
+    request_id TEXT NOT NULL,
+    enqueued_at REAL NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('queued', 'running', 'succeeded', 'failed')),
+    attempts INTEGER NOT NULL DEFAULT 0,
+    lease_until REAL,
+    lease_token TEXT,
+    result TEXT,
+    error TEXT,
+    queue_ms REAL,
+    duration_ms REAL
+);
+CREATE INDEX IF NOT EXISTS change_regressions_ready ON change_regressions(status, enqueued_at);
+CREATE TABLE IF NOT EXISTS task_dispatches (
+    id TEXT PRIMARY KEY,
+    version_id TEXT NOT NULL REFERENCES knowledge_publications(version_id),
+    actor_id TEXT NOT NULL REFERENCES users(id),
+    operation_id TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    enqueued_at REAL NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('queued', 'succeeded', 'failed')),
+    delivered_count INTEGER NOT NULL DEFAULT 0,
+    skipped_count INTEGER NOT NULL DEFAULT 0,
+    error TEXT,
+    queue_ms REAL,
+    duration_ms REAL,
+    UNIQUE (actor_id, operation_id)
+);
+CREATE INDEX IF NOT EXISTS task_dispatches_ready ON task_dispatches(status, enqueued_at);
+CREATE TABLE IF NOT EXISTS change_tasks (
+    id TEXT PRIMARY KEY,
+    dispatch_id TEXT NOT NULL REFERENCES task_dispatches(id),
+    version_id TEXT NOT NULL REFERENCES knowledge_publications(version_id),
+    assignee_id TEXT NOT NULL REFERENCES users(id),
+    parent_task_id TEXT REFERENCES change_tasks(id),
+    group_name TEXT NOT NULL,
+    title TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    confirmed_at REAL,
+    UNIQUE (dispatch_id, assignee_id)
+);
+CREATE INDEX IF NOT EXISTS change_tasks_assignee ON change_tasks(assignee_id, created_at);
 CREATE TABLE IF NOT EXISTS runtime (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
     revision INTEGER NOT NULL DEFAULT 0,
@@ -109,6 +198,13 @@ class Database:
         with closing(sqlite3.connect(self.path, timeout=5)) as connection:
             connection.execute("PRAGMA journal_mode = WAL")
             connection.executescript(SCHEMA)
+            with connection:
+                connection.execute("BEGIN IMMEDIATE")
+                for table in ("change_regressions", "task_dispatches"):
+                    columns = {row[1] for row in connection.execute(f"PRAGMA table_info({table})")}
+                    for column in ("queue_ms", "duration_ms"):
+                        if column not in columns:
+                            connection.execute(f"ALTER TABLE {table} ADD COLUMN {column} REAL")
 
     @contextmanager
     def connect(self, *, write=False):
@@ -121,7 +217,13 @@ class Database:
 
     @staticmethod
     def bump_revision(connection):
-        connection.execute("UPDATE runtime SET revision = revision + 1 WHERE singleton = 1")
+        return connection.execute(
+            "UPDATE runtime SET revision = revision + 1 WHERE singleton = 1 RETURNING revision"
+        ).fetchone()["revision"]
+
+    @staticmethod
+    def revision(connection):
+        return connection.execute("SELECT revision FROM runtime").fetchone()["revision"]
 
 
 class BlobStore:

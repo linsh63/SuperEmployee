@@ -11,10 +11,13 @@ from fastapi import APIRouter, Depends, FastAPI, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from pydantic import BaseModel, ConfigDict, EmailStr, Field, SecretStr
+from pydantic import AwareDatetime, BaseModel, ConfigDict, EmailStr, Field, SecretStr, StrictBool
 
-from .runtime import measure, timings
+from .knowledge import ChangeService
+from .regression import RegressionService
+from .runtime import measure, request_started_at, timings
 from .store import BackendStore, StoreError
+from .tasks import TaskService
 
 
 logger = logging.getLogger(__name__)
@@ -45,6 +48,7 @@ class SourceInput(BaseModel):
     visibility: Literal["project", "owners"] = "project"
     attachments: list[AttachmentInput] = Field(default_factory=list)
     applies_to: list[str] = Field(default_factory=list)
+    governed: bool = False
 
 
 class ProjectScope(BaseModel):
@@ -62,15 +66,56 @@ class QuestionInput(BaseModel):
     question: str = Field(min_length=1, max_length=4000)
     scope: Annotated[ProjectScope | SharedScope | None, Field(discriminator="kind")] = None
     conversation_id: str | None = None
+    knowledge_at: AwareDatetime | None = None
+
+
+class FeedbackInput(BaseModel):
+    run_id: str
+    project_id: str
+    message: str = Field(min_length=1, max_length=4000)
+
+
+class ChangeInput(BaseModel):
+    project_id: str
+    rule_key: str = Field(min_length=1, max_length=120, pattern=r"^[a-z0-9][a-z0-9._-]*$")
+    source_id: str
+    base_version_id: str | None = None
+    feedback_id: str | None = None
+    summary: str = Field(default="", max_length=4000)
+    allow_project_override: StrictBool | None = None
+
+
+class PublishInput(BaseModel):
+    confirmed: StrictBool
+    effective_at: AwareDatetime | None = None
+
+
+class TaskGroupInput(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    assignee_ids: list[str] = Field(min_length=1, max_length=100)
+
+
+class DispatchInput(BaseModel):
+    title: str = Field(min_length=1, max_length=240)
+    operation_id: str = Field(min_length=1, max_length=120)
+    parent_task_id: str | None = None
+    groups: list[TaskGroupInput] = Field(min_length=1, max_length=20)
+
+
+class ConfirmTaskInput(BaseModel):
+    confirmed: StrictBool
 
 
 def create_app(data_dir: Path, *, rate_limit=60, qa_model=None, embedder=None):
-    from harness.qa.providers import LocalBGE, configured_model
+    from harness.qa.providers import LocalBGE, ModelRequestError, configured_model
     from harness.qa.service import AnswerService
 
     store = BackendStore(Path(data_dir))
     qa = AnswerService(store, qa_model if qa_model is not None else configured_model(),
                        embedder if embedder is not None else LocalBGE(Path(data_dir) / "models"))
+    changes = ChangeService(store, qa)
+    regressions = RegressionService(changes)
+    tasks = TaskService(changes)
     app = FastAPI(title="Team Knowledge Harness")
     app.state.store = store
     app.state.qa = qa
@@ -81,11 +126,13 @@ def create_app(data_dir: Path, *, rate_limit=60, qa_model=None, embedder=None):
         started = perf_counter()
         request.state.request_id = uuid4().hex
         collected = {}
+        started_token = request_started_at.set(started)
         token = timings.set(collected)
         try:
             response = await call_next(request)
         finally:
             timings.reset(token)
+            request_started_at.reset(started_token)
         collected["total"] = (perf_counter() - started) * 1_000
         response.headers["X-Request-ID"] = request.state.request_id
         response.headers["Server-Timing"] = ", ".join(f"{name};dur={value:.3f}" for name, value in collected.items())
@@ -98,8 +145,10 @@ def create_app(data_dir: Path, *, rate_limit=60, qa_model=None, embedder=None):
     @app.exception_handler(StoreError)
     async def store_error(request, error):
         headers = {"WWW-Authenticate": "Bearer"} if error.status == 401 else None
-        return JSONResponse(status_code=error.status, headers=headers,
-                            content={"code": error.code, "request_id": request.state.request_id})
+        content = {"code": error.code, "request_id": request.state.request_id}
+        if isinstance(error, ModelRequestError) and error.run_id:
+            content.update(run_id=error.run_id, evidence=error.evidence)
+        return JSONResponse(status_code=error.status, headers=headers, content=content)
 
     @app.exception_handler(RequestValidationError)
     async def invalid_request(request, error):
@@ -174,7 +223,7 @@ def create_app(data_dir: Path, *, rate_limit=60, qa_model=None, embedder=None):
     def import_source(project_id: str, body: SourceInput, request: Request, actor: Actor):
         return store.queue_import(actor, project_id, body.filename, body.content,
                                   body.attachments, body.visibility, request.state.request_id,
-                                  applies_to=body.applies_to)
+                                  applies_to=body.applies_to, governed=body.governed)
 
     @api.get("/projects/{project_id}/sources")
     def sources(project_id: str, actor: Actor):
@@ -210,15 +259,84 @@ def create_app(data_dir: Path, *, rate_limit=60, qa_model=None, embedder=None):
         if body.scope is None:
             raise StoreError(422, "scope_required")
         return qa.answer(actor, body.question, body.scope.model_dump(),
-                         conversation_id=body.conversation_id, request_id=request.state.request_id)
+                         conversation_id=body.conversation_id, request_id=request.state.request_id,
+                         knowledge_at=body.knowledge_at)
 
     @api.get("/runs/{run_id}")
     def run(run_id: str, actor: Actor):
         return qa.run(actor, run_id)
 
+    @api.post("/feedback", status_code=201)
+    def feedback(body: FeedbackInput, actor: Actor):
+        return changes.create_feedback(actor, **body.model_dump())
+
+    @api.get("/projects/{project_id}/feedback")
+    def project_feedback(project_id: str, actor: Actor):
+        return changes.list_feedback(actor, project_id)
+
+    @api.post("/changes", status_code=201)
+    def propose(body: ChangeInput, actor: Actor):
+        return changes.propose(actor, **body.model_dump())
+
+    @api.get("/projects/{project_id}/changes")
+    def project_changes(project_id: str, actor: Actor):
+        return changes.list_changes(actor, project_id)
+
+    @api.get("/changes/{change_id}")
+    def change(change_id: str, actor: Actor):
+        return changes.detail(actor, change_id)
+
+    @api.post("/changes/{change_id}/analysis")
+    def analyze_change(change_id: str, actor: Actor):
+        return changes.analyze(actor, change_id)
+
+    @api.post("/changes/{change_id}/publish")
+    def publish(change_id: str, body: PublishInput, request: Request, actor: Actor):
+        return changes.publish(actor, change_id, confirmed=body.confirmed, request_id=request.state.request_id,
+                               effective_at=body.effective_at.timestamp() if body.effective_at else None)
+
+    @api.post("/changes/{change_id}/regressions", status_code=202)
+    def enqueue_regression(change_id: str, request: Request, actor: Actor):
+        return regressions.enqueue(actor, change_id, request.state.request_id)
+
+    @api.get("/changes/{change_id}/regressions")
+    def regression(change_id: str, actor: Actor):
+        return regressions.status(actor, change_id)
+
+    @api.post("/changes/{change_id}/dispatches/preview")
+    def preview_dispatch(change_id: str, body: DispatchInput, request: Request, actor: Actor):
+        return tasks.submit(actor, change_id, body.model_dump(), request.state.request_id, preview=True)
+
+    @api.post("/changes/{change_id}/dispatches", status_code=202)
+    def dispatch(change_id: str, body: DispatchInput, request: Request, actor: Actor):
+        return tasks.submit(actor, change_id, body.model_dump(), request.state.request_id)
+
+    @api.get("/dispatches/{dispatch_id}")
+    def dispatch_status(dispatch_id: str, actor: Actor):
+        return tasks.dispatch(actor, dispatch_id)
+
+    @api.get("/tasks")
+    def assigned_tasks(actor: Actor):
+        return tasks.list_tasks(actor)
+
+    @api.post("/tasks/{task_id}/confirm")
+    def confirm_task(task_id: str, body: ConfirmTaskInput, actor: Actor):
+        return tasks.confirm(actor, task_id, body.confirmed)
+
+    @api.get("/notifications")
+    def notifications(actor: Actor):
+        return [{"task_id": row["id"], "title": row["title"], "created_at": row["created_at"],
+                 "unread": row["status"] == "pending"} for row in tasks.list_tasks(actor)]
+
     @app.get("/healthz")
-    def health():
-        return store.health()
+    def health(response: Response):
+        embedding = qa.retriever.embedder
+        readiness = getattr(embedding, "is_available", None)
+        embeddings_ready = readiness() if callable(readiness) else callable(getattr(embedding, "embed", None))
+        result = store.health(embeddings_ready=embeddings_ready)
+        if result["status"] == "unavailable":
+            response.status_code = 503
+        return result
 
     app.include_router(api)
     return app

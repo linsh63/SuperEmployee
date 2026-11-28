@@ -1,6 +1,6 @@
 # 团队知识问答 API 契约
 
-M1 接口和 M2 问答接口可以通过 FastAPI 的 `/docs` 试用，参数也可查阅 `/openapi.json`。前端可以按下列用户路径联调。 [本地运行说明](../ROADMAP.md)
+各阶段的 API 可以通过 FastAPI 的 `/docs` 试用，参数也可查阅 `/openapi.json`。前端可以按下列用户路径联调。 [本地运行说明](../ROADMAP.md)
 
 ## 1. 已确定的问答入口
 
@@ -28,7 +28,7 @@ M1 接口和 M2 问答接口可以通过 FastAPI 的 `/docs` 试用，参数也�
 | `GET /api/v1/sources/{source_id}` | 查看资料元数据及附件清单。原文用该路径下的 `/raw`，附件用 `/attachments/{attachment_id}`。 |
 | `GET /api/v1/projects/{project_id}/search` | 传 `q`，可选 `limit`，返回该项目和授权共享范围内的 FTS5 命中。 |
 | `GET /api/v1/jobs/{job_id}` | 查看授权可见的入库任务。任务状态为 `queued`、`running`、`succeeded` 或 `failed`。 |
-| `GET /healthz` | 查看 SQLite 和本地 Worker 的状态。 |
+| `GET /healthz` | 检查 SQLite、Worker 心跳和 BGE 已加载状态或本地缓存。返回 `sqlite`、`worker`、`embeddings` 与整体 `status`。三者就绪为 `ready`。Worker 未就绪或 BGE 不可用为 `degraded`，HTTP 200。SQLite 不可用为 `unavailable`，HTTP 503。 |
 
 ## 3. M2 问答接口
 
@@ -51,6 +51,7 @@ M1 接口和 M2 问答接口可以通过 FastAPI 的 `/docs` 试用，参数也�
 - 服务端按登录会话核验每个请求的范围，用户不可见的项目和不存在的项目都返回 `404 not_found`。
 - 用户增减项目后，下一轮提交更新后的完整范围。移除最后一个项目时，窗口回到「请选择范围」，也可由用户选中团队共享范围。
 - 若保持多轮问答，可附可选的 `conversation_id`。沿用会话时，每轮重新校验授权和已选范围，并按本轮范围选取可以提供给模型的历史证据。
+- 可用带时区的 `knowledge_at` 指定规则适用时点。未显式指定时，Harness 尝试从自然语言提取时点，对模糊时点返回 `time_unresolved`，一般当前问题采用服务器时间。历史和未来查询仅能使用本轮开始时已经发布的版本。
 
 ### 响应
 
@@ -86,7 +87,9 @@ M1 接口和 M2 问答接口可以通过 FastAPI 的 `/docs` 试用，参数也�
 | `insufficient_evidence` | 展示已能核验的情况，以及缺少哪一类证据。 |
 | `pending_confirmation` | 展示现有依据、冲突或候选变更，以及需要确认的事项。变更发布操作由 M3 的业务接口处理。 |
 
-范围调整建议用 `scope_issue.reason` 和经过权限核验的 `candidate_project_ids` 表达。用户增减项目后提交新范围并继续提问。用 `GET /api/v1/runs/{run_id}` 查看自己的问答轨迹，服务端在读取时再次校验权限。共享资料入库时，导入者可用 `applies_to` 指定适用项目。空列表用于团队共享问答，指定项目的资料纳入相应项目问答，指定 `["shared"]` 的资料可供各项目使用。
+范围调整建议用 `scope_issue.reason` 和经过权限核验的 `candidate_project_ids` 表达。用户增减项目后提交新范围并继续提问。用 `GET /api/v1/runs/{run_id}` 查看自己的问答轨迹，服务端在读取时再次校验权限。受治理的引用包含 `knowledge_version_id`，用来定位本轮采用的发布版本。共享资料入库时，导入者可用 `applies_to` 指定适用项目。空列表用于团队共享问答，指定项目的资料纳入相应项目问答，指定 `["shared"]` 的资料可供各项目使用。
+
+问答的模型请求失败时仍返回 HTTP 503、`code: "model_unavailable"` 和 `request_id`，另附 `run_id` 与 `evidence`。证据为当前身份复核通过的来源、项目、定位及版本元数据。路由阶段失败时证据列表为空。轨迹记录失败阶段、尝试次数、Prompt 版本、逻辑模型调用次数、供应商返回的累计 Token 用量和阶段耗时。未执行的阶段耗时为 0。
 
 ### 首批验收场景
 
@@ -108,3 +111,26 @@ M1 接口和 M2 问答接口可以通过 FastAPI 的 `/docs` 试用，参数也�
 - **Dify 参数提取器与 LangGraph 路由**。借用结构化提取的做法。模型识别问题指向的项目、是否需要特定项目证据，流程按核验结果进入检索或澄清。提取示例可以覆盖简称、歧义和多个项目。 [Dify 参数提取器](https://docs.dify.ai/en/cloud/use-dify/nodes/parameter-extractor) · [LangGraph 工作流与路由](https://docs.langchain.com/oss/python/langgraph/workflows-agents)
 - **Onyx 检索过滤**。项目范围和 ACL 是两个独立的查询约束。我们沿用这种组合方式，按当前轮的选择收窄检索。 [Onyx 过滤规则](https://github.com/onyx-dot-app/onyx/blob/b85cb01a43d91c4c5194d00b6a5e84bcd6adc02b/backend/onyx/document_index/FILTER_SEMANTICS.md)
 - **Open WebUI 回答提示**。借鉴用证据 ID 约束引用和按用户语言作答。项目规则的结论沿用本项目的作答门槛，证据缺口由澄清、补搜或待确认流程承接。 [Open WebUI 检索回答提示](https://github.com/open-webui/open-webui/blob/926f826eaef6179c092a936eede6c7363e425975/backend/open_webui/config.py#L1082)
+
+## 5. M3 反馈、发布与协作
+
+导入规则候选时在资料请求中传 `"governed": true`。候选预先解析和索引，发布后才按适用时点进入关键词、向量和模型证据。原文及附件仍适用资料权限，可用于人工审阅。M1 已有资料按原导入方式继续查阅。
+
+| 方法及路径（省略 `/api/v1`） | 调用和返回要点 |
+| --- | --- |
+| `POST /feedback` | 提交自己的 `run_id`、实际问答范围内的 `project_id` 和 `message`，返回反馈 ID。 |
+| `GET /projects/{id}/feedback` | 作者查看本人的反馈，Owner 查看该项目反馈。原问答轨迹仍限运行者访问。 |
+| `POST /changes` | 提交 `project_id`、`rule_key`、候选 `source_id`、可选 `feedback_id` 和 `summary`。更新还须提交所审阅的 `base_version_id`。首版的基础版本为空。 |
+| `GET /projects/{id}/changes` 与 `GET /changes/{id}` | 查看可见的候选、审批历史、适用范围及候选与基础版本的差异。 |
+| `POST /changes/{id}/analysis` | 手动生成基于两版差异的冲突和影响建议。返回结构化建议与模型名。 |
+| `POST /changes/{id}/publish` | Owner 显式提交 `confirmed: true`。默认立即生效，可传将来生效的 `effective_at`。候选对应固定版本，同参数重试返回已有发布记录。过期基础版本返回 409。 |
+| `POST` 和 `GET /changes/{id}/regressions` | Owner 手动入队或读取与反馈关联的发布回归。Worker 以原提问者当前权限、同一问题、模型及适用时间，对照发布前后的索引快照。检查是否使用了正确版本并排除了另一版，结果包含两次运行 ID。 |
+| `POST /changes/{id}/dispatches/preview` 与 `POST /changes/{id}/dispatches` | 预览和手动入队。提交 `operation_id`、`title` 与 `groups`。每组给出 `name` 和 `assignee_ids`；同一账号每次操作只分配一条。派生时由父待办执行人提交 `parent_task_id`。 |
+| `GET /dispatches/{id}` | 发起人读取后台派发状态、成功与跳过数。Worker 重新校验发起人及收件人权限。 |
+| `GET /tasks`、`GET /notifications` 与 `POST /tasks/{id}/confirm` | 成员查看自己的可见条目，逐条用 `confirmed: true` 确认；确认不影响规则生效。 |
+
+同一规则流由项目与 `rule_key` 确定。当前实现固定同一流的资料可见性和适用范围。团队共享规则在声明 `allow_project_override: true` 后，可由项目在相同规则键下发布本地覆盖。已被后继计划替代的版本显示为 `Deprecated`，在后继版生效前仍在原有效区间内供检索。已有未来版时，后继版的生效时间须晚于它。
+
+回归的 `status` 表示 Worker 是否执行完成，`result.passed` 表示版本与证据断言是否通过。正式答案语义和禁答项仍由评测流程核验。
+
+回归和派发状态包含 `queue_ms`（入队至首次处理）和 `duration_ms`（执行耗时）。尚未采集的字段为 `null`。

@@ -1,4 +1,5 @@
 import base64
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -7,6 +8,7 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 
 from harness.backend import create_app
+from harness.backend.storage import Database
 
 
 PREFIX = "/api/v1"
@@ -157,6 +159,56 @@ class BackendTests(unittest.TestCase):
             f"{PREFIX}/projects/{project}/search", headers=member, params={"q": "policy"}
         )
         self.assertEqual([record["id"] for record in response.json()], [shared["id"]])
+
+    def test_health_checks_only_local_embedding_files(self):
+        cache = self.root / "model-cache"
+        snapshot = cache / "models--Qdrant--bge-small-zh-v1.5" / "snapshots" / "test"
+        snapshot.mkdir(parents=True)
+        with (patch.dict("os.environ", {"HARNESS_EMBEDDING_CACHE": str(cache)}),
+              patch("fastembed.TextEmbedding") as load,
+              TestClient(create_app(self.root)) as client):
+            self.app.state.store.process_next()
+            self.assertEqual(client.get("/healthz").json(), {
+                "status": "degraded", "sqlite": "ready", "worker": "ready", "embeddings": "unavailable",
+            })
+            (snapshot / "model_optimized.onnx").write_bytes(b"model")
+            self.assertEqual(client.get("/healthz").json()["embeddings"], "unavailable")
+            for name in ("config.json", "tokenizer.json", "tokenizer_config.json", "special_tokens_map.json"):
+                (snapshot / name).write_text("{}", encoding="utf-8")
+            self.assertEqual(client.get("/healthz").json(), {
+                "status": "ready", "sqlite": "ready", "worker": "ready", "embeddings": "ready",
+            })
+            load.assert_not_called()
+
+    def test_health_reports_storage_failure_without_internals(self):
+        store = self.app.state.store
+        with patch.object(store.database, "connect", side_effect=sqlite3.OperationalError("private path")):
+            response = self.client.get("/healthz")
+        self.assertEqual(response.status_code, 503, response.text)
+        self.assertEqual(response.json()["status"], "unavailable")
+        self.assertEqual(response.json()["sqlite"], "unavailable")
+        self.assertEqual(response.json()["worker"], "unknown")
+        self.assertIn("embeddings", response.json())
+        self.assertNotIn("private path", response.text)
+
+    def test_job_timing_columns_migrate_idempotently(self):
+        database = self.app.state.store.database
+        tables = ("change_regressions", "task_dispatches")
+        with database.connect(write=True) as connection:
+            for table in tables:
+                columns = {row["name"] for row in connection.execute(f"PRAGMA table_info({table})")}
+                for column in {"queue_ms", "duration_ms"} & columns:
+                    connection.execute(f"ALTER TABLE {table} DROP COLUMN {column}")
+            database.bump_revision(connection)
+            revision = database.revision(connection)
+        Database(self.root)
+        reopened = Database(self.root)
+        with reopened.connect() as connection:
+            self.assertEqual(reopened.revision(connection), revision)
+            for table in tables:
+                columns = {row["name"] for row in connection.execute(f"PRAGMA table_info({table})")}
+                self.assertTrue({"queue_ms", "duration_ms"} <= columns)
+            self.assertEqual(connection.execute("PRAGMA foreign_key_check").fetchall(), [])
 
     def test_invalid_json_job_fails_without_publishing_a_search_record(self):
         project = self.project("A")

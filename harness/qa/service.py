@@ -1,14 +1,16 @@
 """Question routing, baselines, and per-turn evidence validation."""
 
 import json
-from time import time
+from time import perf_counter, time
 from typing import Literal, TypedDict
 from uuid import uuid4
 
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import AwareDatetime, BaseModel, Field, ValidationError
 
-from harness.backend.runtime import timings
+from harness.backend.knowledge import iso_time
+from harness.backend.runtime import measure, request_started_at, timings
 from harness.backend.store import SHARED_PROJECT, StoreError
+from .providers import PROMPT_VERSION, ModelRequestError
 from .retrieval import SQLiteRetriever
 
 
@@ -16,6 +18,8 @@ class Route(BaseModel):
     action: Literal["search", "clarify"]
     project_ids: list[str]
     query: str = ""
+    knowledge_at: AwareDatetime | None = None
+    clarify_reason: Literal["time_unresolved"] | None = None
 
 
 class Draft(BaseModel):
@@ -23,6 +27,11 @@ class Draft(BaseModel):
     answer: str = Field(min_length=1)
     citation_ids: list[str]
     followup_query: str = ""
+
+
+class ModelMetrics(TypedDict):
+    calls: int
+    usage: dict[str, int]
 
 
 class Turn(TypedDict, total=False):
@@ -39,6 +48,11 @@ class Turn(TypedDict, total=False):
     retrieval: list
     draft: Draft
     retried: bool
+    snapshot: tuple[int, float]
+    requested_time: bool
+    now: float
+    model_metrics: ModelMetrics
+    failure: ModelRequestError
 
 
 def public_scope(projects):
@@ -65,8 +79,7 @@ class AnswerService:
             graph.add_node("prepare_retry", self._prepare_retry)
             graph.add_edge(START, "route")
             graph.add_conditional_edges(
-                "route", lambda state: "respond" if state["scope_issue"] else "retrieve",
-                ["respond", "retrieve"],
+                "route", self._after_route, {"respond": "respond", "retrieve": "retrieve", "end": END},
             )
             graph.add_edge("retrieve", "respond")
             graph.add_conditional_edges("respond", self._after_response, {"retry": "prepare_retry", "end": END})
@@ -74,7 +87,7 @@ class AnswerService:
             self._graph = graph.compile()
         return self._graph
 
-    def _history(self, actor, conversation, projects):
+    def _history(self, actor, conversation, projects, snapshot, *, requested_time):
         with self.store.database.connect() as connection:
             rows = connection.execute("""
                 SELECT record FROM qa_runs WHERE conversation_id = ? AND actor_id = ?
@@ -87,11 +100,16 @@ class AnswerService:
                 turn = json.loads(row["record"])
                 if turn["status"] != "answered" or not set(turn["projects"]).issubset(projects):
                     continue
-                if not self.retriever.evidence_visible(connection, actor, projects, turn["context_refs"]):
+                if (requested_time or turn.get("requested_time")) and turn.get("knowledge_at") != iso_time(snapshot[1]):
+                    continue
+                if not self.retriever.evidence_visible(
+                    connection, actor, projects, turn["context_refs"], snapshot=snapshot,
+                ):
                     continue
                 history.append({
                     "question": turn["question"], "answer": turn["answer"],
                     "projects": turn["projects"], "context_refs": turn["context_refs"],
+                    "knowledge_at": turn.get("knowledge_at"),
                 })
         return history[-4:]
 
@@ -100,42 +118,76 @@ class AnswerService:
         return [{"question": row["question"], "answer": row["answer"], "projects": row["projects"]}
                 for row in history]
 
+    def _complete(self, state, task, payload):
+        metrics = state["model_metrics"]
+        metrics["calls"] += 1
+        complete_with_usage = getattr(self.model, "complete_with_usage", None)
+        if not callable(complete_with_usage):
+            with measure("llm"):
+                return self.model.complete(task, payload)
+
+        response, usage = complete_with_usage(task, payload)
+        if isinstance(usage, dict):
+            for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
+                count = usage.get(key)
+                if type(count) is int and count >= 0:
+                    metrics["usage"][key] = metrics["usage"].get(key, 0) + count
+        return response
+
     def _route(self, state):
         selected = state["selected"]
-        raw = self.model.complete("route", {
+        payload = {
             "question": state["question"], "history": self._model_history(state["history"]),
             "project_catalog": state["catalog"], "selected_project_ids": selected,
-        })
+            "server_time": iso_time(state["now"]),
+            "knowledge_at": iso_time(state["snapshot"][1]) if state["requested_time"] else None,
+        }
         try:
-            route = Route.model_validate(raw)
+            route = Route.model_validate(self._complete(state, "route", payload))
+        except ModelRequestError as error:
+            return {"failure": error, "projects": [], "history": []}
         except ValidationError as error:
             raise StoreError(502, "invalid_model_output") from error
 
         visible = {item["id"] for item in state["catalog"]}
         projects = list(dict.fromkeys(route.project_ids))
         if route.action == "clarify" or not projects or any(project not in visible for project in projects):
-            return {"projects": [], "scope_issue": {"reason": "scope_unresolved", "candidate_project_ids": []}}
+            reason = route.clarify_reason or "scope_unresolved"
+            return {"projects": [], "scope_issue": {"reason": reason, "candidate_project_ids": []}}
 
         missing = [project for project in projects if project not in selected]
         if missing:
             return {"projects": [], "scope_issue": {"reason": "project_not_selected", "candidate_project_ids": missing}}
 
-        history = [entry for entry in state["history"] if set(entry["projects"]).issubset(projects)]
+        snapshot = state["snapshot"]
+        routed_time = route.knowledge_at is not None and not state["requested_time"]
+        if routed_time:
+            snapshot = (snapshot[0], route.knowledge_at.timestamp())
+        history = [entry for entry in state["history"] if set(entry["projects"]).issubset(projects)
+                   and (not routed_time or entry["knowledge_at"] == iso_time(snapshot[1]))]
         # Shared evidence that applied to a broader turn is not automatically suitable after narrowing.
         if set(projects) != set(selected):
             with self.store.database.connect() as connection:
                 history = [entry for entry in history if self.retriever.evidence_visible(
-                    connection, state["actor"], projects, entry["context_refs"]
+                    connection, state["actor"], projects, entry["context_refs"], snapshot=snapshot,
                 )]
         return {"scope_issue": None, "projects": projects, "query": route.query.strip()[:500] or state["question"],
-                "history": history}
+                "history": history, "snapshot": snapshot, "requested_time": state["requested_time"] or routed_time}
+
+    @staticmethod
+    def _after_route(state):
+        if state.get("failure"):
+            return "end"
+        return "respond" if state["scope_issue"] else "retrieve"
 
     def _retrieve(self, state):
         groups = [[project] for project in state["projects"]] if state["mode"] == "harness" else [state["projects"]]
         found = {item["id"]: item for item in state["evidence"]}
         records = list(state["retrieval"])
         for projects in groups:
-            evidence, trace = self.retriever.search(state["actor"], projects, state["query"])
+            evidence, trace = self.retriever.search(
+                state["actor"], projects, state["query"], snapshot=state["snapshot"],
+            )
             for item in evidence:
                 previous = found.get(item["id"])
                 if previous:
@@ -161,13 +213,16 @@ class AnswerService:
         history_refs = [item for turn in history for item in turn["context_refs"]]
         refs = evidence + history_refs
         if refs:
-            with self.store.database.connect() as connection:
-                if not self.retriever.evidence_visible(connection, state["actor"], state["projects"], refs):
+            with measure("auth"), self.store.database.connect() as connection:
+                if not self.retriever.evidence_visible(
+                    connection, state["actor"], state["projects"], refs, snapshot=state["snapshot"],
+                ):
                     raise StoreError(404, "not_found")
 
         payload = {
             "question": state["question"], "history": self._model_history(history),
             "projects": [item for item in state["catalog"] if item["id"] in state["projects"]],
+            "server_time": iso_time(state["now"]), "knowledge_at": iso_time(state["snapshot"][1]),
         }
         if mode != "direct":
             candidates = set(issue["candidate_project_ids"]) if issue else set()
@@ -175,9 +230,10 @@ class AnswerService:
                 evidence=evidence, required_status=required, scope_issue=issue,
                 candidate_projects=[item for item in state["catalog"] if item["id"] in candidates],
             )
-        raw = self.model.complete("direct" if mode == "direct" else "respond", payload)
         try:
-            draft = Draft.model_validate(raw)
+            draft = Draft.model_validate(self._complete(state, "direct" if mode == "direct" else "respond", payload))
+        except ModelRequestError as error:
+            return {"failure": error, "history": history}
         except ValidationError as error:
             raise StoreError(502, "invalid_model_output") from error
         known = {item["id"] for item in evidence}
@@ -191,6 +247,8 @@ class AnswerService:
 
     @staticmethod
     def _after_response(state):
+        if state.get("failure"):
+            return "end"
         draft = state["draft"]
         query = draft.followup_query.strip()
         if (not state["retried"] and not state["scope_issue"] and draft.status == "insufficient_evidence"
@@ -202,7 +260,21 @@ class AnswerService:
     def _prepare_retry(state):
         return {"query": state["draft"].followup_query.strip()[:500], "retried": True}
 
-    def answer(self, actor, question, scope, *, conversation_id=None, mode="harness", request_id=None):
+    def answer(self, actor, question, scope, *, conversation_id=None, mode="harness", request_id=None,
+               knowledge_at=None, snapshot_revision=None):
+        started = request_started_at.get()
+        if started is None:
+            started = perf_counter()
+        token = timings.set({}) if timings.get() is None else None
+        try:
+            return self._answer(actor, question, scope, conversation_id, mode, request_id,
+                                knowledge_at, snapshot_revision, started)
+        finally:
+            if token is not None:
+                timings.reset(token)
+
+    def _answer(self, actor, question, scope, conversation_id, mode, request_id,
+                knowledge_at, snapshot_revision, started):
         question = question.strip()
         if not question or len(question) > 4000:
             raise StoreError(422, "invalid_question")
@@ -217,12 +289,19 @@ class AnswerService:
             raise StoreError(404, "not_found")
         if self.model is None:
             raise StoreError(503, "model_not_configured")
-        history = self._history(actor, conversation_id, selected) if conversation_id else []
+        now = time()
+        with self.store.database.connect() as connection:
+            revision = self.store.database.revision(connection) if snapshot_revision is None else snapshot_revision
+        snapshot = (revision, now if knowledge_at is None else knowledge_at.timestamp())
+        history = self._history(actor, conversation_id, selected, snapshot, requested_time=knowledge_at is not None
+                                ) if conversation_id else []
         conversation = conversation_id or uuid4().hex
         state: Turn = {
             "actor": actor, "mode": mode, "question": question, "catalog": catalog, "selected": selected,
             "projects": selected, "history": history, "query": question, "scope_issue": None,
-            "evidence": [], "retrieval": [], "retried": False,
+            "evidence": [], "retrieval": [], "retried": False, "now": now,
+            "snapshot": snapshot, "requested_time": knowledge_at is not None,
+            "model_metrics": {"calls": 0, "usage": {}},
         }
 
         if mode == "harness":
@@ -235,33 +314,53 @@ class AnswerService:
                 state.update(self._retrieve(state))
             state.update(self._respond(state))
 
-        draft = state["draft"]
+        failure = state.get("failure")
+        draft = None if failure else state["draft"]
         evidence = {item["id"]: item for item in state["evidence"]}
-        citations = [
-            {key: evidence[chunk][key] for key in ("id", "source_id", "project_id", "locator", "applicable_project_ids")}
-            for chunk in dict.fromkeys(draft.citation_ids)
-        ]
-        refs = {item["id"]: {"id": item["id"], "source_id": item["source_id"]} for item in evidence.values()}
+        fields = ("source_id", "project_id", "locator", "applicable_project_ids", "knowledge_version_id")
+        citations = [{"id": chunk, **{key: evidence[chunk][key] for key in fields}}
+                     for chunk in dict.fromkeys(draft.citation_ids)] if draft else []
+        refs = {item["id"]: {key: item[key] for key in ("id", "source_id", "applicable_project_ids")}
+                for item in evidence.values()}
         for turn in state["history"]:
             refs.update({item["id"]: item for item in turn["context_refs"]})
         run_id = uuid4().hex
         response = {
-            "status": draft.status, "answer": draft.answer, "scope": public_scope(state["projects"] or selected),
+            "status": draft.status if draft else "failed", "answer": draft.answer if draft else None,
+            "scope": public_scope(state["projects"] or selected),
             "scope_issue": state["scope_issue"], "citations": citations,
             "conversation_id": conversation, "run_id": run_id,
+            "knowledge_at": iso_time(state["snapshot"][1]),
         }
         record = {
             **response, "question": question, "selected_projects": selected, "projects": state["projects"],
             "context_refs": list(refs.values()), "retrieval": state["retrieval"],
             "mode": mode, "model": self.model.name, "request_id": request_id,
-            "timings_ms": {key: round(value, 3) for key, value in (timings.get() or {}).items()},
+            "knowledge_revision": state["snapshot"][0], "requested_time": state["requested_time"],
+            "prompt_version": PROMPT_VERSION, "llm_calls": state["model_metrics"]["calls"],
+            "usage": state["model_metrics"]["usage"],
         }
+        if failure:
+            record["failure"] = {"code": failure.code, "stage": failure.task, "attempts": failure.attempts,
+                                 "retry_count": max(0, failure.attempts - 1)}
+        db_started = perf_counter()
         with self.store.database.connect(write=True) as connection:
-            self._validate_record(connection, actor, record)
+            with measure("auth"):
+                self._validate_record(connection, actor, record)
+            collected = timings.get()
+            finished = perf_counter()
+            collected["total"] = (finished - started) * 1_000
+            record["timings_ms"] = {key: round(collected.get(key, 0.0), 3)
+                                    for key in ("auth", "db", "fts", "embed", "vector", "llm", "total")}
+            record["timings_ms"]["db"] = round(collected.get("db", 0.0) + (finished - db_started) * 1_000, 3)
             connection.execute(
                 "INSERT INTO qa_runs VALUES (?, ?, ?, ?, ?)",
                 (run_id, conversation, actor["id"], time(), json.dumps(record, ensure_ascii=False)),
             )
+        if failure:
+            failure.run_id = run_id
+            failure.evidence = [{key: item[key] for key in fields} for item in evidence.values()]
+            raise failure
         return response
 
     def _validate_record(self, connection, actor, record):
@@ -274,6 +373,13 @@ class AnswerService:
             connection, actor, record["projects"], record["context_refs"]
         ):
             raise StoreError(404, "not_found")
+        for trace in record["retrieval"]:
+            sources = {chunk.rsplit(":", 1)[0] for key in ("lexical_ids", "vector_ids", "evidence_ids")
+                       for chunk in trace[key]}
+            if sources and not self.retriever.evidence_visible(
+                connection, actor, trace["project_ids"], [{"source_id": source} for source in sources],
+            ):
+                raise StoreError(404, "not_found")
 
     def run(self, actor, run_id):
         with self.store.database.connect() as connection:

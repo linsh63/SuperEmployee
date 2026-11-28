@@ -1,0 +1,14 @@
+{
+  "project_id": "success",
+  "decisions": [
+    {
+      "id": "success-publication-r1",
+      "at": "2026-12-03T09:00:00+08:00",
+      "actor_id": "success-owner",
+      "action": "owner_manual",
+      "version": "v2",
+      "effective_from": "2026-12-05T09:00:00+08:00",
+      "text": "Owner 已正式发布规则 OP-CS-14 v2。自 2026 年 12 月 5 日 09:00 生效。试点问题首次响应时限为 2 小时。适用范围为客户成功运营平台专项。"
+    }
+  ]
+}

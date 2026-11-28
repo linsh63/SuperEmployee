@@ -1,0 +1,14 @@
+{
+  "project_id": "insights",
+  "decisions": [
+    {
+      "id": "insights-publication-r1",
+      "at": "2026-12-02T09:00:00+08:00",
+      "actor_id": "insights-owner",
+      "action": "owner_manual",
+      "version": "v2",
+      "effective_from": "2026-12-05T09:00:00+08:00",
+      "text": "Owner 已正式发布规则 NM-CX-09 v2。自 2026 年 12 月 5 日 09:00 生效。试用回访抽样比例为 25%。适用范围为试用客户洞察工作台。"
+    }
+  ]
+}

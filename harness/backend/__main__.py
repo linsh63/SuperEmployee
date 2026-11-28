@@ -10,10 +10,13 @@ from time import sleep
 from pydantic import ValidationError
 import uvicorn
 
-from harness.qa.providers import EmbeddingUnavailable, LocalBGE
-from harness.qa.retrieval import SQLiteRetriever
+from harness.qa.providers import EmbeddingUnavailable, LocalBGE, configured_model
+from harness.qa.service import AnswerService
 from .api import Credentials, create_app
+from .knowledge import ChangeService
+from .regression import RegressionService
 from .store import BackendStore, StoreError
+from .tasks import TaskService
 
 
 def main():
@@ -58,18 +61,25 @@ def main():
         print(f'Administrator initialized: {actor["id"]}')
         return
 
-    retriever = SQLiteRetriever(store, LocalBGE(options.data_dir / "models")) if options.qa_index else None
+    qa = AnswerService(store, configured_model(), LocalBGE(options.data_dir / "models")) if options.qa_index else None
+    changes = ChangeService(store, qa)
+    regressions = RegressionService(changes) if qa is not None else None
+    tasks = TaskService(changes)
     if options.retry_embeddings:
-        if retriever is None:
+        if qa is None:
             parser.error("--retry-embeddings requires --qa-index")
-        retriever.retry_incomplete()
+        qa.retriever.retry_incomplete()
 
     while True:
         try:
             work = store.process_next()
-            if retriever is not None:
-                indexed = retriever.index_next()
+            dispatched = tasks.process_next()
+            work = work or dispatched
+            if qa is not None:
+                indexed = qa.retriever.index_next()
                 work = work or indexed
+                if not work and qa.model is not None:
+                    work = regressions.process_next(qa)
         except sqlite3.OperationalError as error:
             code = getattr(error, "sqlite_errorcode", 0) & 0xFF
             if code not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):

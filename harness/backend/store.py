@@ -107,6 +107,15 @@ class BackendStore:
             connection.execute("DELETE FROM sessions WHERE token_digest = ?", (token_digest(token),))
 
     @staticmethod
+    def actor_by_id(connection, user_id):
+        actor = connection.execute(
+            "SELECT id, email, is_admin FROM users WHERE id = ?", (user_id,),
+        ).fetchone()
+        if actor is None:
+            raise StoreError(404, "not_found")
+        return dict(actor)
+
+    @staticmethod
     def _project_roles(connection, actor):
         roles = {r["project_id"]: r["role"] for r in connection.execute(
             "SELECT project_id, role FROM memberships WHERE user_id = ?", (actor["id"],)
@@ -180,7 +189,8 @@ class BackendStore:
         if (project == SHARED_PROJECT or visibility == "owners") and roles[project] != "owner":
             raise StoreError(403, "project_management_required")
 
-    def queue_import(self, actor, project, name, content, attachments, visibility, request_id, *, applies_to=()):
+    def queue_import(self, actor, project, name, content, attachments, visibility, request_id, *,
+                     applies_to=(), governed=False):
         with self.database.connect() as connection:
             self._require_import(connection, actor, project, visibility)
 
@@ -206,6 +216,8 @@ class BackendStore:
         fingerprint_fields = [digest, attachment_digests]
         if applicability:
             fingerprint_fields.append(applicability)
+        if governed:
+            fingerprint_fields.append("governed")
         fingerprint = sha256(json.dumps(fingerprint_fields, sort_keys=True).encode()).hexdigest()
 
         with self.database.connect(write=True) as connection:
@@ -227,6 +239,8 @@ class BackendStore:
             connection.execute("""
                 INSERT INTO sources VALUES (?, ?, ?, ?, ?, ?, ?, 'queued')
             """, (source_id, project, name, digest, fingerprint, visibility, actor["id"]))
+            if governed:
+                connection.execute("INSERT INTO governed_sources VALUES (?)", (source_id,))
             connection.executemany("INSERT INTO attachments VALUES (?, ?, ?, ?)", [
                 (identifier(), source_id, key, file_digest) for key, file_digest in attachment_digests.items()
             ])
@@ -243,11 +257,12 @@ class BackendStore:
             if project not in roles:
                 raise StoreError(404, "not_found")
             rows = connection.execute("""
-                SELECT id, project_id, name, status, visibility
+                SELECT id, project_id, name, status, visibility,
+                    EXISTS (SELECT 1 FROM governed_sources WHERE source_id = sources.id) AS governed
                 FROM sources WHERE project_id = ? AND (visibility = 'project' OR ? = 'owner')
                 ORDER BY name, id
             """, (project, roles[project]))
-            return [dict(row) for row in rows]
+            return [{**dict(row), "governed": bool(row["governed"])} for row in rows]
 
     def _source(self, connection, actor, source_id):
         source = connection.execute("SELECT * FROM sources WHERE id = ?", (source_id,)).fetchone()
@@ -260,6 +275,9 @@ class BackendStore:
         with self.database.connect() as connection:
             source = self._source(connection, actor, source_id)
             info = {field: source[field] for field in ("id", "project_id", "name", "status", "visibility")}
+            info["governed"] = connection.execute(
+                "SELECT 1 FROM governed_sources WHERE source_id = ?", (source_id,),
+            ).fetchone() is not None
             info["attachments"] = [dict(row) for row in connection.execute(
                 "SELECT id, name FROM attachments WHERE source_id = ? ORDER BY name", (source_id,)
             )]
@@ -284,23 +302,22 @@ class BackendStore:
             return record["name"], path
 
     def search(self, actor, project, query, limit):
+        from harness.qa.retrieval import scope_filter
+
         query = query.strip()
         if not query:
             raise StoreError(422, "empty_query")
         with self.database.connect() as connection:
             roles = self._project_roles(connection, actor)
-            if project not in roles:
-                raise StoreError(404, "not_found")
+            snapshot = (self.database.revision(connection), time())
+            scope, args = scope_filter(roles, [project], snapshot, inherit_unassigned_shared=True)
             with measure("fts"):
-                rows = connection.execute("""
+                rows = connection.execute(f"""
                     SELECT s.id, s.project_id, s.name
                     FROM source_fts JOIN sources AS s ON s.id = source_fts.source_id
-                    WHERE source_fts MATCH ? AND s.status = 'ready'
-                      AND ((s.project_id = ? AND (s.visibility = 'project' OR ? = 'owner'))
-                        OR (s.project_id = ? AND ? = 1 AND (s.visibility = 'project' OR ? = 'owner')))
+                    WHERE source_fts MATCH ? AND s.status = 'ready' AND {scope}
                     ORDER BY s.name, s.id LIMIT ?
-                """, ('"' + query.replace('"', '""') + '"', project, roles[project],
-                      SHARED_PROJECT, int(SHARED_PROJECT in roles), roles.get(SHARED_PROJECT), limit)).fetchall()
+                """, ('"' + query.replace('"', '""') + '"', *args, limit)).fetchall()
             return [dict(row) for row in rows]
 
     def job_info(self, actor, job_id):
@@ -353,10 +370,17 @@ class BackendStore:
         self.cache.invalidate()
         return True
 
-    def health(self):
-        with self.database.connect() as connection:
-            connection.execute("SELECT rowid FROM source_fts LIMIT 1").fetchone()
-            worker_at = connection.execute("SELECT worker_at FROM runtime").fetchone()["worker_at"]
+    def health(self, *, embeddings_ready=False):
+        embeddings = "ready" if embeddings_ready else "unavailable"
+        try:
+            with self.database.connect() as connection:
+                connection.execute("SELECT rowid FROM source_fts LIMIT 1").fetchone()
+                worker = connection.execute("SELECT worker_at FROM runtime").fetchone()
+        except sqlite3.Error:
+            worker = None
+        if worker is None:
+            return {"status": "unavailable", "sqlite": "unavailable", "worker": "unknown", "embeddings": embeddings}
+        worker_at = worker["worker_at"]
         active = worker_at is not None and time() - worker_at < 90
-        return {"status": "ready" if active else "degraded", "sqlite": "ready",
-                "worker": "ready" if active else "idle_or_offline"}
+        return {"status": "ready" if active and embeddings_ready else "degraded", "sqlite": "ready",
+                "worker": "ready" if active else "idle_or_offline", "embeddings": embeddings}

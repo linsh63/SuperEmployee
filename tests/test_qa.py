@@ -1,3 +1,4 @@
+import json
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -9,12 +10,14 @@ import httpx
 from fastapi.testclient import TestClient
 
 from harness.backend import create_app
+from harness.backend.runtime import timings
 from harness.backend.store import StoreError
 from harness.qa.__main__ import main as qa_main
-from harness.qa.providers import ChatModel
+from harness.qa.providers import ChatModel, EmbeddingUnavailable, ModelRequestError
 
 
 PREFIX = "/api/v1"
+QA_TIMINGS = {"db", "fts", "embed", "vector", "llm", "total"}
 
 
 class ChatModelTests(unittest.TestCase):
@@ -227,3 +230,139 @@ class QATests(unittest.TestCase):
         trace = self.app.state.qa.run(self.admin, response.json()["run_id"])
         self.assertEqual(len(replies), 2)
         self.assertEqual([entry["project_ids"] for entry in trace["retrieval"]], [[self.a], [self.a]])
+
+    def test_answer_persists_http_timings_prompt_and_token_usage(self):
+        self.assertEqual(self.client.get("/healthz").json()["embeddings"], "ready")
+        self.model.target = [self.a]
+        qa = self.app.state.qa
+        provider = ChatModel("https://api.deepseek.com", "test-key", "test-chat")
+
+        def complete(url, **kwargs):
+            payload = json.loads(kwargs["json"]["messages"][1]["content"])
+            task = "route" if "project_catalog" in payload else "respond"
+            usage = {"prompt_tokens": 12, "completion_tokens": 3, "total_tokens": 15,
+                     "provider_internal": "ignore"}
+            return httpx.Response(200, request=httpx.Request("POST", url), json={
+                "choices": [{"message": {"content": json.dumps(self.model.complete(task, payload))}}],
+                "usage": usage,
+            })
+
+        with patch.object(qa, "model", provider), patch("harness.qa.providers.httpx.post", side_effect=complete):
+            response = self.ask([self.a])
+        self.assertEqual(response.status_code, 200, response.text)
+        run = qa.run(self.admin, response.json()["run_id"])
+        self.assertTrue(QA_TIMINGS <= run["timings_ms"].keys())
+        self.assertTrue(all(run["timings_ms"][key] > 0 for key in QA_TIMINGS))
+        self.assertIn("auth", run["timings_ms"])
+        self.assertTrue(run["prompt_version"])
+        self.assertEqual(run["llm_calls"], 2)
+        self.assertEqual(run["usage"], {"prompt_tokens": 24, "completion_tokens": 6, "total_tokens": 30})
+
+    def test_cli_records_local_timings_for_complete_only_model(self):
+        self.model.target = [self.a]
+        argv = ["harness.qa", "--data-dir", str(self.root), "--email", self.admin["email"],
+                "--project", self.a, "--question", "促销资格是什么？"]
+        stdout = StringIO()
+        self.assertIsNone(timings.get())
+        with (patch("sys.argv", argv), redirect_stdout(stdout),
+              patch("harness.qa.__main__.configured_model", return_value=self.model),
+              patch("harness.qa.__main__.LocalBGE", return_value=self.embedder)):
+            qa_main()
+        run = self.app.state.qa.run(self.admin, json.loads(stdout.getvalue())["run_id"])
+        self.assertTrue(QA_TIMINGS <= run["timings_ms"].keys())
+        self.assertGreater(run["timings_ms"]["total"], 0)
+        self.assertEqual(run["llm_calls"], 2)
+        self.assertEqual(run["usage"], {})
+        self.assertIsNone(timings.get())
+
+    def test_empty_vector_results_and_embedding_failure_have_distinct_traces(self):
+        retriever = self.app.state.qa.retriever
+        empty = self.store.create_project(self.admin, "无资料")["id"]
+        _, trace = retriever.search(self.admin, [empty], "促销资格")
+        self.assertFalse(trace["vector_ids"])
+        self.assertFalse(trace["degraded"])
+        self.assertIsNone(trace.get("degraded_reason"))
+        with patch.object(self.embedder, "embed", side_effect=EmbeddingUnavailable("cache")):
+            evidence, trace = retriever.search(self.admin, [self.a], "促销资格")
+        self.assertTrue(evidence)
+        self.assertTrue(trace["lexical_ids"])
+        self.assertTrue(trace["degraded"])
+        self.assertEqual(trace["degraded_reason"], "embedding_unavailable")
+        with patch.object(self.embedder, "embed", return_value=[]):
+            evidence, trace = retriever.search(self.admin, [self.a], "促销资格")
+        self.assertTrue(evidence)
+        self.assertEqual(trace["degraded_reason"], "embedding_encoding_failed")
+        with self.store.database.connect(write=True) as connection:
+            source_ids = "SELECT id FROM sources WHERE project_id = ?"
+            connection.execute(f"UPDATE qa_index SET dense_ready = 0 WHERE source_id IN ({source_ids})", (self.a,))
+            connection.execute(f"UPDATE qa_chunks SET vector = NULL WHERE source_id IN ({source_ids})", (self.a,))
+        evidence, trace = retriever.search(self.admin, [self.a], "促销资格")
+        self.assertTrue(evidence)
+        self.assertEqual(trace["degraded_reason"], "embedding_index_incomplete")
+
+    def test_respond_failure_persists_only_authorized_evidence_and_keeps_503(self):
+        self.put(self.a, "促销资格机密", visibility="owners")
+        qa = self.app.state.qa
+        while qa.retriever.index_next():
+            pass
+        self.model.target = [self.a]
+        complete = self.model.complete
+
+        def fail(task, data):
+            if task == "respond":
+                raise ModelRequestError(task, "sensitive provider payload", 2)
+            return complete(task, data)
+
+        with patch.object(self.model, "complete", side_effect=fail):
+            response = self.ask([self.a], token=self.member_token)
+        self.assertEqual(response.status_code, 503, response.text)
+        body = response.json()
+        self.assertEqual(body["code"], "model_unavailable")
+        self.assertEqual(body["request_id"], response.headers["X-Request-ID"])
+        self.assertEqual(len(body["evidence"]), 1)
+        self.assertEqual(set(body["evidence"][0]), {"source_id", "project_id", "locator",
+                                                   "knowledge_version_id", "applicable_project_ids"})
+        self.assertEqual(body["evidence"][0]["project_id"], self.a)
+        url = f"{PREFIX}/runs/{body['run_id']}"
+        self.assertEqual(self.client.get(url, headers=self.token).status_code, 404)
+        trace = self.client.get(url, headers=self.member_token).json()
+        self.assertEqual(trace["status"], "failed")
+        self.assertEqual(trace["failure"], {
+            "code": "model_unavailable", "stage": "respond", "attempts": 2, "retry_count": 1,
+        })
+        self.assertEqual(trace["llm_calls"], 2)
+        self.assertTrue(QA_TIMINGS <= trace["timings_ms"].keys())
+        self.assertEqual({item["source_id"] for item in trace["context_refs"]},
+                         {item["source_id"] for item in body["evidence"]})
+        self.assertTrue(trace["retrieval"][0]["evidence_ids"])
+        self.assertNotIn("sensitive provider payload", json.dumps(trace))
+
+    def test_route_failure_records_empty_evidence(self):
+        with patch.object(self.model, "complete", side_effect=ModelRequestError("route", "HTTP 401", 1)):
+            response = self.ask([self.a])
+        self.assertEqual(response.status_code, 503, response.text)
+        body = response.json()
+        self.assertEqual(body["evidence"], [])
+        trace = self.app.state.qa.run(self.admin, body["run_id"])
+        self.assertEqual(trace["failure"]["stage"], "route")
+        self.assertEqual(trace["context_refs"], [])
+        self.assertEqual(trace["retrieval"], [])
+        self.assertEqual(trace["llm_calls"], 1)
+
+    def test_revocation_during_failed_response_returns_no_evidence_or_run(self):
+        user_id = self.client.get(f"{PREFIX}/auth/me", headers=self.member_token).json()["id"]
+        self.model.target = [self.a]
+        complete = self.model.complete
+
+        def revoke(task, data):
+            if task == "respond":
+                self.store.set_membership(self.admin, self.a, user_id, None)
+                raise ModelRequestError(task, "HTTP 503", 2)
+            return complete(task, data)
+
+        with patch.object(self.model, "complete", side_effect=revoke):
+            response = self.ask([self.a], token=self.member_token)
+        self.assertEqual(response.status_code, 404, response.text)
+        self.assertEqual(set(response.json()), {"code", "request_id"})
+        with self.store.database.connect() as connection:
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM qa_runs").fetchone()[0], 0)
