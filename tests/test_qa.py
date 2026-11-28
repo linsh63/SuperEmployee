@@ -46,6 +46,28 @@ class ChatModelTests(unittest.TestCase):
                 model.complete("respond", {})
         post.assert_called_once()
 
+    def test_responses_api_endpoint_and_usage_normalization(self):
+        request = httpx.Request("POST", "https://api.v3.cm/v1/responses")
+        response = httpx.Response(200, request=request, json={
+            "status": "completed",
+            "output": [{
+                "type": "message",
+                "content": [{"type": "output_text", "text": '```json\n{"ok": true}\n```'}],
+            }],
+            "usage": {"input_tokens": 120, "output_tokens": 35, "total_tokens": 155},
+        })
+        model = ChatModel("https://api.v3.cm/v1/responses", "test-key", "gpt-5.6-luna")
+        self.assertEqual(model.endpoint, "https://api.v3.cm/v1/responses")
+        with patch("harness.qa.providers.httpx.post", return_value=response) as post:
+            parsed, usage = model.complete_json("judge", "Return JSON.", {"q": "test"}, max_tokens=1400)
+        self.assertEqual(parsed, {"ok": True})
+        self.assertEqual(usage, {"prompt_tokens": 120, "completion_tokens": 35, "total_tokens": 155})
+        sent = post.call_args.kwargs["json"]
+        self.assertEqual(sent["text"], {"format": {"type": "json_object"}})
+        self.assertIn("json", sent["input"].casefold())
+        self.assertEqual(sent["max_output_tokens"], 2400)
+        self.assertNotIn("messages", sent)
+
 
 class TestEmbeddings:
     name = "test-embeddings"

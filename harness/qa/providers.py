@@ -111,7 +111,16 @@ class ModelRequestError(StoreError):
 
 class ChatModel:
     def __init__(self, endpoint, key, name, *, timeout=30):
-        self.endpoint = endpoint.rstrip("/") + "/chat/completions"
+        cleaned = endpoint.rstrip("/")
+        if cleaned.endswith("/responses"):
+            self.api_style = "responses"
+            self.endpoint = cleaned
+        elif cleaned.endswith("/chat/completions"):
+            self.api_style = "chat_completions"
+            self.endpoint = cleaned
+        else:
+            self.api_style = "chat_completions"
+            self.endpoint = cleaned + "/chat/completions"
         self.key = key
         self.name = name
         self.timeout = timeout
@@ -122,27 +131,79 @@ class ChatModel:
     def complete_with_usage(self, task, data):
         return self.complete_json(task, PROMPTS[task], data, max_tokens=900)
 
-    def complete_json(self, task, instructions, data, *, max_tokens):
-        payload = {
-            "model": self.name,
-            "messages": [
-                {"role": "system", "content": instructions},
-                {"role": "user", "content": json.dumps(data, ensure_ascii=False)},
-            ],
-            "response_format": {"type": "json_object"},
-            "max_tokens": max_tokens,
+    @staticmethod
+    def _parse_json_text(text):
+        stripped = text.strip()
+        if stripped.startswith("```"):
+            lines = stripped.splitlines()
+            if len(lines) >= 2 and lines[-1].strip().startswith("```"):
+                stripped = "\n".join(lines[1:-1]).strip()
+        return json.loads(stripped)
+
+    @staticmethod
+    def _extract_responses_output(body):
+        if body.get("status") == "incomplete":
+            reason = (body.get("incomplete_details") or {}).get("reason")
+            if reason == "max_output_tokens":
+                raise ValueError("model JSON exceeded its output budget")
+        text = body.get("output_text")
+        if not text:
+            parts = []
+            for item in body.get("output") or []:
+                if item.get("type") != "message":
+                    continue
+                for block in item.get("content") or []:
+                    if block.get("type") in {"output_text", "text"} and block.get("text"):
+                        parts.append(block["text"])
+            text = "\n".join(parts)
+        if not text:
+            raise ValueError("empty responses output")
+        raw_usage = body.get("usage") or {}
+        usage = {
+            "prompt_tokens": raw_usage.get("prompt_tokens", raw_usage.get("input_tokens", 0)),
+            "completion_tokens": raw_usage.get("completion_tokens", raw_usage.get("output_tokens", 0)),
+            "total_tokens": raw_usage.get("total_tokens", 0),
         }
-        if httpx.URL(self.endpoint).host == "api.deepseek.com" and self.name in {"deepseek-flash", "deepseek-v4-pro"}:
-            payload["thinking"] = {"type": "disabled"}
+        return text, usage
+
+    def complete_json(self, task, instructions, data, *, max_tokens):
+        user_content = json.dumps(data, ensure_ascii=False)
+        if self.api_style == "responses":
+            payload = {
+                "model": self.name,
+                "instructions": instructions,
+                "input": f"Return a valid JSON object for the following input:\n{user_content}",
+                "text": {"format": {"type": "json_object"}},
+                "max_output_tokens": max(max_tokens, 2400),
+            }
+        else:
+            payload = {
+                "model": self.name,
+                "messages": [
+                    {"role": "system", "content": instructions},
+                    {"role": "user", "content": user_content},
+                ],
+                "response_format": {"type": "json_object"},
+            }
+            lower_name = self.name.casefold()
+            if lower_name.startswith(("gpt-5", "o1", "o3", "o4")):
+                payload["max_completion_tokens"] = max(max_tokens, 2400)
+            else:
+                payload["max_tokens"] = max_tokens
+            if httpx.URL(self.endpoint).host == "api.deepseek.com" and self.name in {"deepseek-flash", "deepseek-v4-pro"}:
+                payload["thinking"] = {"type": "disabled"}
 
         with measure("llm"):
             response = self._request(task, payload)
         try:
             body = response.json()
+            if self.api_style == "responses":
+                text, usage = self._extract_responses_output(body)
+                return self._parse_json_text(text), usage
             choice = body["choices"][0]
             if choice.get("finish_reason") == "length":
                 raise ValueError("model JSON exceeded its output budget")
-            content = json.loads(choice["message"]["content"])
+            content = self._parse_json_text(choice["message"]["content"])
             return content, body.get("usage") or {}
         except (ValueError, KeyError, IndexError, TypeError) as error:
             raise StoreError(502, "invalid_model_output") from error

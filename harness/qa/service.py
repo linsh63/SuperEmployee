@@ -62,10 +62,11 @@ def public_scope(projects):
 
 
 class AnswerService:
-    def __init__(self, store, model, embedder):
+    def __init__(self, store, model, embedder, *, knowledge_clock=None):
         self.store = store
         self.model = model
         self.retriever = SQLiteRetriever(store, embedder)
+        self.knowledge_clock = knowledge_clock
         self._graph = None
 
     def _workflow(self):
@@ -289,7 +290,7 @@ class AnswerService:
             raise StoreError(404, "not_found")
         if self.model is None:
             raise StoreError(503, "model_not_configured")
-        now = time()
+        now = self.knowledge_clock().timestamp() if self.knowledge_clock else time()
         with self.store.database.connect() as connection:
             revision = self.store.database.revision(connection) if snapshot_revision is None else snapshot_revision
         snapshot = (revision, now if knowledge_at is None else knowledge_at.timestamp())

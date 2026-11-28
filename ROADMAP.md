@@ -120,6 +120,17 @@ CLI 中途出错时会打印已完成的结果，并在错误信息中标出失�
 
 2026 年 11 月 28 日，真实 `deepseek-flash` 和本地 BGE 的 M3 单案例验收通过。发布前、已发布未生效及历史回查均答 90 分并引用旧版。新版生效后答 95 分并引用新版，成员待办随后确认。后台回归两侧分别答 90 分和 95 分，证据断言通过。报告和轨迹留在本机 `.local/m3-live-97s_esmo/`，M4 继续在固定题集上执行批量对照。
 
+### M4 中文开发集首轮回放
+
+先用 `corp-ops` 的 8 题验证三组运行和证据映射，覆盖发布前、已发布未生效、已生效、历史回查、双项目干扰、澄清和附件身份配对。回放使用独立 SQLite 和真实角色，按 `captured_at` 导入并发布已知来源，按 `applies_at` 或快照时点检索。新版以正式发布单取证，群聊与会议保留在当时的语料中。运行与语义裁判独立，参考 Workspace-Bench 的隔离运行和 OfficePrism 的结构断言。 [Workspace-Bench 评测流程](https://github.com/OpenDataBox/Workspace-Bench/blob/3fbd0f1/docs/evaluation.md) · [OfficePrism 结构与语义评分](https://github.com/Leozyu/OfficePrism/blob/060c271/bench/evaluator/evaluator_db_text.py)
+
+```bash
+.venv/bin/python -B -m evaluation.m4 \
+  --suite .local/synthesis/zh-enterprise-v2/corp-ops/suite.json --pilot
+```
+
+加 `--plan` 可零模型调用预览同一批题。正式运行沿用 M3 的 DeepSeek 和本地 BGE 环境变量，常规调用约 32 次。报告保存在 `.local/m4-live-*/report.json`，包含运行 ID、版本、模型上下文、检索候选、引用和确定性断言。答案语义和留出集成绩在后续裁判及冻结复测中记录。
+
 ## V1 后的演进验证
 
 | 方向 | 启动依据 | 交付验证 |

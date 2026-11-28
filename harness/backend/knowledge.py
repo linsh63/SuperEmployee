@@ -58,9 +58,10 @@ class ChangeAdvice(BaseModel):
 
 
 class ChangeService:
-    def __init__(self, store, qa):
+    def __init__(self, store, qa, *, knowledge_clock=None):
         self.store = store
         self.qa = qa
+        self.knowledge_clock = knowledge_clock
 
     def create_feedback(self, actor, *, run_id, project_id, message):
         record = self.qa.run(actor, run_id)
@@ -269,7 +270,7 @@ class ChangeService:
                 SELECT 1 FROM knowledge_publications WHERE source_id = ? AND rule_key != ?
             """, (change["source_id"], change["rule_key"])).fetchone():
                 raise StoreError(409, "source_already_bound_to_rule")
-            now = datetime.now(timezone.utc).timestamp()
+            now = (self.knowledge_clock() if self.knowledge_clock else datetime.now(timezone.utc)).timestamp()
             effective = now if effective_at is None else effective_at
             if effective < now or (latest and effective <= latest["effective_at"]):
                 raise StoreError(422, "invalid_effective_time")

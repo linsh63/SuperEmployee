@@ -7,6 +7,11 @@ import re
 from threading import Lock
 from time import time
 
+try:
+    import numpy as _np
+except ImportError:  # pragma: no cover - optional pure-stdlib fallback
+    _np = None
+
 from harness.backend.knowledge import active_version, shared_override_filter, version_filter
 from harness.backend.runtime import measure
 from harness.backend.store import SHARED_PROJECT, StoreError
@@ -177,20 +182,44 @@ class SQLiteRetriever:
             dense = []
             if query_vector:
                 with measure("vector"):
-                    scores = {}
                     rows = connection.execute(f"""
                         SELECT c.id, c.vector FROM qa_chunks AS c
                         JOIN sources AS s ON s.id = c.source_id
                         JOIN qa_index AS i ON i.source_id = c.source_id
                         WHERE s.status = 'ready' AND {scope} AND c.vector IS NOT NULL
                           AND i.embedding_model = ?
-                    """, (*args, self.embedder.name))
-                    for row in rows:
-                        vector = array("f")
-                        vector.frombytes(row["vector"])
-                        if len(vector) == len(query_vector):
-                            scores[row["id"]] = cosine(query_vector, vector)
-                    dense = sorted(scores, key=lambda chunk_id: (-scores[chunk_id], chunk_id))[:limit]
+                    """, (*args, self.embedder.name)).fetchall()
+                    qdim = len(query_vector)
+                    expected_bytes = qdim * 4
+                    if _np is not None and rows:
+                        valid_ids = []
+                        blobs = []
+                        for row in rows:
+                            blob = row["vector"]
+                            if len(blob) == expected_bytes:
+                                valid_ids.append(row["id"])
+                                blobs.append(blob)
+                        if valid_ids:
+                            mat = _np.frombuffer(b"".join(blobs), dtype=_np.float32).reshape(len(valid_ids), qdim)
+                            qvec = _np.asarray(query_vector, dtype=_np.float32)
+                            qnorm = float(_np.linalg.norm(qvec))
+                            if qnorm > 0.0:
+                                norms = _np.linalg.norm(mat, axis=1) * qnorm
+                                dots = mat @ qvec
+                                sims = _np.where(norms > 0.0, dots / norms, 0.0)
+                                scored = list(zip(valid_ids, sims.tolist()))
+                            else:
+                                scored = [(cid, 0.0) for cid in valid_ids]
+                            scored.sort(key=lambda item: (-item[1], item[0]))
+                            dense = [cid for cid, _ in scored[:limit]]
+                    else:
+                        scores = {}
+                        for row in rows:
+                            vector = array("f")
+                            vector.frombytes(row["vector"])
+                            if len(vector) == qdim:
+                                scores[row["id"]] = cosine(query_vector, vector)
+                        dense = sorted(scores, key=lambda chunk_id: (-scores[chunk_id], chunk_id))[:limit]
                 if not dense and any(row["embedding_model"] == self.embedder.name and row["dense_ready"] == 0
                                      for row in lexical_rows):
                     degraded_reason = "embedding_index_incomplete"

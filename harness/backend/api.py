@@ -106,14 +106,15 @@ class ConfirmTaskInput(BaseModel):
     confirmed: StrictBool
 
 
-def create_app(data_dir: Path, *, rate_limit=60, qa_model=None, embedder=None):
+def create_app(data_dir: Path, *, rate_limit=60, qa_model=None, embedder=None, knowledge_clock=None):
     from harness.qa.providers import LocalBGE, ModelRequestError, configured_model
     from harness.qa.service import AnswerService
 
     store = BackendStore(Path(data_dir))
     qa = AnswerService(store, qa_model if qa_model is not None else configured_model(),
-                       embedder if embedder is not None else LocalBGE(Path(data_dir) / "models"))
-    changes = ChangeService(store, qa)
+                       embedder if embedder is not None else LocalBGE(Path(data_dir) / "models"),
+                       knowledge_clock=knowledge_clock)
+    changes = ChangeService(store, qa, knowledge_clock=knowledge_clock)
     regressions = RegressionService(changes)
     tasks = TaskService(changes)
     app = FastAPI(title="Team Knowledge Harness")
