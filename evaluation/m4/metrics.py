@@ -57,6 +57,8 @@ METRIC_PROVENANCE = {
     "latency_p50_ms": {"pillar": "agent_process", "source": "Latency P50", "direction": "lower"},
     "latency_p95_ms": {"pillar": "agent_process", "source": "Latency P95", "direction": "lower"},
     "retrieval_latency_p50_ms": {"pillar": "agent_process", "source": "Retrieval Latency P50", "direction": "lower"},
+    "rerank_latency_p50_ms": {"pillar": "agent_process", "source": "Reranker Latency P50", "direction": "lower"},
+    "rerank_latency_p95_ms": {"pillar": "agent_process", "source": "Reranker Latency P95", "direction": "lower"},
     # Pillar 4: Stability & Multi-Run Reliability
     "pass_at_1": {"pillar": "stability", "source": "tau-bench pass@1", "direction": "higher"},
     "pass_at_k": {"pillar": "stability", "source": "HumanEval / tau-bench pass@k", "direction": "higher"},
@@ -220,7 +222,9 @@ def extract_trajectory(trace: dict | None, mode: str) -> dict:
                     step_projects = [s.get("project_ids") for s in retrieval if (s.get("query") or "") == q]
                     tool_calls.append({"name": "retrieve_evidence", "arguments": {"query": q, "project_groups": step_projects}})
                     nodes.append("respond")
-                    step_status = "insufficient_evidence" if idx < len(queries) - 1 else trace.get("status")
+                    step_status = trace.get("status")
+                    if idx < len(queries) - 1:
+                        step_status = trace.get("retry_from_status") or "insufficient_evidence"
                     tool_calls.append({"name": "respond", "arguments": {"status": step_status}})
     elif mode == "rag":
         nodes.extend(["retrieve", "respond"])
@@ -564,6 +568,10 @@ def aggregate_report(results: list[dict], suite: dict, security_report: dict | N
             sum(r["trace"]["timings_ms"].get(k, 0.0) for k in ("fts", "embed", "vector"))
             for r in rows if r.get("trace") and r["trace"].get("timings_ms") and mode != "direct"
         ]
+        rerank_latencies = [
+            elapsed for r in rows
+            if (elapsed := (r.get("trace") or {}).get("timings_ms", {}).get("rerank", 0.0)) > 0
+        ]
         llm_calls = [r["trace"].get("llm_calls", 0) for r in rows if r.get("trace")]
         total_tokens = [r["trace"].get("usage", {}).get("total_tokens", 0) for r in rows if r.get("trace") and r["trace"].get("usage")]
 
@@ -624,6 +632,8 @@ def aggregate_report(results: list[dict], suite: dict, security_report: dict | N
                 "latency_p50_ms": _percentile(total_latencies, 50),
                 "latency_p95_ms": _percentile(total_latencies, 95),
                 "retrieval_latency_p50_ms": _percentile(retrieval_latencies, 50),
+                "rerank_latency_p50_ms": _percentile(rerank_latencies, 50),
+                "rerank_latency_p95_ms": _percentile(rerank_latencies, 95),
             },
             "pillar_4_stability": {
                 "trials_per_case": max_trials,

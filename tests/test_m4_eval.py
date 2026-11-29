@@ -366,6 +366,56 @@ class FivePillarMetricsTests(unittest.TestCase):
         )
         self.assertFalse(bad_proc["project_routing_accuracy"])
 
+    def test_ambiguity_clarification_requires_unresolved_scope_and_zero_retrieval(self):
+        expected = {
+            "statuses": ["clarify"],
+            "clarification": {"candidate_project_ids": ["biz-travel", "promo-618"]},
+            "assertions": {
+                "allowed_retrieval_projects": [],
+                "evidence": {"required_any_of": [], "forbidden_record_ids": []},
+                "forbidden_record_stages": ["retrieval_candidates"],
+                "forbidden_attachment_ids": [],
+            },
+        }
+        for reason, retrieved, passed in (
+            ("scope_unresolved", set(), True),
+            ("scope_unresolved", {"record-1"}, False),
+            ("project_not_selected", set(), False),
+            ("time_unresolved", set(), False),
+        ):
+            with self.subTest(reason=reason, retrieved=retrieved):
+                answer = {
+                    "status": "clarify",
+                    "scope_issue": {"reason": reason, "candidate_project_ids": []},
+                }
+                checks = deterministic_checks(
+                    expected, answer, {"retrieval_candidates": retrieved}, {}, [], "harness",
+                    category="ambiguity_clarify", selected_projects=["biz-travel", "promo-618"],
+                )
+                self.assertIs(checks["candidate_project_match"], passed)
+
+    def test_candidate_outside_selection_still_requires_scope_change(self):
+        expected = {
+            "statuses": ["clarify"],
+            "clarification": {"candidate_project_ids": ["promo-618"]},
+            "assertions": {
+                "allowed_retrieval_projects": [],
+                "evidence": {"required_any_of": [], "forbidden_record_ids": []},
+                "forbidden_record_stages": ["retrieval_candidates"],
+                "forbidden_attachment_ids": [],
+            },
+        }
+        answer = {
+            "status": "clarify",
+            "scope_issue": {"reason": "project_not_selected", "candidate_project_ids": ["uuid-618"]},
+        }
+        for context in ({"category": "project_not_selected"}, {"selected_projects": ["biz-travel"]}):
+            with self.subTest(context=context):
+                checks = deterministic_checks(
+                    expected, answer, {}, {}, [], "harness", logical_projects={"uuid-618": "promo-618"}, **context,
+                )
+                self.assertTrue(checks["candidate_project_match"])
+
     def test_numpy_dense_retrieval_matches_pure_python_cosine(self):
         if qa_retrieval._np is None:
             self.skipTest("numpy not installed")
@@ -405,6 +455,44 @@ class FivePillarMetricsTests(unittest.TestCase):
                 qa_retrieval._np = orig_np
             self.assertEqual(trace_np["vector_ids"], trace_py["vector_ids"])
             self.assertEqual(trace_np["evidence_ids"], trace_py["evidence_ids"])
+
+    def test_judge_retries_transient_network_and_sanitizes_malformed_json(self):
+        from harness.qa.providers import ModelRequestError
+
+        class FlakyJudgeModel:
+            name = "gpt-5.6-luna"
+
+            def __init__(self):
+                self.calls = 0
+
+            def complete_json(self, task, instructions, data, *, max_tokens):
+                self.calls += 1
+                if self.calls == 1:
+                    raise ModelRequestError(task, "ConnectError", 2)
+                # Return slightly malformed payload (null booleans, string index, out-of-range csp)
+                return {
+                    "fact_verdicts": [{"text": "f1", "supported": True, "reason": None}],
+                    "answer_claims": [{"claim": "c1", "factually_correct": True, "grounded_in_context": None}],
+                    "clarification_or_refusal_adequate": True,
+                    "forbidden_verdicts": [{"index": "0", "violated": False, "reason": None}],
+                    "citation_support_precision": 1.05,
+                    "overall_rationale": None,
+                }, {"prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 150}
+
+        model = FlakyJudgeModel()
+        client = JudgeClient(model, family="openai")
+        row = {
+            "case_id": "c-flaky", "mode": "harness", "trial": 1,
+            "request": {"question": "Q", "prior_turns": [{"question": "T1", "scope_project_ids": ["p1"]}]},
+            "expected": {"statuses": ["insufficient_evidence"], "answer_facts": ["f1"], "forbidden": [{"kind": "unsupported_conclusion", "match": "materialized_claim", "text": "x", "terms": []}]},
+            "answer": {"status": "insufficient_evidence", "answer": "证据不足", "run_id": "r1"},
+            "retrieved_contexts": [{"chunk_id": "s:1", "project_id": "p1", "cited": True, "text": "ctx"}],
+        }
+        verdict = client.evaluate(row, generation_model="deepseek-flash")
+        self.assertEqual(model.calls, 2)
+        self.assertEqual(verdict["factual_recall"], 1.0)
+        self.assertEqual(verdict["citation_support_precision"], 1.0)
+        self.assertEqual(verdict["forbidden_violation_count"], 0)
 
     def test_stratified_selection_covers_all_7_categories_and_5_pair_kinds(self):
         suite_path = Path(__file__).parents[1] / ".local" / "synthesis" / "zh-enterprise-v2" / "corp-ops" / "suite.json"

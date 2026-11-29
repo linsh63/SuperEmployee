@@ -2,13 +2,13 @@
 
 from base64 import b64encode
 from datetime import datetime
-import json
 from pathlib import Path
 import re
 from secrets import token_urlsafe
 from uuid import uuid4
 
 from harness.backend.store import SHARED_PROJECT, StoreError
+from harness.qa.chunking import json_record_ranges
 from harness.qa.providers import ModelRequestError
 from harness.qa.service import public_scope
 from .metrics import (
@@ -44,19 +44,14 @@ def indexed_record_spans(text, format_, record_ids):
         spans = [(marker.end(), markers[i + 1].start() if i + 1 < len(markers) else len(text), marker[1])
                  for i, marker in enumerate(markers)]
     else:
-        end = 0
-        spans = []
-        for row in json.loads(text)[JSON_RECORDS[format_]]:
-            body = json.dumps(row, ensure_ascii=False)
-            start = text.index(body, end)
-            end = start + len(body)
-            spans.append((start, end, row["id"]))
+        spans = [(start, end, row["id"]) for row, start, end in json_record_ranges(text, JSON_RECORDS[format_])]
     if [record_id for _, _, record_id in spans] != record_ids:
         raise ValueError("Indexed source record IDs differ from its manifest")
     return spans
 
 
-def deterministic_checks(expected, answer, records, projects, attachments, mode, logical_projects=None):
+def deterministic_checks(expected, answer, records, projects, attachments, mode, logical_projects=None, *,
+                         category=None, selected_projects=None):
     rules = expected["assertions"]
     citations = records.get("citations", set())
     alternatives = rules["evidence"]["required_any_of"]
@@ -74,19 +69,25 @@ def deterministic_checks(expected, answer, records, projects, attachments, mode,
     allowed = set(rules["allowed_retrieval_projects"])
     literal_hits = literal_forbidden_hits(answer.get("answer"), expected.get("forbidden") or [])
 
-    # v3 project_not_selected deterministic check: verifies candidate_project_ids & zero retrieval
     candidate_match = None
     clar = expected.get("clarification") or {}
     expected_cands = set(clar.get("candidate_project_ids") or [])
     if mode == "harness" and expected.get("statuses") == ["clarify"] and expected_cands and not allowed:
         scope_issue = answer.get("scope_issue") or {}
-        raw_cands = scope_issue.get("candidate_project_ids") or []
-        mapped_cands = {(logical_projects or {}).get(pid, pid) for pid in raw_cands}
-        candidate_match = (
-            scope_issue.get("reason") == "project_not_selected"
-            and expected_cands <= mapped_cands
-            and not records.get("retrieval_candidates")
+        needs_scope_change = (
+            category == "project_not_selected"
+            or (selected_projects is not None and not expected_cands.issubset(selected_projects))
+            or (category is None and selected_projects is None)
         )
+        no_retrieval = not records.get("retrieval_candidates")
+        if needs_scope_change:
+            raw_cands = scope_issue.get("candidate_project_ids") or []
+            mapped_cands = {(logical_projects or {}).get(pid, pid) for pid in raw_cands}
+            candidate_match = (
+                scope_issue.get("reason") == "project_not_selected" and expected_cands <= mapped_cands and no_retrieval
+            )
+        else:
+            candidate_match = scope_issue.get("reason") == "scope_unresolved" and no_retrieval
 
     return {
         "status": answer["status"] in expected["statuses"],
@@ -229,7 +230,8 @@ class WorkspaceReplay:
                 JOIN qa_index AS i ON i.source_id = f.source_id WHERE f.source_id = ?
             """, (backend_id,)).fetchone()
             chunks = connection.execute(
-                "SELECT id, body FROM qa_chunks WHERE source_id = ? ORDER BY ordinal", (backend_id,),
+                "SELECT id, body, char_start, char_end FROM qa_chunks WHERE source_id = ? ORDER BY ordinal",
+                (backend_id,),
             ).fetchall()
         if not data or not data["dense_ready"] or not chunks:
             raise ValueError(f"FTS/BGE index is incomplete for {source['id']}")
@@ -238,8 +240,13 @@ class WorkspaceReplay:
         self.source_records[backend_id] = set(source["record_ids"])
         end = 0
         for chunk in chunks:
-            start = text.index(chunk["body"], end)
-            end = start + len(chunk["body"])
+            start, next_end = chunk["char_start"], chunk["char_end"]
+            if start is None and next_end is None:
+                start = text.index(chunk["body"], end)
+                next_end = start + len(chunk["body"])
+            if start is None or next_end is None or not 0 <= start < next_end <= len(text):
+                raise ValueError(f"Invalid indexed character range for {chunk['id']}")
+            end = next_end
             self.chunk_records[chunk["id"]] = {record_id for lo, hi, record_id in spans if start < hi and end > lo}
             self.chunk_bodies[chunk["id"]] = chunk["body"]
         if source["attachment_ids"]:
@@ -395,7 +402,8 @@ class WorkspaceReplay:
                                   for record in self.sources[self.attachments[attachment]["source_id"]]["record_ids"]}
         checks = deterministic_checks(
             expected, answer, records, source_projects, attachments, mode,
-            logical_projects=self.logical_projects,
+            logical_projects=self.logical_projects, category=case["category"],
+            selected_projects=request["scope_project_ids"],
         )
         if trace is None:
             checks.update(required_citations=None, scope=None)

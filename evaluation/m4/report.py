@@ -117,6 +117,12 @@ def render_markdown_report(report: dict) -> str:
                 for m in modes
             ]),
             ("Retrieval Latency P50（FTS+BGE+Vec）", "Local Retrieval", [_ms(pillars[m]["pillar_3_agent_process"]["retrieval_latency_p50_ms"]) for m in modes]),
+            ("Rerank Latency P50 / P95（↓）", "Local Reranker", [
+                f"{_ms(pillars[m]['pillar_3_agent_process'].get('rerank_latency_p50_ms'))} / "
+                f"{_ms(pillars[m]['pillar_3_agent_process'].get('rerank_latency_p95_ms'))}"
+                if pillars[m]["pillar_3_agent_process"].get("rerank_latency_p50_ms") is not None else "—"
+                for m in modes
+            ]),
         ],
     )
 

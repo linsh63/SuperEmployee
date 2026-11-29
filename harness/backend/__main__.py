@@ -3,6 +3,7 @@
 import argparse
 from getpass import getpass
 import logging
+import os
 from pathlib import Path
 import sqlite3
 from time import sleep
@@ -10,7 +11,7 @@ from time import sleep
 from pydantic import ValidationError
 import uvicorn
 
-from harness.qa.providers import EmbeddingUnavailable, LocalBGE, configured_model
+from harness.qa.providers import EmbeddingUnavailable, LocalBGE, LocalReranker, RerankingUnavailable, configured_model
 from harness.qa.service import AnswerService
 from .api import Credentials, create_app
 from .knowledge import ChangeService
@@ -32,7 +33,8 @@ def main():
     worker.add_argument("--once", action="store_true")
     worker.add_argument("--qa-index", action="store_true")
     worker.add_argument("--retry-embeddings", action="store_true")
-    commands.add_parser("prepare-embeddings")
+    prepare = commands.add_parser("prepare-embeddings")
+    prepare.add_argument("--with-reranker", action="store_true")
     options = parser.parse_args()
 
     if options.command == "serve":
@@ -41,12 +43,21 @@ def main():
         return
 
     if options.command == "prepare-embeddings":
+        if options.with_reranker:
+            os.environ["HF_HUB_DISABLE_XET"] = "1"
         try:
             model = LocalBGE(options.data_dir / "models", download=True)
             vector = model.embed(["中文证据检索"])[0]
         except EmbeddingUnavailable as error:
             parser.error(f"Could not load the local embedding model: {error}")
         print(f"{model.name} ready ({len(vector)} dimensions)")
+        if options.with_reranker:
+            try:
+                reranker = LocalReranker(model.cache_dir, download=True)
+                reranker.rerank("中文证据检索", ["按规则查找资料。"])
+            except RerankingUnavailable as error:
+                parser.error(f"Could not load the local reranker: {error}")
+            print(f"{reranker.name} ready")
         return
 
     store = BackendStore(options.data_dir)

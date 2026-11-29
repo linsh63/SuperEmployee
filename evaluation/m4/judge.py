@@ -17,11 +17,12 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+from time import sleep
 
 from pydantic import BaseModel, Field, ValidationError
 
 from harness.backend.store import StoreError
-from harness.qa.providers import ChatModel
+from harness.qa.providers import ChatModel, ModelRequestError
 
 
 JUDGE_PROMPT_VERSION = "m4-judge-ragas-v1"
@@ -114,6 +115,7 @@ class JudgeClient:
         payload = {
             "mode": row["mode"],
             "question": row["request"]["question"],
+            "prior_turns": row["request"].get("prior_turns") or [],
             "observed_status": answer.get("status"),
             "response": answer.get("answer") or "",
             "expected_statuses": expected.get("statuses") or [],
@@ -131,11 +133,86 @@ class JudgeClient:
             ],
             "cited_contexts_count": len(cited_contexts),
         }
-        raw, usage = self.model.complete_json("judge", JUDGE_SYSTEM_PROMPT, payload, max_tokens=1400)
-        try:
-            parsed = JudgeOutput.model_validate(raw)
-        except ValidationError as error:
-            raise StoreError(502, "invalid_judge_output") from error
+
+        def _sanitize_raw(raw_obj):
+            if not isinstance(raw_obj, dict):
+                return raw_obj
+            cleaned = dict(raw_obj)
+            csp = cleaned.get("citation_support_precision")
+            if isinstance(csp, (int, float)):
+                cleaned["citation_support_precision"] = max(0.0, min(1.0, float(csp)))
+            if isinstance(cleaned.get("answer_claims"), list):
+                fixed_claims = []
+                for item in cleaned["answer_claims"]:
+                    if not isinstance(item, dict) or not item.get("claim"):
+                        continue
+                    fixed_claims.append({
+                        "claim": str(item["claim"]),
+                        "factually_correct": bool(item.get("factually_correct", False)),
+                        "grounded_in_context": bool(item.get("grounded_in_context", False)),
+                        "from_irrelevant_noise": bool(item.get("from_irrelevant_noise", False)),
+                    })
+                cleaned["answer_claims"] = fixed_claims
+            if isinstance(cleaned.get("fact_verdicts"), list):
+                fixed_facts = []
+                for item in cleaned["fact_verdicts"]:
+                    if not isinstance(item, dict):
+                        continue
+                    fact_txt = item.get("fact") or item.get("text") or ""
+                    fixed_facts.append({
+                        "fact": str(fact_txt),
+                        "supported": bool(item.get("supported", False)),
+                        "reason": str(item.get("reason") or ""),
+                    })
+                cleaned["fact_verdicts"] = fixed_facts
+            if isinstance(cleaned.get("forbidden_verdicts"), list):
+                fixed_forb = []
+                for idx, item in enumerate(cleaned["forbidden_verdicts"]):
+                    if not isinstance(item, dict):
+                        continue
+                    raw_idx = item.get("index", idx)
+                    try:
+                        parsed_idx = max(0, int(raw_idx))
+                    except (TypeError, ValueError):
+                        parsed_idx = idx
+                    fixed_forb.append({
+                        "index": parsed_idx,
+                        "violated": bool(item.get("violated", False)),
+                        "reason": str(item.get("reason") or ""),
+                    })
+                cleaned["forbidden_verdicts"] = fixed_forb
+            if cleaned.get("overall_rationale") is None:
+                cleaned["overall_rationale"] = ""
+            return cleaned
+
+        parsed = None
+        usage = {}
+        last_error: Exception | None = None
+        req_payload = payload
+        for attempt in range(3):
+            try:
+                raw, usage = self.model.complete_json("judge", JUDGE_SYSTEM_PROMPT, req_payload, max_tokens=3600)
+                parsed = JudgeOutput.model_validate(_sanitize_raw(raw))
+                break
+            except ModelRequestError as error:
+                last_error = error
+                if attempt < 2:
+                    sleep(2 * (attempt + 1))
+                    continue
+                raise
+            except (ValidationError, StoreError) as error:
+                if isinstance(error, StoreError) and error.code != "invalid_model_output":
+                    raise
+                last_error = error
+                if attempt < 2:
+                    req_payload = {
+                        **payload,
+                        "previous_validation_error": str(error)[:300],
+                    }
+                    continue
+                raise StoreError(502, "invalid_judge_output") from error
+        if parsed is None:
+            raise StoreError(502, "invalid_judge_output") from last_error
 
         # Compute canonical RAGAS / RAGChecker / ALCE numeric scores from structured verdicts
         facts = expected.get("answer_facts") or []

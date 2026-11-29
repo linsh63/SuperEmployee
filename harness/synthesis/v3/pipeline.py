@@ -100,12 +100,12 @@ FULL_V3_PROFILE = {
     },
     "oversample": {
         "sister_project_scope": 38,
-        "ledger_policy_reasoning": 34,
+        "ledger_policy_reasoning": 38,
         "multi_doc_reasoning": 30,
         "multi_turn_scope_shift": 28,
         "basic_semantic_haystack": 25,
-        "insufficient_unanswerable": 26,
-        "ambiguity_clarify": 16,
+        "insufficient_unanswerable": 30,
+        "ambiguity_clarify": 18,
     },
     "pns_paired_controls": 4,
 }
@@ -786,6 +786,16 @@ def generate_v3_ambiguity_cases(checkpoint, corpus: V3WorkspaceCorpus, events, c
             non_shared = [pid for pid in item.scope_project_ids if pid != "shared"]
             if len(non_shared) < 2:
                 errs.append("ask_for='project' 时 scope_project_ids 需包含至少 2 个业务项目")
+            if not item.secondary_anchor_record_id or item.secondary_anchor_record_id not in record_map:
+                errs.append("ask_for='project' 必须填写第 2 个项目的真实 secondary_anchor_record_id（双项目锚点证明真歧义）")
+            elif item.anchor_record_id in record_map:
+                p1 = record_map[item.anchor_record_id]["project_id"]
+                p2 = record_map[item.secondary_anchor_record_id]["project_id"]
+                if p1 == p2 or {p1, p2} != set(non_shared[:2]):
+                    errs.append(
+                        f"ask_for='project' 的 anchor_record_id({p1}) 与 secondary_anchor_record_id({p2}) "
+                        f"必须分别来自 {non_shared[:2]} 这两个不同业务项目！"
+                    )
             if PROJECT_CLARIFY_COMPARATIVE_BAN_RE.search(item.question):
                 errs.append("ask_for='project' 严禁包含“分别/各自/对比/比较”等对比词，必须问单数引发项目归属歧义")
             for pid in non_shared:

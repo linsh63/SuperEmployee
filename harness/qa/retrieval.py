@@ -1,8 +1,10 @@
 """SQLite lexical and dense retrieval over an authorized scope."""
 
 from array import array
-from collections import defaultdict
+from collections import Counter, defaultdict
+import logging
 import math
+import os
 import re
 from threading import Lock
 from time import time
@@ -15,23 +17,77 @@ except ImportError:  # pragma: no cover - optional pure-stdlib fallback
 from harness.backend.knowledge import active_version, shared_override_filter, version_filter
 from harness.backend.runtime import measure
 from harness.backend.store import SHARED_PROJECT, StoreError
-from .providers import EmbeddingUnavailable
+from .chunking import chunk_document
+from .providers import EmbeddingUnavailable, LocalBGE, LocalReranker
+
+
+logger = logging.getLogger(__name__)
+_STOP_WORDS = frozenset("""
+    请问 咱们 这边 一下 多少 怎么 什么 哪个 哪些 是否 可以 需要 目前 现在 根据 按照 关于 相关
+    的 了 吗 呢 吧 是 在 有 和 与 及 等 您 你 我 他 就 于 即 为 从 以 将 中 啥
+    a an the of to and or for is are was were be in on this that what which how please can would
+""".split())
+_IDENTIFIER = re.compile(r"[A-Za-z0-9]+(?:[-_./][A-Za-z0-9]+)*")
 
 
 def chunks(text):
-    for paragraph in re.split(r"\n\s*\n", text.strip()):
-        for index in range(0, len(paragraph), 400):
-            part = paragraph[index:index + 400].strip()
-            if part:
-                yield part
+    for part in chunk_document(text):
+        yield part.body
 
 
-def reciprocal_rank_fusion(rankings, limit):
+def _identifiers(text):
+    return list(dict.fromkeys(token.lower() for token in _IDENTIFIER.findall(text)
+                              if any(c.isdigit() for c in token) and any(c.isalpha() for c in token)))
+
+
+def _identifier_term(value):
+    # unicode61 splits punctuation. Encoding preserves an identifier as a single exact FTS term.
+    return "qaexact" + value.encode("ascii").hex()
+
+
+def _rrf_scores(rankings):
     scores = defaultdict(float)
     for ranking in rankings:
         for number, item in enumerate(ranking, start=1):
             scores[item] += 1 / (60 + number)
+    return scores
+
+
+def reciprocal_rank_fusion(rankings, limit):
+    scores = _rrf_scores(rankings)
     return sorted(scores, key=lambda item: (-scores[item], item))[:limit]
+
+
+def _sigmoid(logit):
+    exp = math.exp(-abs(logit))
+    return 1.0 / (1.0 + exp) if logit >= 0 else exp / (1.0 + exp)
+
+
+def _select_evidence(ranked, scores, limit):
+    selected = []
+    overflow = []
+    per_source = Counter()
+    for item in ranked:
+        source = item["source_id"]
+        if per_source[source] >= 3:
+            overflow.append(item)
+            continue
+        selected.append(item)
+        per_source[source] += 1
+        if len(selected) == limit:
+            break
+    selected.extend(overflow[:limit - len(selected)])
+    if selected and not any(item["knowledge_version_id"] is not None for item in selected):
+        authority = next((item for item in ranked if item["knowledge_version_id"] is not None), None)
+        if authority:
+            weakest = min(reversed(selected), key=lambda item: scores[item["id"]])
+            if scores[authority["id"]] >= 0.8 * scores[weakest["id"]]:
+                same_source = [item for item in selected if item["source_id"] == authority["source_id"]]
+                pool = same_source if len(same_source) >= 3 else selected
+                replace = min(reversed(pool), key=lambda item: scores[item["id"]])
+                selected[selected.index(replace)] = authority
+    by_id = {item["id"] for item in selected}
+    return [item for item in ranked if item["id"] in by_id]
 
 
 def scope_filter(roles, projects, snapshot=None, *, inherit_unassigned_shared=False):
@@ -70,6 +126,30 @@ def scope_filter(roles, projects, snapshot=None, *, inherit_unassigned_shared=Fa
     return scope, args
 
 
+def _indexed_scope(roles, projects, snapshot):
+    scope, args = scope_filter(roles, projects, snapshot)
+    if snapshot is not None:
+        scope += """ AND EXISTS (SELECT 1 FROM qa_index_availability AS a
+                                 WHERE a.source_id = s.id AND a.revision <= ?)"""
+        args.append(snapshot[0])
+    return scope, args
+
+
+def _embedding_vectors(embedded, count):
+    try:
+        if len(embedded) != count:
+            return None
+        vectors = [array("f", vector) for vector in embedded]
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not vectors:
+        return None
+    dimensions = len(vectors[0])
+    if not all(len(vector) == dimensions and any(vector) and all(map(math.isfinite, vector)) for vector in vectors):
+        return None
+    return vectors
+
+
 def cosine(left, right):
     dot = sum(a * b for a, b in zip(left, right))
     norm = math.sqrt(sum(a * a for a in left) * sum(b * b for b in right))
@@ -77,9 +157,11 @@ def cosine(left, right):
 
 
 class SQLiteRetriever:
-    def __init__(self, store, embedder):
+    def __init__(self, store, embedder, *, reranker=None):
         self.store = store
         self.embedder = embedder
+        self.reranker = (LocalReranker(embedder.cache_dir)
+                         if reranker is None and isinstance(embedder, LocalBGE) else reranker)
         self._tokenizer = None
         self._tokenizer_lock = Lock()
 
@@ -92,8 +174,18 @@ class SQLiteRetriever:
                 tokenizer.tmp_dir = str(self.store.database.path.parent)
                 tokenizer.cache_file = "jieba.cache"
                 self._tokenizer = tokenizer
-            return [term for term in self._tokenizer.cut_for_search(text)
+            return [term.strip().casefold() for term in self._tokenizer.cut_for_search(text)
                     if term.strip() and any(char.isalnum() for char in term)]
+
+    def _query_terms(self, text):
+        identifiers = _identifiers(text)
+        terms = list(dict.fromkeys((*self._terms(text), *identifiers)))
+        filtered = [term for term in terms if term not in _STOP_WORDS]
+        return filtered or terms, {_identifier_term(identifier) for identifier in identifiers}
+
+    def _index_terms(self, text):
+        identifiers = _identifiers(text)
+        return " ".join((*self._terms(text), *identifiers, *map(_identifier_term, identifiers)))
 
     def retry_incomplete(self):
         with self.store.database.connect(write=True) as connection:
@@ -102,23 +194,25 @@ class SQLiteRetriever:
     def index_next(self):
         with self.store.database.connect() as connection:
             source = connection.execute("""
-                SELECT s.id, f.body FROM sources AS s
+                SELECT s.id, s.name, f.body FROM sources AS s
                 JOIN source_fts AS f ON f.source_id = s.id
                 LEFT JOIN qa_index AS i ON i.source_id = s.id
-                WHERE s.status = 'ready' AND (i.source_id IS NULL OR i.embedding_model != ?)
+                WHERE s.status = 'ready' AND (i.source_id IS NULL OR i.embedding_model != ? OR EXISTS (
+                    SELECT 1 FROM qa_chunks AS old WHERE old.source_id = s.id
+                    AND (old.char_start IS NULL OR old.char_end IS NULL)
+                ))
                 ORDER BY s.id LIMIT 1
             """, (self.embedder.name,)).fetchone()
         if source is None:
             return False
 
-        parts = list(chunks(source["body"]))
-        tokenized = [" ".join(self._terms(part)) for part in parts]
+        parts = chunk_document(source["body"], filename=source["name"])
+        tokenized = [self._index_terms(part.search_text) for part in parts]
         vectors = None
         if parts:
             try:
-                embedded = self.embedder.embed(parts)
-                if len(embedded) == len(parts):
-                    vectors = [array("f", vector).tobytes() for vector in embedded]
+                embedded = self.embedder.embed([part.search_text for part in parts])
+                vectors = _embedding_vectors(embedded, len(parts))
             except EmbeddingUnavailable:
                 pass
 
@@ -130,12 +224,14 @@ class SQLiteRetriever:
             connection.execute("DELETE FROM qa_chunks WHERE source_id = ?", (source["id"],))
             for i, part in enumerate(parts, start=1):
                 chunk_id = f"{source['id']}:{i}"
-                vector = vectors[i - 1] if vectors is not None else None
-                connection.execute("INSERT INTO qa_chunks VALUES (?, ?, ?, ?, ?)",
-                                   (chunk_id, source["id"], i, part, vector))
-                connection.execute("INSERT INTO qa_fts VALUES (?, ?)", (chunk_id, tokenized[i - 1]))
+                vector = vectors[i - 1].tobytes() if vectors is not None else None
+                connection.execute("""
+                    INSERT INTO qa_chunks(id, source_id, ordinal, body, vector, char_start, char_end)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                """, (chunk_id, source["id"], i, part.body, vector, part.char_start, part.char_end))
+                connection.execute("INSERT INTO qa_fts(chunk_id, tokens) VALUES (?, ?)", (chunk_id, tokenized[i - 1]))
             connection.execute("""
-                INSERT INTO qa_index VALUES (?, ?, ?)
+                INSERT INTO qa_index(source_id, embedding_model, dense_ready) VALUES (?, ?, ?)
                 ON CONFLICT(source_id) DO UPDATE SET
                     embedding_model = excluded.embedding_model, dense_ready = excluded.dense_ready
             """, (source["id"], self.embedder.name, int(vectors is not None or not parts)))
@@ -143,16 +239,134 @@ class SQLiteRetriever:
             connection.execute("INSERT OR IGNORE INTO qa_index_availability VALUES (?, ?)", (source["id"], revision))
         return True
 
-    def search(self, actor, projects, query, limit=6, *, snapshot=None):
+    def _lexical(self, connection, scope, args, terms, identifiers, pool):
+        query_terms = set(terms)
+        matching = " OR ".join('"' + word.replace('"', '""') + '"' for word in sorted(query_terms | identifiers))
+        if not matching:
+            return [], {}
+        rows = connection.execute(f"""
+            SELECT c.id, qa_fts.tokens, i.embedding_model, i.dense_ready FROM qa_fts
+            JOIN qa_chunks AS c ON c.id = qa_fts.chunk_id
+            JOIN sources AS s ON s.id = c.source_id
+            LEFT JOIN qa_index AS i ON i.source_id = s.id
+            WHERE qa_fts MATCH ? AND s.status = 'ready' AND {scope}
+            ORDER BY bm25(qa_fts), c.id LIMIT ?
+        """, (matching, *args, pool)).fetchall()
+        features = {}
+        for row in rows:
+            tokens = set(row["tokens"].split())
+            features[row["id"]] = (
+                len(identifiers & tokens) / len(identifiers) if identifiers else 0.0,
+                len(query_terms & tokens) / len(query_terms) if query_terms else 0.0,
+            )
+        rows.sort(key=lambda row: tuple(-value for value in features[row["id"]]))
+        return rows, features
+
+    def _dense(self, connection, scope, args, query_vector, pool):
+        rows = connection.execute(f"""
+            SELECT c.id, c.vector FROM qa_chunks AS c
+            JOIN sources AS s ON s.id = c.source_id
+            JOIN qa_index AS i ON i.source_id = c.source_id
+            WHERE s.status = 'ready' AND {scope} AND c.vector IS NOT NULL
+              AND i.embedding_model = ?
+        """, (*args, self.embedder.name)).fetchall()
+        dimensions = len(query_vector)
+        valid = [row for row in rows if len(row["vector"]) == dimensions * 4]
+        if _np is not None and valid:
+            matrix = _np.frombuffer(b"".join(row["vector"] for row in valid), dtype=_np.float32)
+            matrix = matrix.reshape(len(valid), dimensions)
+            query = _np.asarray(query_vector, dtype=_np.float32)
+            norms = _np.linalg.norm(matrix, axis=1) * _np.linalg.norm(query)
+            dots = matrix @ query
+            usable = (norms > 0) & _np.isfinite(norms) & _np.isfinite(dots)
+            scores = _np.divide(dots, norms, out=_np.zeros_like(dots), where=usable)
+            ranked = [(row["id"], score) for row, score, ok in zip(valid, scores.tolist(), usable.tolist()) if ok]
+        else:
+            ranked = []
+            for row in valid:
+                vector = array("f")
+                vector.frombytes(row["vector"])
+                if any(vector) and all(map(math.isfinite, vector)):
+                    ranked.append((row["id"], cosine(query_vector, vector)))
+        ranked.sort(key=lambda item: (-item[1], item[0]))
+        return [item for item, _ in ranked[:pool]]
+
+    @staticmethod
+    def _candidate_scores(lexical, dense, features, has_identifiers):
+        fused = _rrf_scores((lexical, dense))
+        maximum = max(fused.values(), default=1)
+        scores = {}
+        for item, score in fused.items():
+            exact, coverage = features.get(item, (0.0, 0.0))
+            hybrid = 0.75 * score / maximum + 0.25 * coverage
+            scores[item] = 0.8 * hybrid + 0.2 * exact if has_identifiers else hybrid
+        return scores
+
+    @staticmethod
+    def _evidence(connection, shortlist, roles, projects, snapshot):
+        if not shortlist:
+            return []
+        active, active_args = active_version("p", snapshot)
+        placeholders = ", ".join("?" for _ in shortlist)
+        rows = connection.execute(f"""
+            SELECT c.id, c.source_id, c.ordinal, c.body, s.project_id, s.name, p.version_id
+            FROM qa_chunks AS c JOIN sources AS s ON s.id = c.source_id
+            LEFT JOIN knowledge_publications AS p ON p.source_id = s.id AND {active}
+            WHERE c.id IN ({placeholders})
+        """, (*active_args, *shortlist)).fetchall()
+        by_id = {row["id"]: row for row in rows}
+        applicability = {}
+        evidence = []
+        for item in shortlist:
+            row = by_id[item]
+            project = row["project_id"]
+            source = row["source_id"]
+            if source not in applicability:
+                applicable = [project]
+                if project == SHARED_PROJECT:
+                    applicable = []
+                    for candidate in projects:
+                        scope, args = scope_filter(roles, [candidate], snapshot)
+                        if connection.execute(f"SELECT 1 FROM sources AS s WHERE s.id = ? AND {scope}",
+                                              (source, *args)).fetchone():
+                            applicable.append(candidate)
+                applicability[source] = applicable
+            evidence.append({
+                "id": row["id"], "source_id": source, "name": row["name"],
+                "project_id": project, "text": row["body"], "locator": f"索引片段 {row['ordinal']}",
+                "applicable_project_ids": applicability[source], "knowledge_version_id": row["version_id"],
+            })
+        return evidence
+
+    def _rerank(self, query, candidates, scores):
+        if not candidates or self.reranker is None or os.environ.get("HARNESS_DISABLE_RERANK") == "1":
+            return candidates, scores, False
+        try:
+            available = getattr(self.reranker, "is_available", None)
+            if callable(available) and not available():
+                return candidates, scores, False
+            with measure("rerank"):
+                logits = [float(value) for value in self.reranker.rerank(query, [item["text"] for item in candidates])]
+            if len(logits) != len(candidates) or not all(math.isfinite(value) for value in logits):
+                return candidates, scores, False
+        except Exception as error:
+            logger.debug("Local reranker unavailable: %s", type(error).__name__)
+            return candidates, scores, False
+        combined = {item["id"]: 0.75 * _sigmoid(logit) + 0.25 * scores[item["id"]]
+                    for item, logit in zip(candidates, logits)}
+        return sorted(candidates, key=lambda item: (-combined[item["id"]], item["id"])), combined, True
+
+    def search(self, actor, projects, query, limit=8, *, snapshot=None):
+        pool = max(32, limit * 5)
+        rerank_pool = max(24, limit * 3)
         with measure("fts"):
-            keywords = list(dict.fromkeys(self._terms(query)))
-            matching = " OR ".join('"' + word.replace('"', '""') + '"' for word in keywords)
+            terms, identifiers = self._query_terms(query)
         query_vector = None
         degraded_reason = None
         try:
             with measure("embed"):
-                vectors = self.embedder.embed([query])
-            if vectors and len(vectors) == 1 and vectors[0]:
+                vectors = _embedding_vectors(self.embedder.embed([query]), 1)
+            if vectors is not None:
                 query_vector = vectors[0]
             else:
                 degraded_reason = "embedding_encoding_failed"
@@ -162,103 +376,36 @@ class SQLiteRetriever:
         with self.store.database.connect() as connection:
             roles = self.store._project_roles(connection, actor)
             snapshot = snapshot or (self.store.database.revision(connection), time())
-            scope, args = scope_filter(roles, projects, snapshot)
-            scope += """ AND EXISTS (SELECT 1 FROM qa_index_availability AS a
-                                     WHERE a.source_id = s.id AND a.revision <= ?)"""
-            args.append(snapshot[0])
-            lexical_rows = []
-            if matching:
-                with measure("fts"):
-                    lexical_rows = connection.execute(f"""
-                        SELECT c.id, i.embedding_model, i.dense_ready FROM qa_fts
-                        JOIN qa_chunks AS c ON c.id = qa_fts.chunk_id
-                        JOIN sources AS s ON s.id = c.source_id
-                        LEFT JOIN qa_index AS i ON i.source_id = s.id
-                        WHERE qa_fts MATCH ? AND s.status = 'ready' AND {scope}
-                        ORDER BY bm25(qa_fts), c.id LIMIT ?
-                    """, (matching, *args, limit)).fetchall()
+            scope, args = _indexed_scope(roles, projects, snapshot)
+            with measure("fts"):
+                lexical_rows, features = self._lexical(connection, scope, args, terms, identifiers, pool)
             lexical = [row["id"] for row in lexical_rows]
-
             dense = []
             if query_vector:
                 with measure("vector"):
-                    rows = connection.execute(f"""
-                        SELECT c.id, c.vector FROM qa_chunks AS c
-                        JOIN sources AS s ON s.id = c.source_id
-                        JOIN qa_index AS i ON i.source_id = c.source_id
-                        WHERE s.status = 'ready' AND {scope} AND c.vector IS NOT NULL
-                          AND i.embedding_model = ?
-                    """, (*args, self.embedder.name)).fetchall()
-                    qdim = len(query_vector)
-                    expected_bytes = qdim * 4
-                    if _np is not None and rows:
-                        valid_ids = []
-                        blobs = []
-                        for row in rows:
-                            blob = row["vector"]
-                            if len(blob) == expected_bytes:
-                                valid_ids.append(row["id"])
-                                blobs.append(blob)
-                        if valid_ids:
-                            mat = _np.frombuffer(b"".join(blobs), dtype=_np.float32).reshape(len(valid_ids), qdim)
-                            qvec = _np.asarray(query_vector, dtype=_np.float32)
-                            qnorm = float(_np.linalg.norm(qvec))
-                            if qnorm > 0.0:
-                                norms = _np.linalg.norm(mat, axis=1) * qnorm
-                                dots = mat @ qvec
-                                sims = _np.where(norms > 0.0, dots / norms, 0.0)
-                                scored = list(zip(valid_ids, sims.tolist()))
-                            else:
-                                scored = [(cid, 0.0) for cid in valid_ids]
-                            scored.sort(key=lambda item: (-item[1], item[0]))
-                            dense = [cid for cid, _ in scored[:limit]]
-                    else:
-                        scores = {}
-                        for row in rows:
-                            vector = array("f")
-                            vector.frombytes(row["vector"])
-                            if len(vector) == qdim:
-                                scores[row["id"]] = cosine(query_vector, vector)
-                        dense = sorted(scores, key=lambda chunk_id: (-scores[chunk_id], chunk_id))[:limit]
+                    dense = self._dense(connection, scope, args, query_vector, pool)
                 if not dense and any(row["embedding_model"] == self.embedder.name and row["dense_ready"] == 0
                                      for row in lexical_rows):
                     degraded_reason = "embedding_index_incomplete"
 
-            selected = reciprocal_rank_fusion((lexical, dense), limit)
-            evidence = []
-            active, active_args = active_version("p", snapshot)
-            for item in selected:
-                row = connection.execute(f"""
-                    SELECT c.id, c.source_id, c.ordinal, c.body, s.project_id, s.name, p.version_id
-                    FROM qa_chunks AS c JOIN sources AS s ON s.id = c.source_id
-                    LEFT JOIN knowledge_publications AS p ON p.source_id = s.id AND {active}
-                    WHERE c.id = ?
-                """, (*active_args, item)).fetchone()
-                applies = [row["project_id"]]
-                if row["project_id"] == SHARED_PROJECT:
-                    applies = []
-                    for project in projects:
-                        project_scope, project_args = scope_filter(roles, [project], snapshot)
-                        if connection.execute(f"""
-                            SELECT 1 FROM sources AS s WHERE s.id = ? AND {project_scope}
-                        """, (row["source_id"], *project_args)).fetchone():
-                            applies.append(project)
-                evidence.append({
-                    "id": row["id"], "source_id": row["source_id"], "name": row["name"],
-                    "project_id": row["project_id"], "text": row["body"], "locator": f"索引片段 {row['ordinal']}",
-                    "applicable_project_ids": applies, "knowledge_version_id": row["version_id"],
-                })
+            scores = self._candidate_scores(lexical, dense, features, bool(identifiers))
+            shortlist = sorted(scores, key=lambda item: (-scores[item], item))[:rerank_pool]
+            candidates = self._evidence(connection, shortlist, roles, projects, snapshot)
+
+        candidates, scores, reranked = self._rerank(query, candidates, scores)
+        evidence = _select_evidence(candidates, scores, limit) if limit > 0 else []
         return evidence, {
             "project_ids": projects, "lexical_ids": lexical, "vector_ids": dense,
-            "evidence_ids": selected, "degraded": degraded_reason is not None, "degraded_reason": degraded_reason,
+            "evidence_ids": [item["id"] for item in evidence], "degraded": degraded_reason is not None,
+            "degraded_reason": degraded_reason, "reranked": reranked,
         }
 
     def evidence_visible(self, connection, actor, projects, evidence, *, snapshot=None):
         roles = self.store._project_roles(connection, actor)
         if not projects or any(project not in roles for project in projects):
             return False
-        combined = scope_filter(roles, projects, snapshot)
-        scopes = {project: scope_filter(roles, [project], snapshot) for project in projects} if len(projects) > 1 else {}
+        combined = _indexed_scope(roles, projects, snapshot)
+        scopes = {project: _indexed_scope(roles, [project], snapshot) for project in projects} if len(projects) > 1 else {}
         for item in evidence:
             source_id = item["source_id"]
             requirements = [scopes[project] for project in item.get("applicable_project_ids", []) if project in scopes]

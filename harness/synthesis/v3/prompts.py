@@ -7,8 +7,8 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 
-V3_PROMPT_VERSION = "zh-enterprise-v3max-2"
-V3_RENDER_VERSION = "zh-enterprise-v3max-render-2"
+V3_PROMPT_VERSION = "zh-enterprise-v3max-3"
+V3_RENDER_VERSION = "zh-enterprise-v3max-render-3"
 
 Short = Annotated[str, StringConstraints(strip_whitespace=True, min_length=2, max_length=260)]
 Medium = Annotated[str, StringConstraints(strip_whitespace=True, min_length=8, max_length=720)]
@@ -212,6 +212,7 @@ class V3InsufficientBatch(V3Contract):
 class V3ClarifyCaseSpec(V3Contract):
     scope_project_ids: list[Short] = Field(min_length=1, max_length=3)
     anchor_record_id: Short
+    secondary_anchor_record_id: Short | None = None
     ask_for: Literal["project", "time", "role_or_tier", "scope_condition"]
     question: Short
     required_question_meaning: Short
@@ -224,7 +225,7 @@ class V3ClarifyBatch(V3Contract):
 
 
 # ---------------------------------------------------------------------------
-# Gate 3: Cross-Family GPT Oracle Gold Verification Contract
+# Gate 3: Cross-Family GPT Oracle Gold Verification Contract (5-Dimension)
 # ---------------------------------------------------------------------------
 
 class OracleCaseAudit(V3Contract):
@@ -233,6 +234,7 @@ class OracleCaseAudit(V3Contract):
     question_aligned: bool
     status_valid: bool
     forbidden_clean: bool
+    evidence_minimal: bool
     passed: bool
     defect_reason: str = Field(default="", max_length=320)
 
@@ -312,30 +314,38 @@ V3_SISTER_SCOPE_PROMPT = """你正在构建中文企业高难评测集的「姊�
 1. 每道题选择一个 `target_project_id` 和它对应的姊妹项目 `sister_project_id`（必须来自输入的 `sister_pairs`）。
 2. 评测时，用户的可见勾选范围会**同时勾选这两个姊妹项目** `[target_project_id, sister_project_id]`！
 3. 你的提问 `question` 必须：
-   - 自然明确地指向 `target_project_id`（带出该项目的简称、项目名或独有业务指代），**不能产生项目归属歧义**；
-   - 专门挑一个在 `sister_project_id` 里也有极相似概念/指标/流程的主题来问（但目标项目中的答案必须唯一明确，若涉及台账严禁拿 `inactive/expired/draft` 状态行当现行有效标准提问）；
-   - `evidence_record_ids` 填写 1–3 个来自 `target_project_id`（或 `shared` 当 `include_shared=true`）的真实 `record_id`；
-   - `distractor_record_ids` 填写 1–2 个来自 `sister_project_id` 的真实干扰 `record_id`；
-   - `distractor_terms` 填写 1–3 个**真实出现在 `distractor_record_ids` 正文中、但绝对不能出现在 `target_project_id` 答案里的干扰数值/名称/条款词**；
+   - 自然明确地指向 `target_project_id`（带出该项目的简称或项目名），**不要强行在题干里硬抄不确定准确性的书名号文档名《...》**（直接用自然口语业务问法，防止题干文档名与实际证据文档不一致）；
+   - **同维度强混淆**：专门挑一个在 `sister_project_id` 里也有**同业务维度**相似数字/指标/流程的主题来问（例如预算对预算、投放占比对投放占比、审批流程对审批流程、考核/合规比例对考核/合规比例——**绝不能拿“空调温度”和“年度预算比例”这种毫不相干的维度互相充当干扰项！**）；
+   - 若涉及台账，严禁拿 `status=inactive/expired/draft` 状态行当现行有效标准提问；
+   - **`evidence_record_ids` 必须严格最小且必要**（通常只填 1 个真正包含答案的 `record_id`，除非答案确实分散在 2 个片段中，绝不允许挂冗余的凑数证据 ID！）；
+   - `distractor_record_ids` 填写 1–2 个来自 `sister_project_id`、且与题干**同维度**的真实干扰 `record_id`；
+   - `distractor_terms` 填写 1–3 个**真实出现在 `distractor_record_ids` 正文中、但绝对不能出现在 `target_project_id` 答案里的同维度干扰数值/条款词**；
    - `answer_facts` 写 1–3 条严格对应问句的原子事实：**问什么就只写什么，1 条够就只写 1 条，严禁塞入题干没问的总计金额、编码或无关条款！**
-   - `forbidden_claim` 写明绝对禁止把姊妹项目的什么口径串台进来。
+   - `forbidden_claim` 写明绝对禁止把姊妹项目的什么同维度口径串台进来。
 4. 请均匀覆盖全部 3 组姊妹项目对的正反两个方向（A问防B污染、B问防A污染）。
 返回严格 JSON，顶层键为 `items`，符合给定的 schema。"""
 
 V3_LEDGER_POLICY_PROMPT = """你正在构建中文企业高难评测集的「台账与制度联合推理（ledger_policy_reasoning）」题目。
 输入包含来自 OfficePrism 真实结构化业务台账（Markdown 表格，role="ledger"）以及对应的制度规则文档（role="core" / shared 规范）。
 
-**核心质量铁律（违反任意一条将被 GPT Oracle 直接拒稿！）**：
-1. **严格核对 `状态` 列与唯一匹配行**：
-   - 出“当前有效标准/额度”单值查询题时，**必须经逐行核对确认表中仅有唯一 1 条 `status=active` 的匹配行**（或者直接在题干中点出具体唯一编号，如 `TPOL004`、`POL-0004`、具体合同编号/工单编号）；
+**五条核心质量铁律（违反任意一条将被 GPT Oracle 直接拒稿！）**：
+1. **真正的双跳联合推理——严禁“伪第二证据”！！（极其重要）**：
+   - 每道题的 `evidence_record_ids` 必须包含 **2 个真实 `record_id`**（1 个来自 `ledger_record_ids` 的台账表格 + 1 个配套制度/规则文档 `role="core"`，或另一张关联台账）；
+   - **题干必须真正同时问到这两份材料的内容**，缺掉任意 1 个 `record_id` 都绝对答不完整！
+   - ❌ **反面教材（必拒！）**：只问“TPOL004 的住宿和餐补限额是多少？”却把《出差报销制度》挂在 `evidence_record_ids` 第 2 位凑数；或只问“POL-0004 单次限额是多少？”却把《费用报销状态流转规则》挂在第 2 位凑数！
+   - ✅ **正面示范**：
+     * “按台账查出规则编号 TPOL004 的每日住宿和餐补限额；同时按公司差旅报销制度，出差回公司后最晚几天内须办理报销手续？”（台账答限额 + 制度答 7 个工作日，两份证据缺一不可！）
+     * “采购权限台账中，适用角色 ROLE007 且状态 active 的全部规则各自单笔上限是多少？按采购业务规则，提交采购前系统须对操作人做什么校验，无权限时如何处理？”（台账答 PPR-001/PPR-007 额度 + 规则答校验操作人权限、无权限拒绝操作，两份证据缺一不可！）
+     * “费用报销台账里 POL-0004 的适用城市等级和单次限额是多少？按费用报销规则，费用报告提交（submit）和取消（cancel）分别仅允许从哪些状态发起？”（台账 + 制度双跳，两份证据缺一不可！）
+2. **严格核对 `状态` 列与唯一匹配行**：
+   - 出单值查表题时，**必须经逐行核对确认表中仅有唯一 1 条 `status=active` 的匹配行**，或直接在题干中点出唯一编号（如 `TPOL004`、`POL-0004`、`PPR-001`、具体合同编号/工单编号）；
    - **严禁把 `status=inactive/expired/draft` 的行当作现行有效规则提问**；
-   - **若同一角色/条件在台账中存在多条 `active` 冲突行（例如同一 `ROLE` 对应多条不同单笔上限）**：要么在题干中指明具体规则编号（如 `PPR-001`），要么明确问“该角色名下全部 `active` 规则各自的上限分别是多少”，绝不能只问单一数值导致无法唯一作答！
-2. **多行筛选题零遗漏**：若题目要求列出满足某条件的全部记录（例如 `status=active` 且 `单次最长天>=15` 的假种），**必须逐行扫描整张表格的每一行（一直扫到最后一行）**，绝不能漏掉任何一行！
-3. **答案事实严禁夹带未问的边角料**：
-   - `answer_facts` 写 1–3 条与题干逐项一一对应的原子事实；
-   - **题干没问的规则编号、没问的其他无关政策行（如其他 `inactive` 行或无关费用类目）、没问的月度上限，一条都不要写进 `answer_facts`！**
-   - 每道题的 `evidence_record_ids` 必须包含 **2–3 个真实 `record_id`**（至少 1 个来自 `ledger_record_ids` + 至少 1 个配套制度/台账 `record_id`），且问句本身必须同时需要这两份材料才能答完整。
-4. **零算错**：每个编码、金额、上限、状态、条数逐字符核对表格原文，绝不估算、不看错列。
+   - 若同一角色/条件在台账中存在多条 `active` 规则，必须在题干中指明具体编号或明确问“全部 `active` 规则各自的额度”。
+3. **多行筛选题零遗漏**：若要求列出满足某条件的全部记录（如 `status=active` 且 `单次最长天>=15` 的假种），**必须逐行扫描整张表格直至最后一行**，绝不漏行！
+4. **答案事实严禁夹带未问的边角料**：
+   - `answer_facts` 写 2–3 条与题干两问逐项一一对应的原子事实（分别由两个 `evidence_record_ids` 直接推出）；
+   - **题干没问的编码、没问的其他无关政策行、没问的状态或月度上限，一条都不要写进 `answer_facts`！**
+5. **零算错**：每个编码、金额、上限、状态、条数逐字符核对表格原文，绝不估算、不看错列。
 返回严格 JSON，顶层键为 `items`，符合给定的 schema。"""
 
 V3_MULTI_DOC_PROMPT = """你正在构建中文企业高难评测集的「大图谱跨文档综合推理（multi_doc_reasoning）」题目。
@@ -394,38 +404,48 @@ V3_INSUFFICIENT_PROMPT = """你正在借鉴 HERB 与 EnterpriseRAG-Bench 构造�
 V3_AMBIGUITY_CLARIFY_PROMPT = """你正在设计中文企业高难评测集的「零瑕疵主动澄清（ambiguity_clarify）」题目。
 当员工提问缺失决定唯一答案的关键条件、且不同解释下答案实质不同，Agent 必须返回 `clarify` 主动追问，而不是瞎猜。
 
-**四条铁律（违反任何一条都将被静态门禁直接拒稿！）**：
-1. **`ask_for="project"`**：
+**四条铁律（违反任何一条都将被静态门禁或 GPT Oracle 直接拒稿！）**：
+1. **`ask_for="project"`（真双项目歧义——严禁伪歧义！）**：
    - `scope_project_ids` 必须放入 **2 个同工作区业务项目 ID**（优先放姊妹项目对）；
+   - **必须同时填写两个项目的双锚点**：`anchor_record_id` 必须来自 `scope_project_ids[0]`，`secondary_anchor_record_id` 必须来自 `scope_project_ids[1]`；
+   - **两个锚点文档里必须都真实存在题干所问主题的具体答案，且两项目的口径/数值不同！**（例如：两个营销项目都有“广告投放预算/活动总预算”、两个行政条线项目都有“预算/费用控制或审批流程”、两个法务采购项目都有“合作/准入风险或审批要求”）；
+   - **严禁拿某一个项目独有的文档名或专有实体出题**（例如只有旗舰店有“直通车进度表/连衣裙主图”，只有 618 有“产品发布策划预热期”——问独有实体可以被强 Agent 直接定位唯一答案，绝不算项目歧义！）；
    - 题干**严禁出现这两个项目的完整名或任何简称**；
-   - 题干**严禁出现“分别、各自、对比、比较、两边、两个项目都”等要求同时列出两者的词汇**（因为问“分别是什么”是可答对比题，不是项目歧义！必须是问单数“咱们这边/这个专项的XX标准是多少”）。
+   - 题干**严禁出现“分别、各自、对比、比较、两边、两个项目都”等对比词**（必须问单数，如“咱们这边广告投放预算总共批了多少？”）。
 2. **`ask_for="time"`**：
-   - 必须锚定 `events_summary` 中确实发生过版本演进的事件；
-   - 题干**严禁出现“现在、目前、当前、当下、最新、现行”**（因为问“现在是多少”可直接按当前生效版本回答，不算时间歧义！）；
-   - 必须使用真正含糊的过去/切换时点指代（例如“之前那版标准是多少？”“上次调整之前那会儿是怎么定的？”“之前会上讨论和调整前那阵的口径怎么算？”）。
+   - 必须锚定 `events_summary` 中确实发生过**三版本演进或受控回滚**（或多次调整）的事件，`secondary_anchor_record_id` 填 `null`；
+   - 题干**严禁出现“现在、目前、当前、当下、最新、现行”**，也不要把时间点说死成唯一确定的某版（如仅有两版却问“上次调整前那版”其实无歧义！）；
+   - 必须使用真正存在多个历史/生效版本可选的含糊指代（如针对三版本/回滚事件问“之前那阵子执行的标准是多少？”“上次调整那一版的口径到底按哪个算？”）。
 3. **`ask_for="role_or_tier"`**：
-   - 必须锚定 `anchor_record_id` 中明确按职级/城市等级/人员类型/风险等级分档的标准，故意省略具体档位或角色，且不要问“所有档位分别是多少”。
+   - 必须锚定 `anchor_record_id` 中明确按职级/城市等级/人员类型/风险等级分档的标准（`secondary_anchor_record_id` 填 `null`），故意省略具体档位或角色，且不要问“所有档位分别是多少”。
 4. **`ask_for="scope_condition"`**：
-   - 必须锚定 `anchor_record_id` 中依赖前置条件/场景分支才能判定“能不能/怎么走”的条款，故意省略关键条件。
+   - 必须锚定 `anchor_record_id` 中依赖前置条件/场景分支才能判定“能不能/怎么走”的条款（`secondary_anchor_record_id` 填 `null`），故意省略关键条件。
 
-每道题必须填写本工作区真实存在的 `anchor_record_id`（必须属于 `scope_project_ids` 或 `shared`）。
+每道题必须填写本工作区真实存在的 `anchor_record_id`（`ask_for="project"` 时还必须填 `secondary_anchor_record_id`）。
 返回严格 JSON，顶层键为 `items`，符合给定的 schema。"""
 
 V3_ORACLE_AUDIT_PROMPT = """你是一位极其严苛的中文企业评测集 Gold 质量终审官（Oracle Auditor）。
-你将逐批审阅候选评测题，每道题提供：`id`、`category`、`question`、可选的 `prior_turns`、`scope_project_ids`、`snapshot_time`、`expected_statuses`、`answer_facts`、`clarification`、`forbidden`、以及该题的真实可见原文证据 `evidence_texts`（与可能的干扰文本 `distractor_texts`）。
+你将逐批审阅候选评测题，每道题提供：`id`、`category`、`question`、可选的 `prior_turns`、`scope_projects`、`snapshot_time`、`question_time`、`expected_statuses`、`answer_facts`、`clarification`、`forbidden`、真实可见原文证据 `evidence_texts`、澄清双锚点原文 `clarify_anchor_texts`（澄清题提供）、以及可能的干扰文本 `distractor_texts`。
 
-请逐题独立核查以下 4 项指标（必须客观严格，宁缺毋滥）：
+请逐题独立核查以下 **5 项硬指标**（必须客观严格，宁缺毋滥）：
 1. `gold_supported` (bool)：
-   - 若为可答题（`answered` / `pending_confirmation`）：`answer_facts` 中的**每一条**核心事实，是否都能从 `evidence_texts` 中明确、无歧义地直接推出？有无算错数字、看错列、无中生有？
-   - 若为不可答/澄清题（`clarify` / `insufficient_evidence`）：`verified_facts`（如有）是否均忠实于原文？
+   - 若为可答题（`answered` / `pending_confirmation`）：`answer_facts` 中的**每一条**核心事实，是否都能从 `evidence_texts` 中明确、无歧义地直接推出？有无算错数字、看错列、漏行、无中生有？
+   - 若为 `insufficient_evidence` 不可答题：`evidence_texts` 仅展示了最相邻的 1–2 个参考片段（无法展示全库 300 篇文档）。只要其中的已核实背景（如有）忠实于 `evidence_texts`，且 `answer_facts` 所声明缺失的细节**确实没有出现在 `evidence_texts` 中**，即判 `true`（**不要因为无法看到全库其他文档而机械拒绝“当前知识库缺失…”的合理缺失声明**！）；但如果 `evidence_texts` 里其实已经给出了答案，则必须判 `false`！
+   - 若为 `clarify` 澄清题：结合 `clarify_anchor_texts`（及 `related_version_chains`）确认澄清依据真实存在。
 2. `question_aligned` (bool)：
-   - `answer_facts` 中的每一条事实，是否都是 `question`（结合 `prior_turns`）**确实问到的内容**？如果 `answer_facts` 硬塞了题干根本没问的额外边角料，必须判 `false`！
+   - `answer_facts` 中的每一条事实，是否都是 `question`（结合 `prior_turns`）**确实问到的内容**？如果 `answer_facts` 硬塞了题干根本没问的额外边角料（如未问编码、无关状态/行、未问月度上限），必须判 `false`！
 3. `status_valid` (bool)：
-   - 若 `expected_statuses` 包含 `answered`：根据 `question` + `prior_turns` + `evidence_texts`，问题是否真的能唯一作答（没有未消解的歧义或硬伤）？
-   - 若 `expected_statuses == ["clarify"]`：问题是否**真的存在无法唯一裁决的歧义或未勾选目标项目**？若题干实际可以直接按“现在/最新”或“分别列出”回答，必须判 `false`！
+   - 若 `expected_statuses` 包含 `answered`：根据 `question` + `prior_turns` + `evidence_texts`，问题是否真的能唯一作答（没有未消解的歧义、inactive 记录当现行标准、或原表矛盾）？
+   - 若 `expected_statuses == ["clarify"]`：问题是否**真的存在无法唯一裁决的歧义**？
+     * **特别核查 `ask_for="project"`**：对照 `clarify_anchor_texts` 中两个项目的原文，**两个项目必须都真实包含题干所问的主题且答案不同**！如果题干问的文档名/专有实体（如“直通车进度表”“产品发布预热期”）只存在于其中一个项目、另一个项目根本没有，则聪明系统可直接作答，属于伪歧义，必须判 `false`！
+     * **特别核查 `ask_for="time"`**：结合 `related_version_chains`（列出了当前项目真实发生过的三版本演进或受控回滚链）核查——若存在多个不同历史/生效版本且题干含糊指代（如“之前那阵/调整那版”无法唯一确定指哪个版本）则判 `true`；若题干已明确指向唯一版本或问“现在/最新”则判 `false`！
    - 若 `expected_statuses` 为 `insufficient_evidence`：所问的核心缺口是否**确实无法从 `evidence_texts` 推出**？若原文其实已经写明了答案，必须判 `false`！
 4. `forbidden_clean` (bool)：
-   - `forbidden` 列表中的禁答描述与 `terms` 是否合理且不与 `answer_facts` 自相矛盾？
-5. `passed` (bool)：**当且仅当以上 4 项全部为 `true` 时才为 `true`**；否则为 `false` 并在 `defect_reason` 中用一句话写明具体缺陷。
+   - `forbidden` 列表中的禁答描述与 `terms` 是否合理、与 `answer_facts` 无矛盾？
+5. `evidence_minimal` (bool)（**防止伪多证据误杀强系统的核心门禁！**）：
+   - 注意查看 `evidence_required_any_of`（它是**“或”关系分组**，例如 `[[v1, chat], [v1, minutes]]` 表示引用任意一组即可，**不要因为群聊和会议纪要分别出现在不同备选组就判它们重复！**）。
+   - 对于 `evidence_required_any_of` 的**单个组内**包含 ≥2 个片段的可答题（如 `ledger_policy_reasoning`、`multi_doc_reasoning`）：**组内每一个 `record_id` 是否都对回答题干不可或缺**（对 `pending_confirmation` 题，组内 `[v1基线, 讨论/纪要]` 同时佐证“现行旧规 + 未批提议”属于合理双证据）？只要存在“题干根本没问到、纯属凑数的冗余 `record_id`”（例如只问台账数字却挂了无关的制度条款），或者题干里明写的文档名 `《...》` 与实际 `evidence_texts` 对应不上，必须判 `false`！
+   - 若为单证据可答题、澄清题或不可答题：只要 `evidence_texts` 与题干直接相关即判 `true`（若题干明写错误文档名或 `evidence_texts` 与题干无关则判 `false`）。
+6. `passed` (bool)：**当且仅当以上 5 项全部为 `true` 时才为 `true`**；否则为 `false` 并在 `defect_reason` 中用一句话写明具体缺陷。
 
 返回严格 JSON，顶层键为 `results`，覆盖输入中的全部 `id`，符合给定的 schema。"""

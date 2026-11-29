@@ -111,6 +111,12 @@ def gate1_check_case(
                     proj = projects_by_id[pid]
                     if any(alias in q for alias in (proj["title"], *proj["aliases"])):
                         errs.append(f"clarify(project) explicitly mentions project alias of {pid}")
+                anchors = clar.get("anchor_record_ids") or []
+                if anchors:
+                    anchor_projs = {sources_by_record[r]["project_id"] for r in anchors if r in sources_by_record}
+                    non_shared_scope = {pid for pid in req["scope_project_ids"] if pid != "shared"}
+                    if len(anchor_projs & non_shared_scope) < 2:
+                        errs.append("clarify(project) anchor_record_ids must ground BOTH projects in scope_project_ids")
 
     # Anti-bug check 2: project_not_selected strict invariants (for the clarify half; paired control half is answered)
     if cat == "project_not_selected" and exp["statuses"] == ["clarify"]:
@@ -412,11 +418,45 @@ def _append_oracle_cache(path: Path | None, cache_key: str, verdict: dict) -> No
         handle.write(json.dumps({"cache_key": cache_key, "verdict": verdict}, ensure_ascii=False) + "\n")
 
 
-def _case_oracle_payload(case: dict, texts: dict[str, str], snapshots: dict[str, dict], projects: dict[str, dict]) -> dict:
+def _case_oracle_payload(
+    case: dict,
+    texts: dict[str, str],
+    snapshots: dict[str, dict],
+    projects: dict[str, dict],
+    sources_by_record: dict[str, dict] | None = None,
+    changes: list[dict] | None = None,
+) -> dict:
     req = case["request"]
     exp = case["expected"]
-    ev_rids = sorted({r for grp in exp["assertions"]["evidence"]["required_any_of"] for r in grp})
+    req_groups = exp["assertions"]["evidence"]["required_any_of"]
+    ev_rids = sorted({r for grp in req_groups for r in grp})
     forb_rids = sorted(exp["assertions"]["evidence"]["forbidden_record_ids"])[:4]
+    clar = exp.get("clarification") or {}
+    anchor_rids = [r for r in (clar.get("anchor_record_ids") or []) if r in texts]
+    src_map = sources_by_record or {}
+
+    def _fmt(rid: str, limit: int) -> str:
+        src = src_map.get(rid)
+        prefix = f"[project={src['project_id']} title={src['title']}] " if src else ""
+        return prefix + texts[rid][:limit]
+
+    # For clarify(time), include version chains active in scope so Oracle can verify genuine multi-version ambiguity
+    related_chains = []
+    if clar.get("ask_for") == "time" and changes:
+        scope_set = set(req["scope_project_ids"])
+        for ch in changes:
+            if ch["project_id"] in scope_set:
+                vers = ch.get("versions") or [ch["old"], ch["new"]]
+                related_chains.append({
+                    "change_id": ch["id"],
+                    "change_kind": ch["change_kind"],
+                    "subject": ch["subject"],
+                    "versions": [
+                        {"id": v.get("id") or v["source_id"], "fact": v["fact"], "is_rollback": v.get("is_rollback", False)}
+                        for v in vers
+                    ],
+                })
+
     return {
         "id": case["id"],
         "category": case["category"],
@@ -429,8 +469,11 @@ def _case_oracle_payload(case: dict, texts: dict[str, str], snapshots: dict[str,
         "answer_facts": exp["answer_facts"],
         "clarification": exp["clarification"],
         "forbidden": exp["forbidden"],
-        "evidence_texts": {rid: texts[rid][:800] for rid in ev_rids if rid in texts},
-        "distractor_texts": {rid: texts[rid][:350] for rid in forb_rids if rid in texts},
+        "evidence_required_any_of": req_groups,
+        "evidence_texts": {rid: _fmt(rid, 800) for rid in ev_rids if rid in texts},
+        "clarify_anchor_texts": {rid: _fmt(rid, 700) for rid in anchor_rids},
+        "related_version_chains": related_chains,
+        "distractor_texts": {rid: _fmt(rid, 350) for rid in forb_rids if rid in texts},
     }
 
 
@@ -442,10 +485,12 @@ def run_oracle_audit(
     batch_size: int = 6,
     skip_deterministic_categories: tuple[str, ...] = ("permission_acl", "project_not_selected"),
 ) -> tuple[dict[str, dict], dict]:
-    """Run cross-family GPT Oracle verification over candidate cases with atomic JSONL caching."""
+    """Run cross-family GPT Oracle 5-dimension verification over candidate cases with atomic JSONL caching."""
     texts = source_records(bundle)
     snapshots = {row["id"]: row for row in bundle.data["snapshots"]}
     projects = {row["id"]: row for row in bundle.data["projects"]}
+    sources_by_record = {rid: src for src in bundle.data["sources"] for rid in src["record_ids"]}
+    changes = bundle.data.get("changes") or []
     cache = _load_oracle_cache(cache_path)
 
     verdicts: dict[str, dict] = {}
@@ -464,14 +509,15 @@ def run_oracle_audit(
                 "question_aligned": True,
                 "status_valid": True,
                 "forbidden_clean": True,
+                "evidence_minimal": True,
                 "passed": True,
                 "defect_reason": "",
                 "source": "deterministic_template",
             }
             continue
-        item_payload = _case_oracle_payload(case, texts, snapshots, projects)
+        item_payload = _case_oracle_payload(case, texts, snapshots, projects, sources_by_record, changes)
         ckey = hashlib.sha256(
-            json.dumps([oracle_model.name, item_payload], sort_keys=True, ensure_ascii=False).encode("utf-8")
+            json.dumps([oracle_model.name, "v3-5dim-cal", item_payload], sort_keys=True, ensure_ascii=False).encode("utf-8")
         ).hexdigest()
         if ckey in cache:
             verdicts[cid] = {**cache[ckey], "source": "cache"}
@@ -517,7 +563,7 @@ def run_oracle_audit(
             row = parsed[case["id"]]
             row["passed"] = bool(
                 row["passed"] and row["gold_supported"] and row["question_aligned"]
-                and row["status_valid"] and row["forbidden_clean"]
+                and row["status_valid"] and row["forbidden_clean"] and row["evidence_minimal"]
             )
             _append_oracle_cache(cache_path, ckey, row)
             verdicts[case["id"]] = {**row, "source": "live_oracle"}

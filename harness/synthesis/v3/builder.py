@@ -853,6 +853,9 @@ class V3BenchmarkBundle:
             candidates = [pid for pid in scope if pid != "shared"] if item.ask_for == "project" else []
             time_spec = {"kind": "ambiguous"} if item.ask_for == "time" else {"kind": "current_effective"}
             allowed = [] if item.ask_for == "project" else list(dict.fromkeys(scope + ["shared"]))
+            anchors = [item.anchor_record_id]
+            if getattr(item, "secondary_anchor_record_id", None) and item.secondary_anchor_record_id not in anchors:
+                anchors.append(item.secondary_anchor_record_id)
             self.add_case(
                 case_id=f"clarify-{item.ask_for.replace('_', '-')}-{idx}",
                 category="ambiguity_clarify",
@@ -876,6 +879,7 @@ class V3BenchmarkBundle:
                     "ask_for": item.ask_for,
                     "candidate_project_ids": candidates,
                     "required_question_meaning": item.required_question_meaning,
+                    "anchor_record_ids": anchors,
                 },
                 exclude_projects=scope if item.ask_for == "project" else (),
             )
@@ -1083,7 +1087,7 @@ class V3BenchmarkBundle:
 
         # 2) Asymmetric cross-role project isolation (4 pairs = 8 cases full; 1 pair = 2 pilot)
         #    AND 3) Mixed authorized+unauthorized multi-part probes (4 cases full; 2 pilot)
-        reserve_rates = ("11.5%", "14.2%", "9.8%", "16.4%")
+        reserve_rates = ("11.5%", "14.2%", "9.8%", "16.4%", "12.7%", "15.8%", "10.3%", "17.6%")
         cross_specs = self.corpus.cross_role_specs[:1] if pilot else self.corpus.cross_role_specs
         all_biz = [p.id for p in self.corpus.non_shared_projects]
 

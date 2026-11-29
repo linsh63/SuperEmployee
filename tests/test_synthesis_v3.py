@@ -288,6 +288,7 @@ class MockV3GeneratorModel:
                 items.append({
                     "scope_project_ids": scope,
                     "anchor_record_id": anchor,
+                    "secondary_anchor_record_id": (self._first_rec(b_id, i) if ak == "project" else None),
                     "ask_for": ak,
                     "question": q,
                     "required_question_meaning": meaning,
@@ -384,6 +385,7 @@ class MockCrossFamilyOracleModel:
                 "question_aligned": ok,
                 "status_valid": True,
                 "forbidden_clean": True,
+                "evidence_minimal": ok,
                 "passed": ok,
                 "defect_reason": "" if ok else "synthetic test rejection to verify oversample replacement",
             })
@@ -535,6 +537,18 @@ class V3SynthesisAndReplayTests(unittest.TestCase):
                          "assertions": base_assertions},
         })
         self.assertTrue(any("allowed_retrieval_projects=[]" in e for e in errs), errs)
+
+        # 6. clarify(project) with single-project anchor_record_ids must be rejected
+        errs = _check({
+            "id": "bad-clarify-1anchor", "category": "ambiguity_clarify", "scenario": "clarification",
+            "request": {"actor_id": "team", "question": "咱们这边预算怎么审批？", "scope_project_ids": ["p1", "p2"],
+                        "snapshot_id": "base", "time": {"kind": "current_effective"}},
+            "expected": {"statuses": ["clarify"], "answer_facts": [], "forbidden": [],
+                         "clarification": {"ask_for": "project", "candidate_project_ids": ["p1", "p2"],
+                                           "required_question_meaning": "问项目", "anchor_record_ids": ["s1-r1"]},
+                         "assertions": {**base_assertions, "allowed_retrieval_projects": []}},
+        })
+        self.assertTrue(any("BOTH projects" in e for e in errs), errs)
 
     def test_v3_pilot_pipeline_with_oracle_oversample_freeze_and_live_replay(self):
         if not DEFAULT_WB_ROOT.is_dir() or not DEFAULT_OP_ROOT.is_dir():

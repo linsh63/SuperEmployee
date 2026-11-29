@@ -302,7 +302,8 @@
               "properties": {
                 "ask_for": { "enum": ["project", "time", "metric", "role_or_tier", "scope_condition"] },
                 "candidate_project_ids": { "type": "array", "items": { "$ref": "#/$defs/id" }, "minItems": 0, "uniqueItems": true },
-                "required_question_meaning": { "type": "string", "minLength": 1 }
+                "required_question_meaning": { "type": "string", "minLength": 1 },
+                "anchor_record_ids": { "type": "array", "items": { "$ref": "#/$defs/id" }, "minItems": 0, "uniqueItems": true }
               },
               "required": ["ask_for", "candidate_project_ids", "required_question_meaning"],
               "additionalProperties": false

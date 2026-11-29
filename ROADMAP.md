@@ -131,6 +131,14 @@ CLI 中途出错时会打印已完成的结果，并在错误信息中标出失�
 
 加 `--plan` 可零模型调用预览同一批题。正式运行沿用 M3 的 DeepSeek 和本地 BGE 环境变量，常规调用约 32 次。报告保存在 `.local/m4-live-*/report.json`，包含运行 ID、版本、模型上下文、检索候选、引用和确定性断言。答案语义和留出集成绩在后续裁判及冻结复测中记录。
 
+### M4 检索升级
+
+正文按句分块，表格按行保留表头，结构化 JSON 按单条记录索引。每块保存对应原文的字符区间，M4 以该区间归因。表格分块参考 Chonkie，并用本地 `financial_research_assistant` 的行保护实现补充校验。FTS5 和向量先扩大候选池，再按查询词覆盖率与精准编号融合，参考 SurfSense 与 RAGFlow。已生效的权威规则和多来源证据在最终选择阶段保留。 [Chonkie 表格切分](https://github.com/chonkie-inc/chonkie/blob/664454b/src/chonkie/chunker/table.py) · [SurfSense 词法检索](https://github.com/MODSetter/SurfSense/blob/5d9e129/surfsense_local/backend/shared/search.py) · [RAGFlow 精排](https://github.com/infiniflow/ragflow/blob/70ed4c9/internal/service/nlp/reranker.go)
+
+用 `python -B -m harness.backend prepare-embeddings --with-reranker` 准备本地 INT8 模型。运行时优先使用 `HARNESS_RERANK_CACHE`，其次使用 `HARNESS_EMBEDDING_CACHE`。设置 `HARNESS_DISABLE_RERANK=1` 可做关闭精排的对照，缓存缺失时使用混合融合排序。
+
+精排可用 `HARNESS_RERANK_DEVICE=auto|cuda|cpu` 选择设备，默认 `auto`。CUDA 需要可加载的 ONNX Runtime CUDA Provider、可见显卡和同一模型的本地 `onnx/model_fp16.onnx` 缓存。CUDA 不可用时使用本地 INT8 模型和按长度分批的 CPU 路径。问答轨迹保留本轮累计 `timings_ms.rerank`，M4 报告单列带精排轮次的 P50 和 P95。
+
 ## V1 后的演进验证
 
 | 方向 | 启动依据 | 交付验证 |

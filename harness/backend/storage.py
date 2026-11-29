@@ -86,7 +86,9 @@ CREATE TABLE IF NOT EXISTS qa_chunks (
     source_id TEXT NOT NULL REFERENCES sources(id),
     ordinal INTEGER NOT NULL,
     body TEXT NOT NULL,
-    vector BLOB
+    vector BLOB,
+    char_start INTEGER,
+    char_end INTEGER
 );
 CREATE INDEX IF NOT EXISTS qa_chunks_source ON qa_chunks(source_id);
 CREATE VIRTUAL TABLE IF NOT EXISTS qa_fts USING fts5(chunk_id UNINDEXED, tokens);
@@ -200,11 +202,16 @@ class Database:
             connection.executescript(SCHEMA)
             with connection:
                 connection.execute("BEGIN IMMEDIATE")
-                for table in ("change_regressions", "task_dispatches"):
+                additions = {
+                    "change_regressions": {"queue_ms": "REAL", "duration_ms": "REAL"},
+                    "task_dispatches": {"queue_ms": "REAL", "duration_ms": "REAL"},
+                    "qa_chunks": {"char_start": "INTEGER", "char_end": "INTEGER"},
+                }
+                for table, required in additions.items():
                     columns = {row[1] for row in connection.execute(f"PRAGMA table_info({table})")}
-                    for column in ("queue_ms", "duration_ms"):
+                    for column, type_ in required.items():
                         if column not in columns:
-                            connection.execute(f"ALTER TABLE {table} ADD COLUMN {column} REAL")
+                            connection.execute(f"ALTER TABLE {table} ADD COLUMN {column} {type_}")
 
     @contextmanager
     def connect(self, *, write=False):
