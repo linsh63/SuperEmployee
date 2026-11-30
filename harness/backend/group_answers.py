@@ -1,0 +1,196 @@
+"""Current audience checks and private fallback for group-context answers."""
+
+import json
+from hashlib import sha256
+from time import time
+
+from harness.ingestion.schema import CONTAINER_READER_ACCESS
+
+from .store import SHARED_PROJECT, StoreError
+
+
+GROUP_PRIVATE_NOTICE = "这个问题请在站内收件箱查看。"
+
+
+class GroupAnswers:
+    def __init__(self, mixed, qa, inbox):
+        self.mixed = mixed
+        self.store = mixed.store
+        self.qa = qa
+        self.inbox = inbox
+
+    def set_audience(self, actor, container_id, member_ids, complete):
+        if not actor["is_admin"]:
+            raise StoreError(403, "group_audience_attestation_required")
+        members = sorted(set(member_ids))
+        if complete and not members:
+            raise StoreError(422, "invalid_group_audience")
+        with self.store.database.connect(write=True) as connection:
+            container = self.mixed._visible_container(connection, actor, container_id)
+            if container["kind"] != "chat":
+                raise StoreError(404, "not_found")
+            for member in members:
+                self.store.actor_by_id(connection, member)
+            connection.execute("""
+                INSERT INTO group_audiences VALUES (?, ?, ?)
+                ON CONFLICT(container_id) DO UPDATE SET members = excluded.members, complete = excluded.complete
+            """, (container_id, json.dumps(members), int(complete)))
+        return {"complete": complete, "member_count": len(members)}
+
+    def _room(self, connection, actor, container_id):
+        room = connection.execute("""
+            SELECT a.members, a.complete, EXISTS (
+                SELECT 1 FROM container_readers WHERE container_id = c.id AND user_id = ?
+            ) AS reader
+            FROM containers AS c LEFT JOIN group_audiences AS a ON a.container_id = c.id
+            WHERE c.id = ? AND c.kind = 'chat'
+        """, (actor["id"], container_id)).fetchone()
+        members = json.loads(room["members"]) if room and room["members"] else []
+        if room is None or (actor["id"] not in members and (room["complete"] or not room["reader"])):
+            raise StoreError(404, "not_found")
+        return members, bool(room["complete"])
+
+    def post_message(self, actor, room_id, event_id, text, request_id):
+        text = text.strip()
+        if not text or "\x00" in text:
+            raise StoreError(422, "invalid_container_content")
+        try:
+            raw = json.dumps({"messages": [{"id": event_id, "text": text}]}, ensure_ascii=False).encode("utf-8")
+        except UnicodeEncodeError:
+            raise StoreError(422, "invalid_container_encoding") from None
+        with self.store.database.connect(write=True) as connection:
+            members, complete = self._room(connection, actor, room_id)
+            if not complete:
+                raise StoreError(409, "group_audience_not_confirmed")
+            if connection.execute("SELECT 1 FROM room_messages WHERE container_id = ?", (room_id,)).fetchone():
+                raise StoreError(404, "not_found")
+            digest = sha256(raw).hexdigest()
+            prior = connection.execute("""
+                SELECT c.id, c.digest, c.status FROM room_messages AS m
+                JOIN containers AS c ON c.id = m.container_id
+                WHERE m.room_id = ? AND m.actor_id = ? AND m.event_id = ?
+            """, (room_id, actor["id"], event_id)).fetchone()
+            if prior:
+                self.mixed._visible_container(connection, actor, prior["id"])
+                if prior["digest"] != digest:
+                    raise StoreError(409, "operation_id_reused")
+                return {"id": prior["id"], "event_id": event_id, "status": prior["status"]}
+            roles = self.store._project_roles(connection, actor)
+            bound = {row["project_id"]: json.loads(row["aliases"]) for row in connection.execute(
+                "SELECT project_id, aliases FROM container_projects WHERE container_id = ?", (room_id,),
+            ) if row["project_id"] in roles and (row["project_id"] != SHARED_PROJECT or roles[SHARED_PROJECT] == "owner")}
+            if not bound:
+                raise StoreError(404, "not_found")
+            fingerprint = sha256(json.dumps([room_id, event_id, digest]).encode()).hexdigest()
+            now = self.mixed.knowledge_clock().timestamp() if self.mixed.knowledge_clock else time()
+            container = self.mixed._enqueue(connection, actor, "群消息.json", "chat", self.store.blobs.put(raw),
+                                            fingerprint, sorted(bound), members, bound,
+                                            {event_id: (actor["id"], now)}, request_id)
+            connection.execute("INSERT INTO room_messages VALUES (?, ?, ?, ?)",
+                               (room_id, actor["id"], event_id, container))
+        return {"id": container, "event_id": event_id, "status": "queued"}
+
+    def rooms(self, actor):
+        with self.store.database.connect() as connection:
+            roles = self.store._project_roles(connection, actor)
+            return [dict(row) for row in connection.execute("""
+                SELECT c.id, c.name FROM containers AS c
+                JOIN group_audiences AS r ON r.container_id = c.id
+                WHERE c.kind = 'chat' AND r.complete = 1
+                    AND EXISTS (SELECT 1 FROM json_each(r.members) WHERE value = ?)
+                    AND EXISTS (SELECT 1 FROM container_projects AS p
+                        WHERE p.container_id = c.id AND p.project_id IN (SELECT value FROM json_each(?)))
+                    AND NOT EXISTS (SELECT 1 FROM room_messages AS m WHERE m.container_id = c.id)
+                ORDER BY c.name, c.id LIMIT 100
+            """, (actor["id"], json.dumps(list(roles))))]
+
+    def messages(self, actor, room_id, *, before=None, limit=30):
+        with self.store.database.connect() as connection:
+            members, complete = self._room(connection, actor, room_id)
+            roles = json.dumps(list(self.store._project_roles(connection, actor)))
+            # History requires both current room membership and the original per-message grant.
+            bound = connection.execute("""
+                SELECT 1 FROM container_projects WHERE container_id = ?
+                    AND project_id IN (SELECT value FROM json_each(?)) LIMIT 1
+            """, (room_id, roles)).fetchone()
+            if not complete or not bound or connection.execute(
+                "SELECT 1 FROM room_messages WHERE container_id = ?", (room_id,),
+            ).fetchone():
+                raise StoreError(404, "not_found")
+            rows = connection.execute(f"""
+                SELECT m.rowid AS position, c.id, m.event_id, u.email AS author, c.digest,
+                       c.status, c.created_at
+                FROM room_messages AS m JOIN containers AS c ON c.id = m.container_id
+                JOIN users AS u ON u.id = m.actor_id
+                JOIN container_readers AS a ON a.container_id = m.container_id AND a.user_id = ?
+                WHERE m.room_id = ? AND (? IS NULL OR m.rowid < ?) AND {CONTAINER_READER_ACCESS}
+                  AND NOT EXISTS (SELECT 1 FROM container_projects AS p WHERE p.container_id = m.container_id
+                    AND p.project_id NOT IN (SELECT value FROM json_each(?)))
+                ORDER BY m.rowid DESC LIMIT ?
+            """, (actor["id"], room_id, before, before, roles, limit + 1)).fetchall()
+            messages = []
+            for row in reversed(rows[:limit]):
+                with self.store.blobs.path(row["digest"]).open(encoding="utf-8") as handle:
+                    text = json.load(handle)["messages"][0]["text"]
+                messages.append({**{key: row[key] for key in ("id", "event_id", "author", "status", "created_at")},
+                                 "text": text})
+            replies = self._recent_replies(connection, actor, room_id, members, limit) if before is None else []
+        return {"messages": messages, "next_before": rows[limit - 1]["position"] if len(rows) > limit else None,
+                "bot_replies": replies}
+
+    def _recent_replies(self, connection, actor, room_id, members, limit):
+        rows = connection.execute("""
+            SELECT q.record, q.created_at FROM room_replies AS r JOIN qa_runs AS q ON q.id = r.run_id
+            WHERE r.room_id = ? AND EXISTS (SELECT 1 FROM json_each(r.recipients) WHERE value = ?)
+            ORDER BY q.created_at DESC, q.id DESC LIMIT ?
+        """, (room_id, actor["id"], limit))
+        replies = []
+        for row in reversed(rows.fetchall()):
+            record = json.loads(row["record"])
+            if self._public(connection, record, members):
+                replies.append({**{key: record[key] for key in ("answer", "status", "citations")},
+                                "created_at": row["created_at"]})
+        return replies
+
+    def scope(self, actor, container_id, requested):
+        with self.store.database.connect() as connection:
+            self._room(connection, actor, container_id)
+            bound = {row["project_id"] for row in connection.execute(
+                "SELECT project_id FROM container_projects WHERE container_id = ?", (container_id,),
+            )}
+            roles = self.store._project_roles(connection, actor)
+        allowed = roles.keys() & (bound | {SHARED_PROJECT})
+        if requested is not None and not set(requested) <= allowed:
+            raise StoreError(404, "not_found")
+        return {"kind": "projects", "project_ids": requested if requested is not None else sorted(allowed)}
+
+    def _public(self, connection, record, members):
+        # The generator may use context and history it never cites explicitly.
+        refs = record["context_refs"]
+        projects = record["projects"]
+        if not refs or not projects:
+            return False
+        for user in members:
+            try:
+                member = self.store.actor_by_id(connection, user)
+                self.qa._require_projects(connection, member, projects)
+                if not self.qa.retriever.evidence_visible(connection, member, projects, refs):
+                    return False
+            except StoreError:
+                return False
+        return True
+
+    def reply(self, actor, container_id, result):
+        with self.store.database.connect(write=True) as connection:
+            try:
+                members, complete = self._room(connection, actor, container_id)
+            except StoreError:
+                members, complete = [], False
+            record = self.qa._run(connection, actor, result["run_id"])
+            if complete and self._public(connection, record, members):
+                connection.execute("INSERT OR IGNORE INTO room_replies VALUES (?, ?, ?)",
+                                   (container_id, result["run_id"], json.dumps(members)))
+                return {key: result[key] for key in ("status", "answer", "citations")}
+            self.inbox.enqueue(connection, actor, operation_id="group-answer:" + result["run_id"],
+                               recipient_id=actor["id"], kind="answer", resource_id=result["run_id"])
+        return {"status": "private_delivery", "answer": GROUP_PRIVATE_NOTICE, "citations": []}

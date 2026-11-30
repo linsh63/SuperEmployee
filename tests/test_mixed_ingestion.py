@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 from harness.backend import create_app
 from harness.backend.__main__ import main
 from harness.ingestion.service import MixedIngestion
+from harness.ingestion.classifier import classify, split_units
 
 
 class Embeddings:
@@ -167,6 +168,10 @@ class MixedIngestionTests(unittest.TestCase):
         retried_unit, = retry_call["units"]
         self.assertEqual(retried_unit["id"], "u10")
         self.assertIn("u1", retried_unit["context_ids"])
+        evidence, _ = self.qa.retriever.search(self.admin, [self.a], confirmation_text, channel="changes")
+        change = next(item for item in evidence if item["change_evidence"]["kind"] == "reported_decision")
+        proposal = next(item for item in evidence if item["change_evidence"]["kind"] == "proposal")
+        self.assertEqual(change["linked_evidence_ids"], [proposal["id"]])
 
     def test_model_cannot_create_source_from_forged_project_or_quote(self):
         container = self.submit("甲项目的预算依照批准口径计算。")
@@ -190,6 +195,56 @@ class MixedIngestionTests(unittest.TestCase):
         self.assertEqual(info["record_id"], "group-message-1")
         self.assertEqual(info["record_text_end"], len(text))
         self.assertEqual(json.loads(raw[slice(info["char_start"], info["char_end"])])["id"], "group-message-1")
+
+    def test_structured_record_keeps_subject_and_pending_rule_in_same_unit(self):
+        body = "差旅组当前按旧口径执行。新审批阈值仍待审核，现行口径和提议对不上。"
+        raw = json.dumps({"minutes": [{"id": "m1", "text": body}]})
+        units = split_units(raw, structured=True, kind="meeting")
+        self.assertEqual([unit.text for unit in units], [body])
+        self.model.script_attribution({"u1": [fragment(body, "fact", [self.a])]})
+        segments, _ = classify(units, [{"id": self.a, "name": "甲项目", "aliases": []}], self.model)
+        self.assertEqual([segment.kind for segment in segments], ["suspected_rule_change"])
+
+    def test_generic_reference_and_static_continuation_do_not_override_fact(self):
+        body = "现行差旅需向行政部门申请，已登记的数据就照原样留着。"
+        units = split_units(body, structured=False, kind="document")
+        self.model.script_attribution({"u1": [fragment(body, "fact", [self.a])]})
+        projects = [{"id": self.a, "name": "差旅项目", "aliases": []},
+                    {"id": self.b, "name": "行政固资项目", "aliases": ["行政"]}]
+        segments, _ = classify(units, projects, self.model)
+        self.assertEqual([(segment.kind, segment.project_ids) for segment in segments], [("fact", (self.a,))])
+
+    def test_punctuation_repair_retries_only_invalid_record_and_preserves_exact_offsets(self):
+        first = "甲项目在周四提交（运营确认）。"
+        second = "甲项目下周先联调。完成后再发布！"
+        raw = json.dumps({"minutes": [{"id": "a", "text": first}, {"id": "b", "text": second}]})
+        units = split_units(raw, structured=True, kind="meeting")
+        self.model.script_attribution(
+            {"u1": [fragment(first.rstrip("）。"), "fact", [self.a])],
+             "u2": [fragment(second.replace("。", ""), "fact", [self.a])]},
+            {"u2": [fragment(second, "fact", [self.a])]},
+        )
+        segments, calls = classify(units, [{"id": self.a, "name": "甲项目", "aliases": []}], self.model)
+        self.assertEqual(calls, 2)
+        self.assertEqual([u["id"] for u in self.model.complete_json.call_args.args[2]["units"]], ["u2"])
+        self.assertEqual([part.kind for part in segments], ["fact", "fact"])
+        for original, part in zip((first, second), segments):
+            self.assertEqual(part.text, original[part.origin.record_text_start:part.origin.record_text_end])
+
+    def test_explicit_decision_reply_needs_no_reference_and_shared_restatement_stays_fact(self):
+        first = "甲项目确定把第三方验收延至本周五。"
+        shared = "再次确认，按现行共享规范执行，复核由当班组负责。"
+        raw = json.dumps({"messages": [{"id": "a", "text": first, "reply_to": "old"},
+                                      {"id": "b", "text": shared, "reply_to": "a"}]})
+        self.model.script_attribution({"u1": [fragment(first, "decision", [self.a])],
+                                       "u2": [fragment(shared, "decision", ["shared"])]})
+        units = split_units(raw, structured=True, kind="chat")
+        projects = [{"id": self.a, "name": "甲项目", "aliases": []},
+                    {"id": "shared", "name": "团队共享", "aliases": []}]
+        segments, calls = classify(units, projects, self.model)
+        self.assertEqual(calls, 1)
+        self.assertEqual([(part.kind, part.project_ids) for part in segments],
+                         [("decision", (self.a,)), ("fact", ("shared",))])
 
     def test_existing_worker_indexes_mixed_projection(self):
         container = self.submit("【甲项目】已确认预算上限为500元。")

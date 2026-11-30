@@ -22,6 +22,7 @@
 | `GET /api/v1/auth/me` 和 `POST /api/v1/auth/logout` | 查看当前身份，或注销当前会话。 |
 | `GET /api/v1/projects` | 返回账号可见项目，包含 `id`、`name`、`role`。可用于填写问答范围选择器。 |
 | `POST /api/v1/projects` | 管理员提交 `name` 创建项目，返回项目 ID 和角色。 |
+| `GET /api/v1/projects/{project_id}/members` | Owner 查看该项目的成员 ID、邮箱和角色，用于设置通知分组。 |
 | `PUT` 或 `DELETE /api/v1/projects/{project_id}/members/{user_id}` | 授权负责人管理成员。PUT 用 `role` 指定 `member` 或 `owner`。 |
 | `POST /api/v1/projects/{project_id}/sources` | 提交 `filename`、`content`，可选 `visibility` 和 `attachments`。返回 HTTP 202，以及来源 ID、任务 ID 和当前状态。附件字段为 `name`、`content_base64`。 |
 | `GET /api/v1/projects/{project_id}/sources` | 查看有权读取的项目资料和入库状态。 |
@@ -144,7 +145,7 @@ Harness 对缺证的子问可在同一授权范围和知识快照内定向补搜
 | 方法与路径（省略 `/api/v1`） | 调用和返回要点 |
 | --- | --- |
 | `POST /containers` | 提交 `filename`、`kind`（`document`、`meeting`、`chat`）和 `content` 字符串，返回 HTTP 202、容器 ID 和状态。同一上传者重交相同内容、项目与阅读权限配置时复用同一容器。 |
-| `GET /containers/{id}` | 获取归属、原文定位、候选引用、模型批次数和处理毫秒数。`status=classified` 表示归属完成。`index_status=ready` 表示生成的子源已经可检索，`no_projections` 表示目前没有可投影片段。 |
+| `GET /containers/{id}` | 获取归属、原文定位、候选引用、模型批次数和处理毫秒数。`status=classified` 表示归属完成。分别用 `index_status`、`change_index_status` 查看事实和变更证据的索引进度。`ready` 表示索引已完成，`no_projections` 表示该通道没有子源。变更证据用 `change_source_id` 和 `evidence_kind` 标识。 |
 | `GET /containers/{id}/raw` | 在原始阅读名单内且仍能访问容器所绑定的所有项目时，读取完整原文。 |
 | `POST /containers/{id}/segments/{segment_id}/assignment` | 上传者用 `project_id` 和 `confirmed: true` 确认或纠正普通事实片段的归属。旧子源在同一事务内退出检索，新子源进入索引队列。含多个项目、提议或拍板的片段继续保留原文供核对。 |
 
@@ -152,7 +153,9 @@ Harness 对缺证的子问可在同一授权范围和知识快照内定向补搜
 
 文本支持 Markdown 和纯文本。JSON 会议与协同群分别用 `minutes` 和 `messages` 记录数组，每条带稳定的 `id` 和 `text`，可附 `reply_to`。结构化片段的 `origin` 另外包含原始记录 ID 和解码后记录内的字符区间。显式标为私聊的结构化报文在提交时拒绝。
 
-分诊采用分段规则与授权候选目录。明确项目标记可直接归属。难段按有限窗口批量交给已配置的 DeepSeek，短确认在必要时补查同一原文中的前文。模型输出必须逐字映射到输入；歧义、跨项目关系、待确认变动和拍板记录保留在容器结果里。规则发布仍通过 M3 的授权确认入口。事件先保存、再由后台处理的做法参考 [MindRoom 持久入站](https://github.com/mindroom-ai/mindroom/blob/4b290d029d93ee7400f759f1d0d70819d88731c6/src/mindroom/matrix/durable_ingestion.py#L125)。
+分诊优先保留长度适中的结构化记录，过长时再切分。难段按有限窗口交给已配置的 DeepSeek，群聊最多并发处理三个批次，输出保持原文顺序。歧义和跨项目关系保留在容器结果里。单项目的提议、冲突、拍板、改期和撤销使用独立的变更证据索引。规则发布仍走 M3 的授权确认入口。历史已分类容器保留原结果，新分类时生成这类索引。 [MindRoom 持久入站](https://github.com/mindroom-ai/mindroom/blob/4b290d029d93ee7400f759f1d0d70819d88731c6/src/mindroom/matrix/durable_ingestion.py#L125)
+
+可信导入管理员可另传 `record_provenance`。该对象以结构化记录 ID 为键，每项包含本地 `author_id` 和带时区的 `occurred_at`。系统按当时的项目角色核验。获得证实的拍板标为 `owner_decision`，其余标为 `reported_decision`。成员角色的历史记录从迁移后开始保留。
 
 ## 7. 站内收件箱与定向投递
 
@@ -165,4 +168,43 @@ Worker 在 SQLite 事务内重新校验发起人与收件人的权限，再更�
 | `GET /inbox` 与 `GET /inbox/{id}` | 收件人列出及打开当前有权访问的已送达消息，返回消息类型、`resource_path`、送达时间和已读状态。列表可传 `limit`，默认 20，范围 1–100。 |
 | `POST /inbox/{id}/read` | 收件人标记已读，重复调用复用首次已读时间。 |
 
-`kind=answer` 使用问答运行 ID，发起人和收件人都是原提问者。`kind=change_review` 使用规则变更 ID，发起人是原作者或项目 Owner，收件人须是有权读取该变更的项目 Owner。资源权限不足或消息不属于当前账号时统一返回 404。送达前撤权时放入取消状态。送达后撤权时从收件箱隐藏，打开原链接仍按资源权限校验。现有 M3 待办通知继续使用 `/notifications`。
+`kind=answer` 使用问答运行 ID，发起人和收件人都是原提问者。`kind=change_review` 使用规则变更 ID，发起人是原作者或项目 Owner，收件人须是有权读取该变更的项目 Owner。`kind=matter_review` 由后台创建，指向原事项，收件箱同时返回当前的 `project_name` 和 `matter_state`。资源权限不足或消息不属于当前账号时统一返回 404。送达前撤权时放入取消状态。送达后撤权时从收件箱隐藏，打开原链接仍按资源权限校验。现有 M3 待办通知继续使用 `/notifications`。
+
+## 8. 免勾选问答与群回复
+
+`POST /api/v1/qa/ask` 接受 `question`，可传 `scope_project_ids`、`knowledge_at` 和 `conversation_id`。省略范围时使用登录者有权访问的项目和团队共享。显式传入的范围会先校验权限。原 `scope` 格式也可用于这个入口，和 `scope_project_ids` 二选一。原 `POST /api/v1/answers` 继续要求显式范围。
+
+免勾选入口先按授权项目探测少量候选，仅判断项目范围。多个项目都有合理证据且目标无法确定时，返回 `scope_issue.reason=evidence_conflict`，生成澄清时不带证据。锁定单项目、团队共享或明确的比较范围后，按项目分别执行混合检索与重排，保留同项目的事实和已核验结论。普通提问按服务端当前时点检索，显式历史或未来时点用于查询对应版本。正式制度的生效仍以发布记录为准。待确认的同项目、同事项变动若已被同时或更晚的核验拍板或撤销裁决，从回答上下文移除。仅当询问的主题仍待裁决时返回 `pending_confirmation`。核心数值、生效日或细则缺失时返回 `insufficient_evidence`，可同时说明已经核实的背景。变更引用继续遵循项目权限、原始阅读名单和请求时点，附带 `change_evidence` 中的 `kind`、Unix 秒 `occurred_at` 与 `owner_verified`。
+
+明确只问正式执行口径且检索到适用的发布记录时，生成阶段使用知识证据。明确只问拍板且检索到核验决策或撤销时，生成阶段省去正式规则版本。明确要求对照两者时，各自按对应证据作答并引用。两类证据均参与召回，检索轨迹保留候选来源。
+
+在 `/qa/ask` 带协同群的 `container_id` 启用群回复。范围受群绑定限制。可信管理员用 `PUT /api/v1/containers/{id}/audience` 登记 `member_ids` 和 `complete`。名单维护方须在成员变动或同步失效时更新状态。服务端出站前重读名单，对所有引用及生成上下文逐一检查群全员当前权限。可公开时返回 `status`、`answer` 和 `citations`。任一成员不可见或名单不完整时返回 `private_delivery`、固定提示和空引用，定向结果由 Worker 投递到原提问者的站内收件箱。
+
+## 9. 站内群消息与持续事项
+
+浏览器工作台通过 `/workbench/` 使用同一组 API。 [工作台运行与验收](WORKBENCH.md)
+
+首版复用已经绑定项目的 `chat` 容器作为站内群。管理员登记当前成员名单后，群成员可提交新消息。`worker --qa-index` 从新纪要和群消息的变更片段中发现事项并尝试续接。
+
+单项目提议或疑似规则冲突进入待跟进事项后，Worker 在同一事务中尝试向唯一有权阅读该事项且当前具备发布权的 Owner 入队一条站内提醒。同一事项只入队一次。没有唯一符合条件的 Owner 时，事项保留在工作台供核对。发送前复核事项仍待跟进以及收发双方权限。送达后，提醒打开原事项时间线，可查看最新状态和来源。
+
+| 方法及路径（省略 `/api/v1`） | 调用和返回要点 |
+| --- | --- |
+| `GET /rooms` | 返回当前仍具备项目访问权限、且被完整名单确认属于该群的站内协同群。每条含 `id` 和 `name`。 |
+| `GET /containers/{room_id}/messages` | 返回 `messages`、`next_before` 和 `bot_replies`。`limit` 默认 30，最大 100，向前翻页用 `before=next_before`。原始消息须在发送时读者名单内，且当前仍可访问消息的全部项目。Bot 公开答复只在最近一页返回，读取时重新核验群受众。受限问答从站内收件箱读取。 |
+| `POST /containers/{room_id}/messages` | 提交稳定的 `event_id` 和 `text`，返回 HTTP 202、该消息容器的 `id` 与处理状态。作者和时点由服务端记录。相同群、作者和事件键重投时复用原记录，改用不同内容返回 409。名单须完整，消息引用继续检查原始读者、当前群成员与项目授权。 |
+| `GET /containers/{id}` | `matter_events` 显示已归属的变更片段处理进度。状态为 `queued`、`running`、`linked`、`needs_review` 或 `failed`。 |
+| `GET /projects/{project_id}/matters` 与 `GET /matters/{matter_id}` | 项目内可见事项列表及完整时间线。状态为 `open`、`decided` 或 `cancelled`。详情包含原文容器、记录 ID 或字符跨度、发言者以及调用者可见的关联发布版本。时间线各来源均须通过当前权限复核。 |
+
+Owner 可以在 `/changes/{id}/publish` 的显式确认请求中附带 `followup`，在同一事务中关联同项目已拍板事项、入队版本回归及站内待办。`groups` 沿用派发接口的分组形状；回归以发布者当前授权运行，并比较同一生效时间的发布前后快照。成员从 `/tasks` 或 `/notifications` 查看通知，Owner 从 `/changes/{id}/regressions` 检查回归结果。
+
+```json
+{
+  "confirmed": true,
+  "followup": {
+    "matter_id": "可见的事项 ID",
+    "regression_question": "发布后，工单复核期限是多久？",
+    "groups": [{"name": "运营", "assignee_ids": ["成员 ID"]}]
+  }
+}
+```

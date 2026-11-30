@@ -1,6 +1,8 @@
 """Mixed uploads and protected projections into the existing source table."""
 
-SCHEMA = """
+SQL_NOW = "(CAST(strftime('%s','now') AS REAL) + CAST(substr(strftime('%f','now'), 3) AS REAL))"
+
+SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS containers (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
@@ -48,14 +50,87 @@ CREATE TABLE IF NOT EXISTS source_projections (
     retired INTEGER NOT NULL DEFAULT 0 CHECK (retired IN (0, 1))
 );
 CREATE UNIQUE INDEX IF NOT EXISTS source_projection_active ON source_projections(segment_id) WHERE retired = 0;
+CREATE TABLE IF NOT EXISTS membership_history (
+    id INTEGER PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id),
+    project_id TEXT NOT NULL REFERENCES projects(id),
+    role TEXT CHECK (role IN ('owner', 'member')),
+    observed_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS membership_history_lookup
+    ON membership_history(user_id, project_id, observed_at DESC, id DESC);
+CREATE TRIGGER IF NOT EXISTS membership_history_insert AFTER INSERT ON memberships
+BEGIN
+    INSERT INTO membership_history(user_id, project_id, role, observed_at)
+    VALUES (NEW.user_id, NEW.project_id, NEW.role, {SQL_NOW});
+END;
+CREATE TRIGGER IF NOT EXISTS membership_history_update AFTER UPDATE OF role ON memberships
+WHEN NEW.role != OLD.role
+BEGIN
+    INSERT INTO membership_history(user_id, project_id, role, observed_at)
+    VALUES (NEW.user_id, NEW.project_id, NEW.role, {SQL_NOW});
+END;
+CREATE TRIGGER IF NOT EXISTS membership_history_delete AFTER DELETE ON memberships
+BEGIN
+    INSERT INTO membership_history(user_id, project_id, role, observed_at)
+    VALUES (OLD.user_id, OLD.project_id, NULL, {SQL_NOW});
+END;
+CREATE TRIGGER IF NOT EXISTS shared_owner_history AFTER INSERT ON users WHEN NEW.is_admin = 1
+BEGIN
+    INSERT INTO membership_history(user_id, project_id, role, observed_at)
+    VALUES (NEW.id, 'shared', 'owner', {SQL_NOW});
+END;
+CREATE TABLE IF NOT EXISTS container_record_provenance (
+    container_id TEXT NOT NULL REFERENCES containers(id),
+    record_id TEXT NOT NULL,
+    author_id TEXT NOT NULL REFERENCES users(id),
+    occurred_at REAL NOT NULL,
+    PRIMARY KEY (container_id, record_id)
+);
+CREATE TABLE IF NOT EXISTS segment_change_evidence (
+    source_id TEXT PRIMARY KEY REFERENCES source_projections(source_id),
+    kind TEXT NOT NULL CHECK (kind IN ('proposal', 'owner_decision', 'reported_decision',
+                                     'suspected_rule_change', 'schedule_change', 'cancellation')),
+    occurred_at REAL NOT NULL,
+    owner_verified INTEGER NOT NULL CHECK (owner_verified IN (0, 1))
+);
+CREATE TABLE IF NOT EXISTS group_audiences (
+    container_id TEXT PRIMARY KEY REFERENCES containers(id),
+    members TEXT NOT NULL,
+    complete INTEGER NOT NULL CHECK (complete IN (0, 1))
+);
+CREATE TABLE IF NOT EXISTS room_messages (
+    room_id TEXT NOT NULL REFERENCES containers(id),
+    actor_id TEXT NOT NULL REFERENCES users(id),
+    event_id TEXT NOT NULL,
+    container_id TEXT NOT NULL UNIQUE REFERENCES containers(id),
+    PRIMARY KEY (room_id, actor_id, event_id)
+);
+CREATE TABLE IF NOT EXISTS room_replies (
+    room_id TEXT NOT NULL REFERENCES containers(id),
+    run_id TEXT PRIMARY KEY REFERENCES qa_runs(id),
+    recipients TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS room_replies_history ON room_replies(room_id);
+
 """
+
+CHANGE_EVIDENCE = "EXISTS (SELECT 1 FROM segment_change_evidence AS x WHERE x.source_id = s.id)"
+
+# Native messages require both the intake reader grant and current room membership.
+CONTAINER_READER_ACCESS = """NOT EXISTS (
+    SELECT 1 FROM room_messages AS m WHERE m.container_id = a.container_id AND NOT EXISTS (
+        SELECT 1 FROM group_audiences AS r JOIN json_each(r.members) AS member
+        WHERE r.container_id = m.room_id AND r.complete = 1 AND member.value = a.user_id
+    )
+)"""
 
 # The caller's SQL must use s as the alias of sources. Ordinary sources keep
 # their original authorization; projected ones also need a current origin grant.
-PROJECTION_ACCESS = """NOT EXISTS (
+PROJECTION_ACCESS = f"""NOT EXISTS (
     SELECT 1 FROM source_projections AS p
     JOIN segments AS g ON g.id = p.segment_id
     WHERE p.source_id = s.id AND (p.retired = 1 OR NOT EXISTS (
-        SELECT 1 FROM container_readers AS a WHERE a.container_id = g.container_id AND a.user_id = ?
+        SELECT 1 FROM container_readers AS a WHERE a.container_id = g.container_id AND a.user_id = ? AND {CONTAINER_READER_ACCESS}
     ))
 )"""

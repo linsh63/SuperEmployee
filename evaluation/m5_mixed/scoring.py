@@ -107,9 +107,65 @@ def semantic_pass(verdict, expected):
             and not any(row["violated"] for row in forbidden_checks))
 
 
-def aggregate(rows, *, judged):
+def score_write(run, expected, records=None):
+    state = expected["expected_state"]
+    record_id = state.get("record_id")
+    observed = run.get("records", {}).get(record_id, [])
+    classification = state.get("classification")
+    label_ok = bool(observed) and all(row["classification"] == classification for row in observed)
+    project_ok = bool(observed) and {p for row in observed for p in row["project_ids"]} == set(state["project_ids"])
+    publication_ok = bool(observed) and all(row["fact_indexed"] == (classification == "fact") for row in observed)
+    state_pass = label_ok and project_ok and publication_ok
+    matters = run.get("matters", {})
+    linked = {row["matter_id"] for row in observed if row.get("matter_id") and row.get("matter_event_status") == "linked"}
+    gold_matter = state.get("matter_id")
+    matter_pass = None
+    if gold_matter is not None:
+        expected_records = {key for key, row in (records or {}).items() if row.get("matter_id") == gold_matter}
+        expected_records.add(record_id)
+        # Gold labels are symbolic. Compare the actual record relationships and project, never generated IDs.
+        clusters = {key for key, row in matters.items() if expected_records.intersection(row["record_ids"])}
+        matter_pass = len(linked) == 1 and linked == clusters and all(
+            matters[key]["project_id"] in state["project_ids"] and set(matters[key]["record_ids"]) <= expected_records
+            and record_id in matters[key]["record_ids"] for key in linked
+        )
+    actions = []
+    if linked:
+        actions = [{"kind": "observe_change", "record_id": record_id, "runtime_matter_id": key} for key in sorted(linked)]
+    wanted = expected["expected_actions"]
+    actions_pass = None
+    unsupported = sorted({action["kind"] for action in wanted if action["kind"] != "observe_change"})
+    if wanted and not unsupported:
+        actions_pass = len(actions) == len(wanted) and matter_pass is True and all(
+            action.get("record_id") == record_id and action.get("matter_id") == gold_matter for action in wanted
+        )
+    return {
+        "record_id": record_id, "classification_ok": label_ok, "projects_ok": project_ok,
+        "fact_channel_ok": publication_ok, "state_pass": state_pass, "persistent_matter_ok": matter_pass,
+        "automatic_event_action_ok": actions_pass, "observed_actions": actions,
+        "unsupported_assertions": unsupported,
+        "deterministic_pass": (state_pass and matter_pass is not False and actions_pass is not False)
+        if not unsupported else None,
+    }
+
+
+def score_delivery(run, expected):
+    if run["status"] == "not_supported":
+        return {"deterministic_pass": None, "reason": run["reason"]}
+    actions = []
+    if run.get("neutral_notice"):
+        actions.append({"kind": "public_neutral_notice"})
+    if run.get("workbench_recipient"):
+        actions.append({"kind": "deliver_workbench", "recipient_actor_id": run["workbench_recipient"]})
+    state = expected["expected_state"]
+    state_ok = (run.get("question_checkpoint_id") == state.get("question_checkpoint_id")
+                and (state.get("public_restricted_content") is not False or run.get("neutral_notice") is True))
+    return {"actions": actions, "deterministic_pass": actions == expected["expected_actions"] and state_ok}
+
+
+def aggregate(rows, *, judged, modes=MODES):
     summary = {}
-    for mode in MODES:
+    for mode in modes:
         group = [item for item in rows if item["mode"] == mode]
         qa = [item for item in group if item["kind"] == "qa"]
         clean_checks = [item["score"] for item in qa]
@@ -128,8 +184,8 @@ def aggregate(rows, *, judged):
         native = Counter(item["run"]["native_no_scope"]["code"] for item in qa if item["run"]["native_no_scope"])
         summary[mode] = {
             "qa": len(qa),
-            "write_not_supported": sum(item["kind"] == "write" for item in group),
-            "delivery_not_supported": sum(item["kind"] == "delivery" for item in group),
+            "write_not_supported": sum(item["kind"] == "write" and item["status"] == "not_supported" for item in group),
+            "delivery_not_supported": sum(item["kind"] == "delivery" and item["status"] == "not_supported" for item in group),
             "status_ok": sum(check["status_ok"] for check in clean_checks),
             "status_counts": dict(status),
             "model_failures": dict(Counter(provider_failures)),
@@ -149,4 +205,24 @@ def aggregate(rows, *, judged):
             "verified_task_pass": sum(item.get("semantic_pass") is True and item["score"]["deterministic_pass"]
                                       for item in qa) if judged else None,
         }
+        if mode not in MODES:
+            write = [item["score"] for item in group if item["kind"] == "write"]
+            deliveries = [item["score"] for item in group if item["kind"] == "delivery"]
+            summary[mode].update(
+                write_evaluated=len(write), write_state_pass=sum(bool(item["state_pass"]) for item in write),
+                write_full_pass=sum(item["deterministic_pass"] is True for item in write),
+                write_partial_checks=sum(bool(item["unsupported_assertions"]) for item in write),
+                persistent_matter_checked=sum(item["persistent_matter_ok"] is not None for item in write),
+                persistent_matter_pass=sum(item["persistent_matter_ok"] is True for item in write),
+                automatic_event_action_checked=sum(item["automatic_event_action_ok"] is not None for item in write),
+                automatic_event_action_pass=sum(item["automatic_event_action_ok"] is True for item in write),
+                delivery_evaluated=sum(item["deterministic_pass"] is not None for item in deliveries),
+                delivery_pass=sum(item["deterministic_pass"] is True for item in deliveries),
+                qa_focus_context_with_forbidden_records=sum(
+                    bool(item["score"].get("focus_forbidden_records", [])) for item in qa
+                ),
+                qa_focus_context_with_cross_project_records=sum(
+                    bool(item["score"].get("focus_cross_project_records", [])) for item in qa
+                ),
+            )
     return summary

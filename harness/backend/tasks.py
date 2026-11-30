@@ -35,6 +35,10 @@ class TaskService:
             raise StoreError(404, "not_found")
 
     def submit(self, actor, version, payload, request_id, *, preview=False):
+        with self.store.database.connect(write=not preview) as connection:
+            return self._submit(connection, actor, version, payload, request_id, preview=preview)
+
+    def _submit(self, connection, actor, version, payload, request_id, *, preview=False):
         title = payload["title"].strip()
         groups = [{"name": group["name"].strip(), "assignee_ids": sorted(group["assignee_ids"])}
                   for group in payload["groups"]]
@@ -47,26 +51,25 @@ class TaskService:
         parent = payload["parent_task_id"]
         serialized = json.dumps({"title": title, "groups": sorted(groups, key=lambda group: group["name"]),
                                  "parent_task_id": parent}, ensure_ascii=False)
-        with self.store.database.connect(write=not preview) as connection:
-            self._validate_dispatch(connection, actor, version, parent)
-            if not preview:
-                previous = connection.execute("""
-                    SELECT * FROM task_dispatches WHERE actor_id = ? AND operation_id = ?
-                """, (actor["id"], operation)).fetchone()
-                if previous:
-                    if previous["version_id"] != version or previous["payload"] != serialized:
-                        raise StoreError(409, "operation_id_reused")
-                    return self._dispatch_info(previous)
-            for recipient in recipients:
-                self._require_recipient(connection, recipient, version)
-            if preview:
-                return {"version_id": version, "groups": groups, "recipient_count": len(recipients)}
-            dispatch = connection.execute("""
-                INSERT INTO task_dispatches(id, version_id, actor_id, operation_id,
-                    request_id, payload, enqueued_at, status)
-                VALUES (?, ?, ?, ?, ?, ?, ?, 'queued') RETURNING *
-            """, (identifier(), version, actor["id"], operation, request_id, serialized, time())).fetchone()
-            return self._dispatch_info(dispatch)
+        self._validate_dispatch(connection, actor, version, parent)
+        if not preview:
+            previous = connection.execute("""
+                SELECT * FROM task_dispatches WHERE actor_id = ? AND operation_id = ?
+            """, (actor["id"], operation)).fetchone()
+            if previous:
+                if previous["version_id"] != version or previous["payload"] != serialized:
+                    raise StoreError(409, "operation_id_reused")
+                return self._dispatch_info(previous)
+        for recipient in recipients:
+            self._require_recipient(connection, recipient, version)
+        if preview:
+            return {"version_id": version, "groups": groups, "recipient_count": len(recipients)}
+        dispatch = connection.execute("""
+            INSERT INTO task_dispatches(id, version_id, actor_id, operation_id,
+                request_id, payload, enqueued_at, status)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 'queued') RETURNING *
+        """, (identifier(), version, actor["id"], operation, request_id, serialized, time())).fetchone()
+        return self._dispatch_info(dispatch)
 
     def _require_recipient(self, connection, recipient, version):
         target = self.store.actor_by_id(connection, recipient)

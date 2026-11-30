@@ -12,7 +12,7 @@ from uuid import uuid4
 
 from pwdlib import PasswordHash
 
-from harness.ingestion.schema import PROJECTION_ACCESS
+from harness.ingestion.schema import CHANGE_EVIDENCE, PROJECTION_ACCESS
 from .jobs import JobQueue
 from .runtime import CacheStore, measure
 from .storage import BlobStore, Database
@@ -160,6 +160,18 @@ class BackendStore:
         self.cache.invalidate()
         return {"id": project_id, "name": name, "role": "owner"}
 
+    def project_members(self, actor, project):
+        with self.database.connect() as connection:
+            role = self._project_roles(connection, actor).get(project)
+            if role is None:
+                raise StoreError(404, "not_found")
+            if role != "owner":
+                raise StoreError(403, "project_management_required")
+            return [dict(row) for row in connection.execute("""
+                SELECT u.id, u.email, m.role FROM memberships AS m JOIN users AS u ON u.id = m.user_id
+                WHERE m.project_id = ? ORDER BY u.email, u.id
+            """, (project,))]
+
     def set_membership(self, actor, project, user, role):
         with self.database.connect(write=True) as connection:
             roles = self._project_roles(connection, actor)
@@ -261,7 +273,7 @@ class BackendStore:
                 SELECT id, project_id, name, status, visibility,
                     EXISTS (SELECT 1 FROM governed_sources WHERE source_id = s.id) AS governed
                 FROM sources AS s WHERE project_id = ? AND (visibility = 'project' OR ? = 'owner')
-                    AND {PROJECTION_ACCESS}
+                    AND {PROJECTION_ACCESS} AND NOT {CHANGE_EVIDENCE}
                 ORDER BY name, id
             """, (project, roles[project], actor["id"]))
             return [{**dict(row), "governed": bool(row["governed"])} for row in rows]
@@ -281,6 +293,11 @@ class BackendStore:
             info["governed"] = connection.execute(
                 "SELECT 1 FROM governed_sources WHERE source_id = ?", (source_id,),
             ).fetchone() is not None
+            change = connection.execute("""
+                SELECT kind, occurred_at, owner_verified FROM segment_change_evidence WHERE source_id = ?
+            """, (source_id,)).fetchone()
+            if change:
+                info["change_evidence"] = dict(change)
             info["attachments"] = [dict(row) for row in connection.execute(
                 "SELECT id, name FROM attachments WHERE source_id = ? ORDER BY name", (source_id,)
             )]

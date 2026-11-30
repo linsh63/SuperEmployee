@@ -2,6 +2,7 @@
 
 import json
 import logging
+import re
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 from time import perf_counter, time
@@ -21,6 +22,34 @@ from .retrieval import SQLiteRetriever
 UTC_PLUS_EIGHT = timezone(timedelta(hours=8))
 MAX_MODEL_QUERY_LENGTH = 500
 logger = logging.getLogger(__name__)
+TIME_ANCHOR = re.compile(
+    r"\d{4}[-年/]\d{1,2}|\d{1,2}月(?:\d{1,2}[日号]|底|初)|"
+    r"(?:历史上|过去|此前|当时|旧版|原来|某天|去年|前年|上个季度|上个月|上周|昨天|明年|下月|下周|明天)"
+    r"[^。？！?]{0,16}(?:生效|适用|执行|现行|口径|版本|按照|按哪)|"
+    r"(?:截至|截止到|回到|以).{0,16}(?:为准|当天|那时|那天)|"
+    r"\b(?:as of|effective on|back in|at the time)\b", re.IGNORECASE,
+)
+PROJECT_COMPARISON = re.compile(r"对比|比较|分别|各自|各项目|每个项目|逐个|有何不同|有什么不同|\bcompare\b|\beach\b",
+                                re.IGNORECASE)
+PUBLISHED_RULE_QUESTION = re.compile(
+    r"正式(?:生效|发布|执行|规则|版本|规定)|已生效|现行(?:正式)?(?:规则|版本|规定)|"
+    r"\b(?:published|effective|in-force)\s+(?:rule|policy|version)\b", re.IGNORECASE,
+)
+RULE_AUTHORITY_QUESTION = re.compile(
+    r"正式(?:按|发布|版本|规则|规定)|现行|生效|(?:原有|原先|原来的|旧|此前的)(?:规则|规定|版本|口径)|"
+    r"(?:现在|目前)(?:正式)?(?:执行|适用|按哪|以什么为准)|"
+    r"\b(?:published|official|in-force|effective|publication|takes? effect)\b", re.IGNORECASE,
+)
+DECISION_QUESTION = re.compile(
+    r"拍板|敲定|定案|(?:最终|最后)(?:决定|确定|定了)|(?:群里|群内|会上|会后).{0,12}(?:怎么说|说了什么|怎么定)|"
+    r"\b(?:decision|decided|agreed)\b", re.IGNORECASE,
+)
+EVENT_AUTHORITY_QUESTION = re.compile(
+    r"拍板|提议|建议|群聊|群里|群内|决策|口头|会上|会后|纪要|变更|争议|冲突|待确认|"
+    r"\b(?:proposal|decided|decision|meeting|discussion|disputed|unpublished|chat)\b", re.IGNORECASE,
+)
+PENDING_KINDS = {"proposal", "suspected_rule_change"}
+RESOLVING_KINDS = {"owner_decision", "cancellation"}
 
 
 def _cst_time(timestamp):
@@ -60,10 +89,7 @@ def _warn_validation(stage, schema, error):
     logger.warning("invalid_model_output stage=%s reason=validation fields=%s", stage, ",".join(fields) or "-")
 
 
-class Route(BaseModel):
-    action: Literal["search", "clarify"]
-    project_ids: IdentifierList
-    query: QueryText = ""
+class RequestedTime(BaseModel):
     knowledge_at: AwareDatetime | None = None
     clarify_reason: Literal["time_unresolved"] | None = None
 
@@ -95,11 +121,39 @@ class Route(BaseModel):
         return value
 
 
+class Route(RequestedTime):
+    action: Literal["search", "clarify"]
+    project_ids: IdentifierList
+    query: QueryText = ""
+
+
+class Interpretation(RequestedTime):
+    intent: Literal["current", "formal_rule", "decision", "decision_and_rule", "conflict", "discussion"] = "current"
+
+
+class Resolution(BaseModel):
+    pending_id: str
+    resolver_id: str
+
+
+class ProjectDecision(BaseModel):
+    action: Literal["select", "compare", "clarify", "insufficient"]
+    project_ids: IdentifierList = Field(default_factory=list)
+
+
+class ChangeAssessment(BaseModel):
+    relevant_pending_ids: IdentifierList = Field(default_factory=list)
+    resolutions: Annotated[list[Resolution], BeforeValidator(lambda value: [] if value is None else value)] = Field(
+        default_factory=list,
+    )
+
+
 class Draft(BaseModel):
     status: Literal["answered", "clarify", "insufficient_evidence", "pending_confirmation"]
     answer: str = Field(min_length=1)
     citation_ids: IdentifierList
     followup_query: QueryText = ""
+    core_answer_supported: bool | None = None
 
 
 class ModelMetrics(TypedDict):
@@ -127,12 +181,17 @@ class Turn(TypedDict, total=False):
     now: float
     model_metrics: ModelMetrics
     failure: ModelRequestError
+    search_first: bool
+    intent: str
+    required_status: str | None
+    clarification_refs: list
+    pending_ids: list
 
 
 def public_scope(projects):
     if projects == [SHARED_PROJECT]:
         return {"kind": "team_shared"}
-    return {"kind": "projects", "project_ids": projects}
+    return {"kind": "projects", "project_ids": [project for project in projects if project != SHARED_PROJECT]}
 
 
 class AnswerService:
@@ -149,20 +208,29 @@ class AnswerService:
 
             graph = StateGraph(Turn)
             graph.add_node("route", self._route)
+            graph.add_node("probe_projects", self._probe_projects)
             graph.add_node("retrieve", self._retrieve)
+            graph.add_node("review_changes", self._review_changes)
             graph.add_node("respond", self._respond)
             graph.add_node("prepare_retry", self._prepare_retry)
             graph.add_edge(START, "route")
             graph.add_conditional_edges(
-                "route", self._after_route, {"respond": "respond", "retrieve": "retrieve", "end": END},
+                "route", self._after_route,
+                {"respond": "respond", "probe_projects": "probe_projects", "retrieve": "retrieve", "end": END},
             )
-            graph.add_edge("retrieve", "respond")
+            graph.add_conditional_edges(
+                "probe_projects", self._after_probe, {"end": END, "respond": "respond", "retrieve": "retrieve"},
+            )
+            graph.add_conditional_edges("retrieve", lambda state: "review_changes" if state["search_first"] else "respond",
+                                        {"review_changes": "review_changes", "respond": "respond"})
+            graph.add_conditional_edges("review_changes", lambda state: "end" if state.get("failure") else "respond",
+                                        {"end": END, "respond": "respond"})
             graph.add_conditional_edges("respond", self._after_response, {"retry": "prepare_retry", "end": END})
             graph.add_edge("prepare_retry", "retrieve")
             self._graph = graph.compile()
         return self._graph
 
-    def _history(self, actor, conversation, projects, snapshot, *, requested_time):
+    def _history(self, actor, conversation, projects, snapshot, *, requested_time, include_change_turns=False):
         with self.store.database.connect() as connection:
             rows = connection.execute("""
                 SELECT record FROM qa_runs WHERE conversation_id = ? AND actor_id = ?
@@ -174,6 +242,9 @@ class AnswerService:
             for row in reversed(rows):
                 turn = json.loads(row["record"])
                 if turn["status"] != "answered" or not set(turn["projects"]).issubset(projects):
+                    continue
+                intent = turn.get("intent", "current")
+                if not include_change_turns and intent != "current":
                     continue
                 revision = turn.get("knowledge_revision")
                 if revision is not None and revision > snapshot[0]:
@@ -187,7 +258,7 @@ class AnswerService:
                 history.append({
                     "question": turn["question"], "answer": turn["answer"],
                     "projects": turn["projects"], "context_refs": turn["context_refs"],
-                    "knowledge_at": turn.get("knowledge_at"),
+                    "knowledge_at": turn.get("knowledge_at"), "intent": intent,
                 })
         return history[-4:]
 
@@ -213,6 +284,8 @@ class AnswerService:
         return response
 
     def _route(self, state):
+        if state["search_first"]:
+            return self._interpret(state)
         selected = state["selected"]
         requested_at = state["snapshot"][1] if state["requested_time"] else None
         payload = {
@@ -265,36 +338,249 @@ class AnswerService:
         return {"scope_issue": None, "projects": projects, "query": query,
                 "history": history, "snapshot": snapshot, "requested_time": state["requested_time"] or routed_time}
 
+    def _interpret(self, state):
+        resolve_time = not state["requested_time"] and TIME_ANCHOR.search(state["question"]) is not None
+        try:
+            raw = self._complete(state, "interpret", {
+                "question": state["question"], "server_time_cst": _cst_time(state["now"]),
+                "knowledge_at": iso_time(state["snapshot"][1]) if state["requested_time"] else None,
+            })
+            if not resolve_time and isinstance(raw, dict):
+                raw = {key: value for key, value in raw.items() if key not in {"knowledge_at", "clarify_reason"}}
+            intent = Interpretation.model_validate(raw)
+        except ModelRequestError as error:
+            return {"failure": error, "projects": [], "history": []}
+        except ValidationError as error:
+            _warn_validation("interpret", Interpretation, error)
+            raise StoreError(502, "invalid_model_output") from None
+        if intent.clarify_reason and resolve_time and intent.knowledge_at is None:
+            return {"projects": [], "scope_issue": {"reason": "time_unresolved", "candidate_project_ids": []}}
+        history_intents = {"current": {"current", "formal_rule"}, "formal_rule": {"formal_rule"},
+                           "decision": {"decision"}}.get(intent.intent)
+        history = [turn for turn in state["history"] if history_intents is None or turn["intent"] in history_intents]
+        if intent.knowledge_at is not None and resolve_time:
+            snapshot = state["snapshot"][0], intent.knowledge_at.timestamp()
+            return {"intent": intent.intent, "snapshot": snapshot, "requested_time": True,
+                    "history": [turn for turn in history if turn["knowledge_at"] == iso_time(snapshot[1])]}
+        return {"intent": intent.intent, "history": history}
+
     @staticmethod
     def _after_route(state):
         if state.get("failure"):
             return "end"
-        return "respond" if state["scope_issue"] else "retrieve"
+        if state["scope_issue"]:
+            return "respond"
+        return "probe_projects" if state["search_first"] else "retrieve"
+
+    @staticmethod
+    def _after_probe(state):
+        if state.get("failure"):
+            return "end"
+        return "respond" if state["scope_issue"] or not state["projects"] else "retrieve"
 
     def _retrieve(self, state):
-        groups = [[project] for project in state["projects"]] if state["mode"] == "harness" else [state["projects"]]
+        if state["search_first"]:
+            limits = {"knowledge": 8, "decisions": 5, "pending_changes": 4}
+            if state["intent"] == "discussion":
+                limits["discussion"] = 4
+            prepared = self.retriever.prepare_query(state["query"])
+            groups = [([project], {"channel": channel, "limit": limit, "prepared": prepared})
+                      for project in state["projects"] for channel, limit in limits.items()]
+        else:
+            scopes = [[project] for project in state["projects"]] if state["mode"] == "harness" else [state["projects"]]
+            groups = [(scope, {}) for scope in scopes]
         found = {item["id"]: item for item in state["evidence"]}
         records = list(state["retrieval"])
-        for projects in groups:
+        for projects, options in groups:
             evidence, trace = self.retriever.search(
-                state["actor"], projects, state["query"], snapshot=state["snapshot"],
+                state["actor"], projects, state["query"], snapshot=state["snapshot"], **options,
             )
             for item in evidence:
                 previous = found.get(item["id"])
                 if previous:
-                    item["applicable_project_ids"] = sorted(set(
-                        item["applicable_project_ids"] + previous["applicable_project_ids"]
-                    ))
+                    for field in ("applicable_project_ids", "linked_evidence_ids", "resolution_ids"):
+                        values = previous.get(field, []) + item.get(field, [])
+                        if values:
+                            item[field] = list(dict.fromkeys(values))
                 found[item["id"]] = item
-            records.append({"query": state["query"], **trace})
+            records.append({"query": state["query"], **trace,
+                            **({"channel": options["channel"], "stage": "retrieve"} if options else {})})
         return {"evidence": list(found.values()), "retrieval": records}
+
+    @staticmethod
+    def _scope_catalog(connection, state):
+        aliases = {}
+        for row in connection.execute("""
+            SELECT DISTINCT cp.project_id, cp.aliases FROM container_projects AS cp
+            JOIN containers AS c ON c.id = cp.container_id
+            WHERE c.actor_id = ? OR EXISTS (SELECT 1 FROM container_readers AS r
+                                          WHERE r.container_id = c.id AND r.user_id = ?)
+        """, (state["actor"]["id"],) * 2):
+            aliases.setdefault(row["project_id"], set()).update(json.loads(row["aliases"]))
+        return [{**item, "aliases": sorted(aliases.get(item["id"], ()))}
+                for item in state["catalog"] if item["id"] in state["selected"]]
+
+    @staticmethod
+    def _named_projects(question, catalog):
+        project_names = {}
+        for project in catalog:
+            for name in [project["name"], *project["aliases"]]:
+                name = name.strip().casefold()
+                if len(name) >= 2:
+                    project_names.setdefault(name, set()).add(project["id"])
+        matches = []
+        for name, owners in project_names.items():
+            if len(owners) != 1:
+                continue
+            prefix = r"(?<![a-z0-9])" if name[0].isascii() and name[0].isalnum() else ""
+            suffix = r"(?![a-z0-9])" if name[-1].isascii() and name[-1].isalnum() else ""
+            matches.extend((m.start(), m.end(), next(iter(owners)))
+                           for m in re.finditer(prefix + re.escape(name) + suffix, question.casefold()))
+        return {project for start, end, project in matches if not any(
+            other_start <= start and end <= other_end and (other_end - other_start) > (end - start)
+            for other_start, other_end, _ in matches
+        )}
+
+    @staticmethod
+    def _resolve_changes(selected, evidence, resolutions):
+        suggested = {}
+        for resolution in resolutions:
+            suggested.setdefault(resolution.pending_id, set()).add(resolution.resolver_id)
+        replacements = {}
+        superseded = set()
+        authorities = [item for item in evidence.values()
+                       if item.get("change_evidence", {}).get("kind") in RESOLVING_KINDS
+                       and item["change_evidence"]["owner_verified"]]
+        for item in evidence.values():
+            pending = item.get("change_evidence", {})
+            if pending.get("kind") not in PENDING_KINDS:
+                continue
+            resolver_ids = suggested.get(item["id"], set()) | set(item.get("resolution_ids", ()))
+            resolvers = [candidate for candidate in authorities if candidate["project_id"] == item["project_id"]
+                         and candidate["change_evidence"]["occurred_at"] >= pending["occurred_at"]
+                         and (candidate["id"] in resolver_ids or item["id"] in candidate.get("linked_evidence_ids", ()))]
+            if resolvers:
+                superseded.add(item["source_id"])
+                replacements[item["id"]] = max(resolvers, key=lambda row: (row["change_evidence"]["occurred_at"],
+                                                                          row["change_evidence"]["kind"] == "cancellation"))
+        final = {}
+        for item in selected:
+            item = replacements.get(item["id"], item)
+            final[item["id"]] = item
+        return list(final.values()), superseded
+
+    def _scope_history(self, state, projects, *, exclude=()):
+        if not projects:
+            return []
+        with measure("auth"), self.store.database.connect() as connection:
+            return [turn for turn in state["history"] if set(turn["projects"]).issubset(projects)
+                    and not any(ref["source_id"] in exclude for ref in turn["context_refs"])
+                    and self.retriever.evidence_visible(connection, state["actor"], projects, turn["context_refs"],
+                                                        snapshot=state["snapshot"])]
+
+    def _probe_projects(self, state):
+        projects = state["selected"]
+        question = state["question"]
+        with measure("auth"), self.store.database.connect() as connection:
+            catalog = self._scope_catalog(connection, state)
+        named = self._named_projects(question, catalog)
+        comparison = bool(PROJECT_COMPARISON.search(question))
+        if len(projects) == 1 or (len(named) == 1 and not comparison):
+            locked = [project for project in projects if len(projects) == 1 or project in named]
+            return {"projects": locked, "history": self._scope_history(state, locked)}
+
+        prepared = self.retriever.prepare_query(state["query"])
+        probes = {}
+        records = list(state["retrieval"])
+        for project in projects:
+            for channel in ("knowledge", "changes"):
+                evidence, trace = self.retriever.search(state["actor"], [project], state["query"], limit=2,
+                                                        snapshot=state["snapshot"], channel=channel,
+                                                        prepared=prepared, probe=True)
+                if evidence:
+                    probes.setdefault(project, []).extend(evidence)
+                records.append({"query": state["query"], "channel": channel, **trace})
+        if not probes:
+            return {"projects": [], "history": [], "retrieval": records}
+
+        with measure("auth"), self.store.database.connect() as connection:
+            for project, rows in probes.items():
+                if not self.retriever.evidence_visible(connection, state["actor"], [project], rows,
+                                                      snapshot=state["snapshot"]):
+                    raise StoreError(404, "not_found")
+        try:
+            decision = ProjectDecision.model_validate(self._complete(state, "select_projects", {
+                "question": question, "project_catalog": catalog, "explicit_project_ids": sorted(named),
+                "history": self._model_history(self._scope_history(state, projects)),
+                "evidence": [{**row, "probe_project_id": project, "text": row["text"][:480]}
+                             for project, rows in probes.items() for row in rows],
+            }))
+        except ModelRequestError as error:
+            return {"failure": error, "retrieval": records}
+        except ValidationError as error:
+            _warn_validation("select_projects", ProjectDecision, error)
+            return {"projects": [], "history": [], "retrieval": records}
+
+        targets = [project for project in projects if project in decision.project_ids and project in probes]
+        specific = [project for project in targets if project != SHARED_PROJECT]
+        if len(specific) > 1:
+            if not (decision.action == "compare" and (comparison or len(named) >= 2)):
+                return {"projects": specific, "evidence": [], "history": [], "retrieval": records,
+                        "clarification_refs": [next((row for row in probes[project] if row["project_id"] == project),
+                                                    probes[project][0]) for project in specific],
+                        "scope_issue": {"reason": "evidence_conflict", "candidate_project_ids": specific}}
+        locked = (specific or targets) if decision.action != "insufficient" else []
+        return {"projects": locked, "history": self._scope_history(state, locked), "retrieval": records}
+
+    def _review_changes(self, state):
+        evidence = {item["id"]: item for item in state["evidence"]}
+        selected, superseded = self._resolve_changes(evidence.values(), evidence, [])
+        pending = {item["id"] for item in selected if item.get("change_evidence", {}).get("kind") in PENDING_KINDS}
+        relevant = set()
+        if pending:
+            with measure("auth"), self.store.database.connect() as connection:
+                if not self.retriever.evidence_visible(connection, state["actor"], state["projects"], selected,
+                                                      snapshot=state["snapshot"]):
+                    raise StoreError(404, "not_found")
+            try:
+                raw = self._complete(state, "assess_changes", {
+                    "question": state["question"], "intent": state["intent"], "pending_ids": sorted(pending),
+                    "evidence": [item for item in selected if item.get("change_evidence")],
+                })
+                assessed = ChangeAssessment.model_validate(raw)
+                selected, resolved = self._resolve_changes(selected, evidence, assessed.resolutions)
+                superseded |= resolved
+                relevant = pending.intersection(assessed.relevant_pending_ids)
+            except (ValidationError, ModelRequestError):
+                logger.warning("change_assessment_unavailable")
+        selected = [item for item in selected if item["source_id"] not in superseded
+                    and (item["id"] not in pending or item["id"] in relevant)]
+        question = state["question"]
+        # Both authority types remain searchable. Use the question to limit only the
+        # final context when it asks for one authority and that authority is available.
+        if (state["intent"] == "formal_rule" and PUBLISHED_RULE_QUESTION.search(question)
+                and not EVENT_AUTHORITY_QUESTION.search(question)
+                and any(item["knowledge_version_id"] for item in selected)):
+            selected = [item for item in selected if "change_evidence" not in item]
+        elif (state["intent"] == "decision" and DECISION_QUESTION.search(question)
+                and not RULE_AUTHORITY_QUESTION.search(question)):
+            resolved_projects = {item["project_id"] for item in selected
+                                 if item.get("change_evidence", {}).get("kind") in RESOLVING_KINDS
+                                 and item["change_evidence"]["owner_verified"]}
+            if set(state["projects"]) <= resolved_projects:
+                selected = [item for item in selected if not item["knowledge_version_id"]]
+        conflicts = [item["id"] for item in selected if item["id"] in relevant
+                     and item["change_evidence"]["kind"] == "suspected_rule_change"]
+        return {"evidence": selected, "pending_ids": conflicts,
+                "history": self._scope_history(state, state["projects"], exclude=superseded),
+                "required_status": "pending_confirmation" if conflicts and state["intent"] != "discussion" else None}
 
     def _respond(self, state):
         mode = state["mode"]
         issue = state["scope_issue"]
         candidates = set(issue["candidate_project_ids"]) if issue else set()
         evidence = state["evidence"]
-        required = None
+        required = state.get("required_status")
         history = state["history"]
         if issue:
             required = "clarify"
@@ -303,7 +589,7 @@ class AnswerService:
             required = "insufficient_evidence"
 
         history_refs = [item for turn in history for item in turn["context_refs"]]
-        refs = evidence + history_refs
+        refs = evidence + state.get("clarification_refs", []) + history_refs
         with measure("auth"), self.store.database.connect() as connection:
             self._require_projects(connection, state["actor"], (*state["selected"], *candidates))
             if refs and not self.retriever.evidence_visible(
@@ -313,33 +599,65 @@ class AnswerService:
 
         payload = {
             "question": state["question"], "history": self._model_history(history),
-            "projects": [item for item in state["catalog"] if item["id"] in state["projects"]],
+            "projects": [({"name": item["name"]} if issue else item)
+                         for item in state["catalog"] if item["id"] in state["projects"]],
             "server_time": iso_time(state["now"]), "knowledge_at": iso_time(state["snapshot"][1]),
         }
         if mode != "direct":
             rule_status = ("scheduled_for_requested_time" if state["snapshot"][1] > state["now"]
                            else "effective_at_requested_time")
-            model_evidence = [
-                {**item, "rule_effective_status": rule_status} if item["knowledge_version_id"] else item.copy()
-                for item in evidence
-            ]
+            model_evidence = []
+            for item in evidence:
+                visible = {key: value for key, value in item.items()
+                           if key not in {"linked_evidence_ids", "resolution_ids"}}
+                if item["knowledge_version_id"]:
+                    visible["rule_effective_status"] = rule_status
+                model_evidence.append(visible)
             payload.update(
                 evidence=model_evidence, required_status=required,
                 server_time_cst=_cst_time(state["now"]), knowledge_at_cst=_cst_time(state["snapshot"][1]),
                 scope_issue={"reason": issue["reason"]} if issue else None,
                 selected_projects=[{"name": item["name"]} for item in state["catalog"]
-                                   if item["id"] in state["selected"]],
+                                   if item["id"] in (state["projects"] if state["search_first"] else state["selected"])],
                 candidate_projects=[{"name": item["name"]} for item in state["catalog"]
                                     if item["id"] in candidates],
             )
+            if state["search_first"]:
+                intent = state["intent"]
+                primary = []
+                if intent == "formal_rule":
+                    primary = [item["id"] for item in evidence if item["knowledge_version_id"]]
+                elif intent == "decision":
+                    primary = [item["id"] for item in evidence
+                               if item.get("change_evidence", {}).get("kind") == "owner_decision"
+                               and item["change_evidence"]["owner_verified"]]
+                payload.update(intent=intent, evidence_first=True, primary_evidence_ids=primary,
+                               pending_ids=state.get("pending_ids", []))
         task = "direct" if mode == "direct" else "respond"
         try:
             draft = Draft.model_validate(self._complete(state, task, payload))
-        except ModelRequestError as error:
-            return {"failure": error, "history": history}
-        except ValidationError as error:
-            _warn_validation(task, Draft, error)
-            raise StoreError(502, "invalid_model_output") from None
+        except (ModelRequestError, ValidationError) as error:
+            if not issue or issue["reason"] != "evidence_conflict":
+                if isinstance(error, ModelRequestError):
+                    return {"failure": error, "history": history}
+                _warn_validation(task, Draft, error)
+                raise StoreError(502, "invalid_model_output") from None
+            draft = None
+        if issue and issue["reason"] == "evidence_conflict" and (
+            draft is None or draft.status != "clarify" or not draft.answer.strip() or draft.citation_ids
+        ):
+            names = "、".join(project["name"] for project in payload["candidate_projects"])
+            draft = Draft(status="clarify", answer=f"这个问题涉及多个可能的项目。请确认你问的是哪一个：{names}？",
+                          citation_ids=[])
+        if state["search_first"] and required == "insufficient_evidence" and draft.status != required:
+            draft = Draft(status=required, answer="现有资料不足以确定答案。", citation_ids=[],
+                          followup_query=draft.followup_query)
+        if state["search_first"] and draft.status == "clarify" and required is None:
+            draft = Draft(status="insufficient_evidence", answer="现有资料不足以确定答案。", citation_ids=[])
+        if state["search_first"] and required is None and (
+            draft.status == "pending_confirmation" or (draft.status == "answered" and draft.core_answer_supported is False)
+        ):
+            draft = draft.model_copy(update={"status": "insufficient_evidence"})
         known = {item["id"] for item in evidence}
         reason = None
         if not draft.answer.strip():
@@ -348,7 +666,8 @@ class AnswerService:
             reason = "citation"
         elif required and draft.status != required:
             reason = "status_mismatch"
-        elif mode != "direct" and draft.status == "answered" and not draft.citation_ids:
+        elif (mode != "direct" and (draft.status == "answered" or required == "pending_confirmation")
+              and not draft.citation_ids):
             reason = "citation"
         if reason:
             logger.warning("invalid_model_output stage=%s reason=%s", task, reason)
@@ -364,6 +683,7 @@ class AnswerService:
         key = _query_key(query[:MAX_MODEL_QUERY_LENGTH])
         previous = _query_key(state["query"])
         if (not state["retried"] and not state["scope_issue"] and draft.status in {"insufficient_evidence", "answered"}
+                and (not state["search_first"] or state["projects"])
                 and key and previous not in (key, _query_key(query))):
             return "retry"
         return "end"
@@ -375,20 +695,20 @@ class AnswerService:
                 "retried": True, "retry_from_status": draft.status}
 
     def answer(self, actor, question, scope, *, conversation_id=None, mode="harness", request_id=None,
-               knowledge_at=None, snapshot_revision=None):
+               knowledge_at=None, snapshot_revision=None, search_first=False):
         started = request_started_at.get()
         if started is None:
             started = perf_counter()
         token = timings.set({}) if timings.get() is None else None
         try:
             return self._answer(actor, question, scope, conversation_id, mode, request_id,
-                                knowledge_at, snapshot_revision, started)
+                                knowledge_at, snapshot_revision, started, search_first)
         finally:
             if token is not None:
                 timings.reset(token)
 
     def _answer(self, actor, question, scope, conversation_id, mode, request_id,
-                knowledge_at, snapshot_revision, started):
+                knowledge_at, snapshot_revision, started, search_first):
         question = question.strip()
         if not question or len(question) > 4000:
             raise StoreError(422, "invalid_question")
@@ -396,8 +716,13 @@ class AnswerService:
             raise StoreError(422, "invalid_answer_mode")
         catalog = self.store.list_projects(actor)
         visible = {item["id"] for item in catalog}
-        selected = [SHARED_PROJECT] if scope["kind"] == "team_shared" else list(dict.fromkeys(scope["project_ids"]))
-        if scope["kind"] == "projects" and SHARED_PROJECT in selected:
+        if scope is None:
+            if not search_first:
+                raise StoreError(422, "scope_required")
+            selected = [item["id"] for item in catalog]
+        else:
+            selected = [SHARED_PROJECT] if scope["kind"] == "team_shared" else list(dict.fromkeys(scope["project_ids"]))
+        if not search_first and scope["kind"] == "projects" and SHARED_PROJECT in selected:
             raise StoreError(422, "invalid_scope")
         if not selected or any(project not in visible for project in selected):
             raise StoreError(404, "not_found")
@@ -411,8 +736,8 @@ class AnswerService:
         with self.store.database.connect() as connection:
             revision = self.store.database.revision(connection) if snapshot_revision is None else snapshot_revision
         snapshot = (revision, applies_at)
-        history = self._history(actor, conversation_id, selected, snapshot, requested_time=knowledge_at is not None
-                                ) if conversation_id else []
+        history = self._history(actor, conversation_id, selected, snapshot, requested_time=knowledge_at is not None,
+                                include_change_turns=search_first) if conversation_id else []
         conversation = conversation_id or uuid4().hex
         state: Turn = {
             "actor": actor, "mode": mode, "question": question, "catalog": catalog, "selected": selected,
@@ -420,6 +745,7 @@ class AnswerService:
             "evidence": [], "retrieval": [], "retried": False, "now": now,
             "snapshot": snapshot, "requested_time": knowledge_at is not None,
             "model_metrics": {"calls": 0, "usage": {}},
+            "search_first": search_first, "intent": "current", "required_status": None,
         }
 
         if mode == "harness":
@@ -436,10 +762,12 @@ class AnswerService:
         draft = None if failure else state["draft"]
         evidence = {item["id"]: item for item in state["evidence"]}
         fields = ("source_id", "project_id", "locator", "applicable_project_ids", "knowledge_version_id")
-        citations = [{"id": chunk, **{key: evidence[chunk][key] for key in fields}}
+        citations = [{"id": chunk, **{key: evidence[chunk][key] for key in fields},
+                      **({"change_evidence": evidence[chunk]["change_evidence"]}
+                         if "change_evidence" in evidence[chunk] else {})}
                      for chunk in dict.fromkeys(draft.citation_ids)] if draft else []
         refs = {item["id"]: {key: item[key] for key in ("id", "source_id", "applicable_project_ids")}
-                for item in evidence.values()}
+                for item in [*evidence.values(), *state.get("clarification_refs", [])]}
         for turn in state["history"]:
             refs.update({item["id"]: item for item in turn["context_refs"]})
         run_id = uuid4().hex
@@ -460,6 +788,8 @@ class AnswerService:
         }
         if state["retried"]:
             record["retry_from_status"] = state["retry_from_status"]
+        if search_first:
+            record.update(search_first=True, intent=state["intent"])
         if failure:
             record["failure"] = {"code": failure.code, "stage": failure.task, "attempts": failure.attempts,
                                  "retry_count": max(0, failure.attempts - 1)}
@@ -506,10 +836,13 @@ class AnswerService:
 
     def run(self, actor, run_id):
         with self.store.database.connect() as connection:
-            row = connection.execute("SELECT record FROM qa_runs WHERE id = ? AND actor_id = ?",
-                                     (run_id, actor["id"])).fetchone()
-            if row is None:
-                raise StoreError(404, "not_found")
-            record = json.loads(row["record"])
-            self._validate_record(connection, actor, record)
-            return record
+            return self._run(connection, actor, run_id)
+
+    def _run(self, connection, actor, run_id):
+        row = connection.execute("SELECT record FROM qa_runs WHERE id = ? AND actor_id = ?",
+                                 (run_id, actor["id"])).fetchone()
+        if row is None:
+            raise StoreError(404, "not_found")
+        record = json.loads(row["record"])
+        self._validate_record(connection, actor, record)
+        return record

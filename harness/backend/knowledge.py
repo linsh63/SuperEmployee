@@ -245,7 +245,7 @@ class ChangeService:
             raise StoreError(502, "invalid_model_output")
         return {"change_id": change_id, "model": self.qa.model.name, **advice.model_dump()}
 
-    def publish(self, actor, change_id, *, confirmed, effective_at, request_id):
+    def publish(self, actor, change_id, *, confirmed, effective_at, request_id, on_publish=None):
         if not confirmed:
             raise StoreError(422, "explicit_confirmation_required")
         with self.store.database.connect(write=True) as connection:
@@ -254,6 +254,8 @@ class ChangeService:
             if previous:
                 immediate = previous["effective_at"] == previous["published_at"]
                 if (immediate and effective_at is None) or effective_at == previous["effective_at"]:
+                    if on_publish is not None:
+                        on_publish(connection, change, new=False)
                     return self._release(previous)
                 raise StoreError(409, "already_published")
             latest = self._latest(connection, change["project_id"], change["rule_key"])
@@ -280,5 +282,7 @@ class ChangeService:
             """, (change_id, change["project_id"], change["rule_key"], change["source_id"], actor["id"],
                   request_id, revision, now, effective))
             published = self._publication(connection, change_id)
+            if on_publish is not None:
+                on_publish(connection, change, new=True)
         self.store.cache.invalidate()
         return self._release(published)

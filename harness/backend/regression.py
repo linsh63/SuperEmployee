@@ -18,12 +18,14 @@ class RegressionService:
             publication = self.changes._publication(connection, change_id)
             if not publication or not change["base_version_id"] or not change["feedback_id"]:
                 raise StoreError(409, "published_feedback_update_required")
-            identifier_for_regression = identifier()
-            connection.execute("""
-                INSERT INTO change_regressions(id, version_id, actor_id, request_id, enqueued_at, status)
-                VALUES (?, ?, ?, ?, ?, 'queued') ON CONFLICT(version_id) DO NOTHING
-            """, (identifier_for_regression, change_id, actor["id"], request_id, time()))
-            return self._status(connection, change_id)
+            return self._enqueue(connection, actor, change_id, request_id)
+
+    def _enqueue(self, connection, actor, change_id, request_id):
+        connection.execute("""
+            INSERT INTO change_regressions(id, version_id, actor_id, request_id, enqueued_at, status)
+            VALUES (?, ?, ?, ?, ?, 'queued') ON CONFLICT(version_id) DO NOTHING
+        """, (identifier(), change_id, actor["id"], request_id, time()))
+        return self._status(connection, change_id)
 
     def status(self, actor, change_id):
         with self.store.database.connect() as connection:
@@ -67,33 +69,45 @@ class RegressionService:
             change = self.changes._change(connection, requester, job["version_id"], owner=True)
             publication = self.changes._publication(connection, job["version_id"])
             base = self.changes._publication(connection, change["base_version_id"])
-            feedback = connection.execute("SELECT * FROM feedback WHERE id = ?", (change["feedback_id"],)).fetchone()
-            author = self.store.actor_by_id(connection, feedback["author_id"])
-        original = qa.run(author, feedback["run_id"])
+            linked = connection.execute("""
+                SELECT regression_question FROM matter_publications WHERE version_id = ?
+            """, (job["version_id"],)).fetchone()
+            author = requester
+            if linked is None:
+                feedback = connection.execute("SELECT * FROM feedback WHERE id = ?", (change["feedback_id"],)).fetchone()
+                author = self.store.actor_by_id(connection, feedback["author_id"])
         project = change["project_id"]
-        if original["projects"] != [project]:
-            raise StoreError(409, "regression_requires_single_scope")
+        if linked is None:
+            original = qa.run(author, feedback["run_id"])
+            if original["projects"] != [project]:
+                raise StoreError(409, "regression_requires_single_scope")
+            question = original["question"]
+        else:
+            question = linked["regression_question"]
+        base_source = base["source_id"] if base else None
         scope = {"kind": "team_shared"} if project == SHARED_PROJECT else {
             "kind": "projects", "project_ids": [project],
         }
         applies_at = datetime.fromisoformat(self.changes._release(publication)["effective_at"])
         phases = {}
         for phase, revision, expected, excluded in (
-            ("before", publication["revision"] - 1, base["source_id"], publication["source_id"]),
-            ("after", publication["revision"], publication["source_id"], base["source_id"]),
+            ("before", publication["revision"] - 1, base_source, publication["source_id"]),
+            ("after", publication["revision"], publication["source_id"], base_source),
         ):
-            answer = qa.answer(author, original["question"], scope, knowledge_at=applies_at,
+            answer = qa.answer(author, question, scope, knowledge_at=applies_at,
                                snapshot_revision=revision, request_id=job["request_id"])
             trace = qa.run(author, answer["run_id"])
             citations = {citation["source_id"] for citation in answer["citations"]}
             context = {item["source_id"] for item in trace["context_refs"]}
+            # An initial version only has a negative pre-release assertion.
+            expected_matches = (answer["status"] == "answered" and expected in citations) if expected else None
             phases[phase] = {
                 "run_id": answer["run_id"], "revision": revision, "status": answer["status"],
-                "expected_source_cited": expected in citations, "excluded_source_in_context": excluded in context,
+                "expected_source_cited": expected_matches, "excluded_source_in_context": excluded in context,
             }
         return {
             "model": qa.model.name, "knowledge_at": applies_at.isoformat(), "phases": phases,
-            "passed": all(phase["status"] == "answered" and phase["expected_source_cited"]
-                          and not phase["excluded_source_in_context"] for phase in phases.values()),
+            "passed": all(phase["expected_source_cited"] is not False and not phase["excluded_source_in_context"]
+                          for phase in phases.values()),
         }
 

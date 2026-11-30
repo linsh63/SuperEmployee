@@ -54,3 +54,46 @@ unset HARNESS_DISABLE_RERANK
 入口固定使用 v2 Dev 的四份指定样本，以文本提交综合文档，以保留原始记录 ID 的 JSON 提交两场会议及 90 条群消息。每次创建独立 SQLite 工作区，通过正式容器 API 入队并启动 `worker --qa-index`。Worker 完成之后再加载 Dev 金标。输出默认写入 `.local/mixed-ingestion-verification/v2-dev-real-eval.{md,json}`，每次运行的报告与 Worker 日志分别保存在当次目录。
 
 专项事实准确率的分母是已投影的专项事实记录，召回率的分母是全部专项事实记录。正确跨度按同一记录内的有效字符位置合并。共享事实单列，容器的候选范围沿用冻结输入。检索用原文片段分别探测正确项目和旁项目，区分索引范围错误和语义误投。耗时包含排队，慢路径按输入单位统计，调用数按逻辑批次统计。
+
+## Step 2B 四组正式对照
+
+使用前面的本地模型缓存和模型凭据。在仓库根目录运行：
+
+```bash
+"$m5_python" -B -m evaluation.m5_mixed \
+  --dataset .local/synthesis/corp-ops-v4-mixed-v2 --split dev \
+  --include-current --all --judge --timeout 60 \
+  --output .local/evaluation/m5-v2-dev-step2b
+```
+
+`--include-current` 纳入当前 Harness，同时沿用提交 `e8da362` 的三组旧基线。v2 Dev 共有 43 个问答、60 个写侧和 7 个投递检查点，四组共 440 条结果。加 `--plan` 可先检查数据和任务数。中断后用相同命令续跑，已落盘的检查点会复用。报告记录冻结集指纹、当前源码指纹及提示词版本。
+
+新版通过 `POST /containers`、生产 Worker 的处理服务、免勾选 `POST /qa/ask` 和收件箱回放。各事件链使用独立工作区。群聊只提交当时可见的原文前缀，前缀扩展后撤下旧投影。启用授权的 shared 归属候选，保留冻结资料的原始阅读名单，以冻结群聊阅读名单作为群受众。仅评分端读取金标。
+
+问答继续按最终生成上下文、引用、状态和独立裁判打分。检索候选和用于收敛项目的上下文另行报告。写侧分别统计分类与归属状态、当前阶段可完整验证的检查点及事项归并等能力缺口。三条群投递实测固定提示与站内交付，四条定时投递标记为未支持。
+
+## Step 2C 只复测当前 Harness
+
+沿用冻结的 v2 Dev 和 Step 2B 的问答判分。使用相同的 DeepSeek、独立裁判和本地模型缓存，在仓库根目录运行下列命令。
+
+```bash
+"$m5_python" -B -m evaluation.m5_mixed \
+  --dataset .local/synthesis/corp-ops-v4-mixed-v2 --split dev \
+  --current-only --all --judge --timeout 60 --judge-timeout 70 \
+  --output .local/evaluation/m5-v2-dev-step2c
+```
+
+`--current-only` 运行 43 个问答、60 个写侧和 7 个投递检查点。可追加 `--plan` 核对任务数。评测复用实际事项 Worker 的 SQLite 结果，按原文跨度核对归并、错并、拆散，以及实际记录的 `observe_change` 动作。群聊前缀扩展时保留相同原文、时间、项目和归属类型的已处理事件结果。四条定时投递继续标为未支持。
+
+复测输出使用独立目录。以相同命令重跑可复用已有的问答和已完成裁判，恢复失败的评判。单次运行也会在主回放完成后补试一次暂时不可用或输出仍无效的裁判。只有所有裁判调用正常结束时报告才会标为 `completed`。
+
+## Step 2D 两阶段检索与事项归并复测
+
+沿用 Step 2C 的 Dev 冻结集、底模、裁判和缓存配置。问答严格判分继续检查最后的生成上下文、引用、状态和独立裁判。回放将项目探测、锁定后的检索候选、生成上下文和引用分别记录，便于定位阶段性差异。
+
+```bash
+"$m5_python" -B -m evaluation.m5_mixed \
+  --dataset .local/synthesis/corp-ops-v4-mixed-v2 --split dev \
+  --current-only --all --judge --timeout 60 --judge-timeout 70 \
+  --output .local/evaluation/m5-v2-dev-step2d
+```

@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="description" content="Team Pulse 多项目协作工作台">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'">
+  <title>Team Pulse · 协作工作台</title>
+  <link rel="stylesheet" href="workbench.css">
+  <script src="workbench.js" type="module"></script>
+</head>
+<body>
+  <section id="login-screen" class="login-screen">
+    <div class="login-card">
+      <div class="brand"><span class="brand-mark" aria-hidden="true">∿</span>Team Pulse</div>
+      <h1>团队工作台</h1>
+      <form id="login">
+        <label>邮箱<input name="email" type="email" autocomplete="username" required></label>
+        <label>密码<input name="password" type="password" minlength="8" autocomplete="current-password" required></label>
+        <button class="primary">登录</button>
+        <p id="login-error" class="error" role="alert"></p>
+      </form>
+    </div>
+  </section>
+
+  <div id="app" class="app" hidden>
+    <header class="topbar">
+      <div class="brand"><span class="brand-mark" aria-hidden="true">∿</span>Team Pulse</div>
+      <div class="account"><span id="identity"></span><button id="logout" class="soft" type="button">退出</button></div>
+    </header>
+    <main class="workspace">
+      <aside class="sidebar">
+        <nav aria-label="工作台">
+          <button data-view="group" aria-pressed="true">协同群聊</button>
+          <button data-view="ask" aria-pressed="false">个人问答</button>
+          <button data-view="inbox" aria-pressed="false">收件箱</button>
+        </nav>
+        <div class="sidebar-section"><h2>协同群</h2><div id="rooms"></div></div>
+        <div class="sidebar-section project-section"><h2>项目</h2><div id="projects"></div></div>
+      </aside>
+      <section class="main-panel">
+        <header class="pane-header">
+          <div><h1 id="view-title">协同群聊</h1><p id="view-subtitle"></p></div>
+          <button id="open-upload" type="button" class="primary">导入资料</button>
+        </header>
+        <p id="notice" class="notice" role="status" hidden></p>
+        <section id="group-view" class="view">
+          <div id="group-history" class="feed" aria-label="群消息"></div>
+          <form id="group-compose" class="composer">
+            <label class="sr-only" for="message-text">群消息</label>
+            <textarea id="message-text" name="text" rows="2" placeholder="发消息，或在群里问 Bot…" maxlength="4000" required></textarea>
+            <div class="actions"><button type="submit" value="question" class="soft">问 Bot</button><button type="submit" value="message" class="primary">发送消息</button></div>
+          </form>
+        </section>
+        <section id="ask-view" class="view" hidden>
+          <div id="answers" class="feed" aria-label="个人问答记录"></div>
+          <form id="ask-compose" class="composer">
+            <label class="sr-only" for="question-text">问题</label>
+            <textarea id="question-text" name="question" rows="2" maxlength="4000" placeholder="输入项目、规则或需要核对的事项…" required></textarea>
+            <div class="actions"><button type="submit" class="primary">发送问题</button></div>
+          </form>
+        </section>
+        <section id="inbox-view" class="view" hidden><div id="inbox-items" class="feed"></div></section>
+      </section>
+      <aside class="activity" aria-label="事项和变更">
+        <header class="pane-header"><div><h2>事项跟进</h2><p id="project-label"></p></div><button id="refresh" class="soft" type="button">刷新</button></header>
+        <div id="matters" class="activity-body"></div>
+      </aside>
+    </main>
+  </div>
+
+  <dialog id="upload-modal">
+    <form id="upload-form">
+      <div class="dialog-heading"><h2>导入资料</h2><button type="button" data-close class="soft">关闭</button></div>
+      <label>资料类型<select name="kind"><option value="meeting">会议纪要</option><option value="document">综合文档</option></select></label>
+      <label>上传文件<input name="file" type="file" accept=".md,.markdown,.txt,.json"></label>
+      <label>或粘贴文本<textarea name="content" rows="5" maxlength="200000"></textarea></label>
+      <fieldset id="upload-projects"><legend>涉及项目</legend></fieldset>
+      <fieldset id="upload-readers"><legend>可读成员</legend></fieldset>
+      <p id="upload-error" class="error" role="alert"></p>
+      <button type="submit" class="primary">提交给 Bot 处理</button>
+    </form>
+  </dialog>
+  <dialog id="detail-modal">
+    <div class="dialog-heading"><h2 id="detail-title"></h2><button type="button" data-close class="soft">关闭</button></div>
+    <div id="detail-body"></div>
+  </dialog>
+</body>
+</html>

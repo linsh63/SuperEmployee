@@ -11,10 +11,13 @@ from fastapi import APIRouter, Depends, FastAPI, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from fastapi.staticfiles import StaticFiles
 from pydantic import AwareDatetime, BaseModel, ConfigDict, EmailStr, Field, SecretStr, StrictBool
 
+from .group_answers import GroupAnswers
 from .inbox import InboxService
 from .knowledge import ChangeService
+from .matters import MatterService
 from .regression import RegressionService
 from .runtime import measure, request_started_at, timings
 from .store import BackendStore, StoreError
@@ -56,6 +59,13 @@ ContainerId = Annotated[str, Field(min_length=1, max_length=256)]
 ProjectAliases = Annotated[list[Annotated[str, Field(min_length=1, max_length=100)]], Field(max_length=20)]
 
 
+class RecordProvenance(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    author_id: ContainerId
+    occurred_at: AwareDatetime
+
+
 class ContainerInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -65,6 +75,9 @@ class ContainerInput(BaseModel):
     project_ids: list[ContainerId] = Field(default_factory=list, max_length=100)
     reader_ids: list[ContainerId] = Field(default_factory=list, max_length=100)
     aliases: dict[ContainerId, ProjectAliases] = Field(default_factory=dict, max_length=100)
+    record_provenance: dict[Annotated[str, Field(min_length=1, max_length=256)], RecordProvenance] = Field(
+        default_factory=dict, max_length=1200,
+    )
 
 
 class ConfirmAssignmentInput(BaseModel):
@@ -92,6 +105,27 @@ class QuestionInput(BaseModel):
     knowledge_at: AwareDatetime | None = None
 
 
+class AskInput(QuestionInput):
+    model_config = ConfigDict(extra="forbid")
+
+    scope_project_ids: Annotated[list[ContainerId], Field(min_length=1, max_length=100)] | None = None
+    container_id: ContainerId | None = None
+
+
+class AudienceInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    member_ids: list[ContainerId] = Field(max_length=1000)
+    complete: StrictBool = False
+
+
+class GroupMessageInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    event_id: str = Field(min_length=1, max_length=120, pattern=r"^[a-zA-Z0-9._:-]+$")
+    text: str = Field(min_length=1, max_length=4000)
+
+
 class FeedbackInput(BaseModel):
     run_id: str
     project_id: str
@@ -108,14 +142,23 @@ class ChangeInput(BaseModel):
     allow_project_override: StrictBool | None = None
 
 
-class PublishInput(BaseModel):
-    confirmed: StrictBool
-    effective_at: AwareDatetime | None = None
-
-
 class TaskGroupInput(BaseModel):
     name: str = Field(min_length=1, max_length=120)
     assignee_ids: list[str] = Field(min_length=1, max_length=100)
+
+
+class PublishFollowupInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    matter_id: ContainerId
+    regression_question: str = Field(min_length=1, max_length=4000)
+    groups: list[TaskGroupInput] = Field(min_length=1, max_length=20)
+
+
+class PublishInput(BaseModel):
+    confirmed: StrictBool
+    effective_at: AwareDatetime | None = None
+    followup: PublishFollowupInput | None = None
 
 
 class DispatchInput(BaseModel):
@@ -151,11 +194,15 @@ def create_app(data_dir: Path, *, rate_limit=60, qa_model=None, embedder=None, k
     regressions = RegressionService(changes)
     tasks = TaskService(changes)
     inbox = InboxService(changes)
-    mixed = MixedIngestion(store, qa.model)
+    mixed = MixedIngestion(store, qa.model, knowledge_clock=knowledge_clock)
+    group_answers = GroupAnswers(mixed, qa, inbox)
+    matters = MatterService(store, qa.model, inbox=inbox)
     app = FastAPI(title="Team Knowledge Harness")
     app.state.store = store
     app.state.qa = qa
     app.state.inbox = inbox
+    app.state.mixed = mixed
+    app.state.matters = matters
     api = APIRouter(prefix="/api/v1")
 
     @app.middleware("http")
@@ -246,6 +293,10 @@ def create_app(data_dir: Path, *, rate_limit=60, qa_model=None, embedder=None, k
     def create_project(body: ProjectInput, actor: Actor):
         return store.create_project(actor, body.name)
 
+    @api.get("/projects/{project_id}/members")
+    def project_members(project_id: str, actor: Actor):
+        return store.project_members(actor, project_id)
+
     @api.put("/projects/{project_id}/members/{user_id}")
     def grant(project_id: str, user_id: str, body: MembershipInput, actor: Actor):
         store.set_membership(actor, project_id, user_id, body.role)
@@ -270,7 +321,8 @@ def create_app(data_dir: Path, *, rate_limit=60, qa_model=None, embedder=None, k
     def ingest_container(body: ContainerInput, request: Request, actor: Actor):
         return mixed.submit(actor, filename_value=body.filename, kind=body.kind, content=body.content,
                             project_ids=body.project_ids, reader_ids=body.reader_ids, aliases=body.aliases,
-                            request_id=request.state.request_id)
+                            request_id=request.state.request_id,
+                            record_provenance={key: entry.model_dump() for key, entry in body.record_provenance.items()})
 
     @api.get("/containers/{container_id}")
     def container_status(container_id: str, actor: Actor):
@@ -280,6 +332,32 @@ def create_app(data_dir: Path, *, rate_limit=60, qa_model=None, embedder=None, k
     def container_raw(container_id: str, actor: Actor):
         return FileResponse(mixed.raw(actor, container_id), media_type="text/plain",
                             headers={"X-Content-Type-Options": "nosniff", "Cache-Control": "private, no-store"})
+
+    @api.get("/rooms")
+    def rooms(actor: Actor):
+        return group_answers.rooms(actor)
+
+    @api.get("/containers/{container_id}/messages")
+    def group_messages(container_id: str, actor: Actor,
+                       limit: Annotated[int, Query(ge=1, le=100)] = 30,
+                       before: Annotated[int | None, Query(ge=1, le=9223372036854775807)] = None):
+        return group_answers.messages(actor, container_id, before=before, limit=limit)
+
+    @api.put("/containers/{container_id}/audience")
+    def set_group_audience(container_id: str, body: AudienceInput, actor: Actor):
+        return group_answers.set_audience(actor, container_id, body.member_ids, body.complete)
+
+    @api.post("/containers/{container_id}/messages", status_code=202)
+    def post_group_message(container_id: str, body: GroupMessageInput, request: Request, actor: Actor):
+        return group_answers.post_message(actor, container_id, body.event_id, body.text, request.state.request_id)
+
+    @api.get("/projects/{project_id}/matters")
+    def project_matters(project_id: str, actor: Actor):
+        return matters.list(actor, project_id)
+
+    @api.get("/matters/{matter_id}")
+    def matter_detail(matter_id: str, actor: Actor):
+        return matters.detail(actor, matter_id)
 
     @api.post("/containers/{container_id}/segments/{segment_id}/assignment", status_code=202)
     def confirm_assignment(container_id: str, segment_id: str, body: ConfirmAssignmentInput,
@@ -321,6 +399,26 @@ def create_app(data_dir: Path, *, rate_limit=60, qa_model=None, embedder=None, k
                          conversation_id=body.conversation_id, request_id=request.state.request_id,
                          knowledge_at=body.knowledge_at)
 
+    @api.post("/qa/ask")
+    def ask(body: AskInput, request: Request, actor: Actor):
+        if body.scope is not None and body.scope_project_ids is not None:
+            raise StoreError(422, "invalid_scope")
+        projects = body.scope_project_ids
+        if body.scope is not None:
+            projects = ["shared"] if isinstance(body.scope, SharedScope) else body.scope.project_ids
+        if body.container_id:
+            scope = group_answers.scope(actor, body.container_id, projects)
+        else:
+            scope = {"kind": "projects", "project_ids": projects} if projects is not None else None
+        try:
+            result = qa.answer(actor, body.question, scope, conversation_id=body.conversation_id,
+                               request_id=request.state.request_id, knowledge_at=body.knowledge_at, search_first=True)
+        except ModelRequestError as error:
+            if body.container_id:
+                raise StoreError(error.status, error.code) from None
+            raise
+        return group_answers.reply(actor, body.container_id, result) if body.container_id else result
+
     @api.get("/runs/{run_id}")
     def run(run_id: str, actor: Actor):
         return qa.run(actor, run_id)
@@ -351,8 +449,15 @@ def create_app(data_dir: Path, *, rate_limit=60, qa_model=None, embedder=None, k
 
     @api.post("/changes/{change_id}/publish")
     def publish(change_id: str, body: PublishInput, request: Request, actor: Actor):
-        return changes.publish(actor, change_id, confirmed=body.confirmed, request_id=request.state.request_id,
-                               effective_at=body.effective_at.timestamp() if body.effective_at else None)
+        request_id = request.state.request_id
+
+        def on_publish(connection, change, *, new):
+            matters.on_publish(connection, actor, change, body.followup.model_dump(), request_id, new=new,
+                               regressions=regressions, tasks=tasks)
+
+        return changes.publish(actor, change_id, confirmed=body.confirmed, request_id=request_id,
+                               effective_at=body.effective_at.timestamp() if body.effective_at else None,
+                               on_publish=on_publish if body.followup is not None else None)
 
     @api.post("/changes/{change_id}/regressions", status_code=202)
     def enqueue_regression(change_id: str, request: Request, actor: Actor):
@@ -419,4 +524,6 @@ def create_app(data_dir: Path, *, rate_limit=60, qa_model=None, embedder=None, k
         return result
 
     app.include_router(api)
+    app.mount("/workbench", StaticFiles(directory=Path(__file__).resolve().parent / "workbench", html=True),
+              name="workbench")
     return app

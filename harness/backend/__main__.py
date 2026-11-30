@@ -17,9 +17,36 @@ from harness.qa.service import AnswerService
 from .api import Credentials, create_app
 from .inbox import InboxService
 from .knowledge import ChangeService
+from .matters import MatterService
 from .regression import RegressionService
 from .store import BackendStore, StoreError
 from .tasks import TaskService
+
+
+class BackgroundWorker:
+    def __init__(self, store, qa):
+        self.store, self.qa = store, qa
+        changes = ChangeService(store, qa)
+        self.tasks = TaskService(changes)
+        self.inbox = InboxService(changes)
+        if qa is not None:
+            self.regressions = RegressionService(changes)
+            self.mixed = MixedIngestion(store, qa.model)
+            self.matters = MatterService(store, qa.model, inbox=self.inbox)
+
+    def process_next(self):
+        imported = self.store.process_next()
+        dispatched = self.tasks.process_next()
+        delivered = self.inbox.process_next()
+        work = imported or dispatched or delivered
+        if self.qa is not None:
+            indexed = self.qa.retriever.index_next()
+            attributed = self.mixed.process_next()
+            linked = self.matters.process_next() if self.qa.model is not None else False
+            work = work or indexed or attributed or linked
+            if not work and self.qa.model is not None:
+                work = self.regressions.process_next(self.qa)
+        return work
 
 
 def main():
@@ -75,11 +102,7 @@ def main():
         return
 
     qa = AnswerService(store, configured_model(), LocalBGE(options.data_dir / "models")) if options.qa_index else None
-    changes = ChangeService(store, qa)
-    regressions = RegressionService(changes) if qa is not None else None
-    mixed = MixedIngestion(store, qa.model) if qa is not None else None
-    tasks = TaskService(changes)
-    inbox = InboxService(changes)
+    worker = BackgroundWorker(store, qa)
     if options.retry_embeddings:
         if qa is None:
             parser.error("--retry-embeddings requires --qa-index")
@@ -87,16 +110,7 @@ def main():
 
     while True:
         try:
-            work = store.process_next()
-            dispatched = tasks.process_next()
-            delivered = inbox.process_next()
-            work = work or dispatched or delivered
-            if qa is not None:
-                indexed = qa.retriever.index_next()
-                attributed = mixed.process_next()
-                work = work or indexed or attributed
-                if not work and qa.model is not None:
-                    work = regressions.process_next(qa)
+            work = worker.process_next()
         except sqlite3.OperationalError as error:
             code = getattr(error, "sqlite_errorcode", 0) & 0xFF
             if code not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):

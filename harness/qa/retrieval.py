@@ -18,7 +18,7 @@ except ImportError:  # pragma: no cover - optional pure-stdlib fallback
 from harness.backend.knowledge import active_version, shared_override_filter, version_filter
 from harness.backend.runtime import measure
 from harness.backend.store import SHARED_PROJECT, StoreError
-from harness.ingestion.schema import PROJECTION_ACCESS
+from harness.ingestion.schema import CHANGE_EVIDENCE, PROJECTION_ACCESS
 from .chunking import chunk_document
 from .providers import EmbeddingUnavailable, LocalBGE, LocalReranker
 
@@ -92,7 +92,8 @@ def _select_evidence(ranked, scores, limit):
     return [item for item in ranked if item["id"] in by_id]
 
 
-def scope_filter(roles, projects, snapshot=None, *, inherit_unassigned_shared=False, actor_id=None):
+def scope_filter(roles, projects, snapshot=None, *, inherit_unassigned_shared=False, actor_id=None,
+                 channel="knowledge"):
     if not projects or any(project not in roles for project in projects):
         raise StoreError(404, "not_found")
 
@@ -125,11 +126,27 @@ def scope_filter(roles, projects, snapshot=None, *, inherit_unassigned_shared=Fa
         versions, version_args = version_filter(snapshot)
         scope = f"{scope} AND {versions}"
         args.extend(version_args)
+    if channel == "knowledge":
+        scope += f" AND NOT {CHANGE_EVIDENCE}"
+    elif channel in {"changes", "decisions", "pending_changes", "discussion"}:
+        criteria = {
+            "changes": "1",  # Compatibility with explicitly requested change-only searches.
+            "decisions": "e.kind IN ('owner_decision', 'cancellation') AND e.owner_verified = 1",
+            "pending_changes": "e.kind IN ('proposal', 'suspected_rule_change')",
+            "discussion": "e.kind IN ('reported_decision', 'schedule_change') OR "
+                          "(e.kind = 'cancellation' AND e.owner_verified = 0)",
+        }[channel]
+        scope += f" AND EXISTS (SELECT 1 FROM segment_change_evidence AS e WHERE e.source_id = s.id AND ({criteria}))"
+    if snapshot and channel != "knowledge":
+        scope += """ AND NOT EXISTS (
+            SELECT 1 FROM segment_change_evidence AS x WHERE x.source_id = s.id AND x.occurred_at > ?
+        )"""
+        args.append(snapshot[1])
     return f"{scope} AND {PROJECTION_ACCESS}", [*args, actor_id]
 
 
-def _indexed_scope(roles, projects, snapshot, actor_id):
-    scope, args = scope_filter(roles, projects, snapshot, actor_id=actor_id)
+def _indexed_scope(roles, projects, snapshot, actor_id, channel):
+    scope, args = scope_filter(roles, projects, snapshot, actor_id=actor_id, channel=channel)
     if snapshot is not None:
         scope += """ AND EXISTS (SELECT 1 FROM qa_index_availability AS a
                                  WHERE a.source_id = s.id AND a.revision <= ?)"""
@@ -305,17 +322,19 @@ class SQLiteRetriever:
         return scores
 
     @staticmethod
-    def _evidence(connection, shortlist, roles, projects, snapshot, actor_id):
+    def _evidence(connection, shortlist, roles, projects, snapshot, actor_id, channel):
         if not shortlist:
             return []
         active, active_args = active_version("p", snapshot)
         placeholders = ", ".join("?" for _ in shortlist)
         rows = connection.execute(f"""
-            SELECT c.id, c.source_id, c.ordinal, c.body, s.project_id, s.name, p.version_id, g.origin
+            SELECT c.id, c.source_id, c.ordinal, c.body, s.project_id, s.name, p.version_id, g.origin,
+                   e.kind AS change_kind, e.occurred_at, e.owner_verified
             FROM qa_chunks AS c JOIN sources AS s ON s.id = c.source_id
             LEFT JOIN knowledge_publications AS p ON p.source_id = s.id AND {active}
             LEFT JOIN source_projections AS xp ON xp.source_id = s.id
             LEFT JOIN segments AS g ON g.id = xp.segment_id
+            LEFT JOIN segment_change_evidence AS e ON e.source_id = s.id
             WHERE c.id IN ({placeholders})
         """, (*active_args, *shortlist)).fetchall()
         by_id = {row["id"]: row for row in rows}
@@ -330,7 +349,7 @@ class SQLiteRetriever:
                 if project == SHARED_PROJECT:
                     applicable = []
                     for candidate in projects:
-                        scope, args = scope_filter(roles, [candidate], snapshot, actor_id=actor_id)
+                        scope, args = scope_filter(roles, [candidate], snapshot, actor_id=actor_id, channel=channel)
                         if connection.execute(f"SELECT 1 FROM sources AS s WHERE s.id = ? AND {scope}",
                                               (source, *args)).fetchone():
                             applicable.append(candidate)
@@ -343,11 +362,15 @@ class SQLiteRetriever:
                 else:
                     locator = (f"原文记录 {origin['record_id']} 字符 "
                                f"{origin['record_text_start']}–{origin['record_text_end']} · {locator}")
-            evidence.append({
+            entry = {
                 "id": row["id"], "source_id": source, "name": row["name"],
                 "project_id": project, "text": row["body"], "locator": locator,
                 "applicable_project_ids": applicability[source], "knowledge_version_id": row["version_id"],
-            })
+            }
+            if row["change_kind"]:
+                entry["change_evidence"] = {"kind": row["change_kind"], "occurred_at": row["occurred_at"],
+                                            "owner_verified": bool(row["owner_verified"])}
+            evidence.append(entry)
         return evidence
 
     def _rerank(self, query, candidates, scores):
@@ -368,9 +391,7 @@ class SQLiteRetriever:
                     for item, logit in zip(candidates, logits)}
         return sorted(candidates, key=lambda item: (-combined[item["id"]], item["id"])), combined, True
 
-    def search(self, actor, projects, query, limit=8, *, snapshot=None):
-        pool = max(32, limit * 5)
-        rerank_pool = max(24, limit * 3)
+    def prepare_query(self, query):
         with measure("fts"):
             terms, identifiers = self._query_terms(query)
         query_vector = None
@@ -384,11 +405,19 @@ class SQLiteRetriever:
                 degraded_reason = "embedding_encoding_failed"
         except EmbeddingUnavailable:
             degraded_reason = "embedding_unavailable"
+        return terms, identifiers, query_vector, degraded_reason
 
+    def search(self, actor, projects, query, limit=8, *, snapshot=None, channel="knowledge",
+               prepared=None, probe=False):
+        pool = max(12, limit * 3) if probe else max(32, limit * 5)
+        rerank_pool = limit if probe else max(24, limit * 3)
+        terms, identifiers, query_vector, degraded_reason = (
+            self.prepare_query(query) if prepared is None else prepared
+        )
         with self.store.database.connect() as connection:
             roles = self.store._project_roles(connection, actor)
             snapshot = snapshot or (self.store.database.revision(connection), time())
-            scope, args = _indexed_scope(roles, projects, snapshot, actor["id"])
+            scope, args = _indexed_scope(roles, projects, snapshot, actor["id"], channel)
             with measure("fts"):
                 lexical_rows, features = self._lexical(connection, scope, args, terms, identifiers, pool)
             lexical = [row["id"] for row in lexical_rows]
@@ -402,22 +431,98 @@ class SQLiteRetriever:
 
             scores = self._candidate_scores(lexical, dense, features, bool(identifiers))
             shortlist = sorted(scores, key=lambda item: (-scores[item], item))[:rerank_pool]
-            candidates = self._evidence(connection, shortlist, roles, projects, snapshot, actor["id"])
+            candidates = self._evidence(connection, shortlist, roles, projects, snapshot, actor["id"], channel)
 
+        if probe:
+            return candidates, {
+                "project_ids": projects, "lexical_ids": lexical, "vector_ids": dense,
+                "evidence_ids": [item["id"] for item in candidates], "degraded": degraded_reason is not None,
+                "degraded_reason": degraded_reason, "reranked": False, "stage": "probe",
+            }
         candidates, scores, reranked = self._rerank(query, candidates, scores)
         evidence = _select_evidence(candidates, scores, limit) if limit > 0 else []
+        if channel in {"changes", "decisions", "discussion"} and evidence:
+            evidence = self._linked_evidence(actor, projects, snapshot, evidence)
+        elif channel == "pending_changes" and evidence:
+            evidence = self._matter_resolutions(actor, projects, snapshot, evidence)
         return evidence, {
             "project_ids": projects, "lexical_ids": lexical, "vector_ids": dense,
             "evidence_ids": [item["id"] for item in evidence], "degraded": degraded_reason is not None,
             "degraded_reason": degraded_reason, "reranked": reranked,
         }
 
+    def _matter_resolutions(self, actor, projects, snapshot, evidence):
+        by_source = defaultdict(list)
+        for item in evidence:
+            by_source[item["source_id"]].append(item)
+        placeholders = ", ".join("?" for _ in by_source)
+        with self.store.database.connect() as connection:
+            roles = self.store._project_roles(connection, actor)
+            scope, args = _indexed_scope(roles, projects, snapshot, actor["id"], "decisions")
+            links = connection.execute(f"""
+                WITH ranked AS (
+                    SELECT pending.source_id, c.id, ROW_NUMBER() OVER (
+                        PARTITION BY pending.source_id
+                        ORDER BY decision.occurred_at DESC, decision.kind = 'cancellation' DESC, c.ordinal
+                    ) AS rank
+                    FROM matter_events AS pending
+                    JOIN segment_change_evidence AS event ON event.source_id = pending.source_id
+                    JOIN matter_events AS resolved ON resolved.matter_id = pending.matter_id AND resolved.status = 'linked'
+                    JOIN segment_change_evidence AS decision ON decision.source_id = resolved.source_id
+                    JOIN sources AS s ON s.id = resolved.source_id
+                    JOIN sources AS p ON p.id = pending.source_id AND p.project_id = s.project_id
+                    JOIN qa_chunks AS c ON c.source_id = s.id
+                    WHERE pending.source_id IN ({placeholders}) AND pending.status = 'linked'
+                        AND decision.occurred_at >= event.occurred_at AND s.status = 'ready' AND {scope}
+                )
+                SELECT source_id, id FROM ranked WHERE rank <= 3 ORDER BY source_id, rank
+            """, (*by_source, *args)).fetchall()
+            related = self._evidence(connection, list(dict.fromkeys(row["id"] for row in links)),
+                                     roles, projects, snapshot, actor["id"], "decisions")
+        for link in links:
+            for item in by_source[link["source_id"]]:
+                item.setdefault("resolution_ids", []).append(link["id"])
+        return [*evidence, *related]
+
+    def _linked_evidence(self, actor, projects, snapshot, evidence):
+        """Recover explicitly linked excerpts in the same scope and snapshot."""
+        by_source = defaultdict(list)
+        for item in evidence:
+            by_source[item["source_id"]].append(item)
+        placeholders = ", ".join("?" for _ in by_source)
+        with self.store.database.connect() as connection:
+            roles = self.store._project_roles(connection, actor)
+            scope, args = _indexed_scope(roles, projects, snapshot, actor["id"], "all")
+            links = connection.execute(f"""
+                SELECT xp.source_id AS parent_id, c.id FROM source_projections AS xp
+                JOIN segments AS g ON g.id = xp.segment_id
+                JOIN json_each(g.reference_origins) AS reference
+                JOIN segments AS linked ON linked.container_id = g.container_id AND linked.id != g.id
+                    AND json(linked.origin) = json(reference.value)
+                JOIN source_projections AS target ON target.segment_id = linked.id AND target.retired = 0
+                JOIN sources AS s ON s.id = target.source_id
+                JOIN sources AS parent ON parent.id = xp.source_id AND parent.project_id = s.project_id
+                JOIN qa_chunks AS c ON c.source_id = s.id
+                WHERE xp.source_id IN ({placeholders}) AND xp.retired = 0
+                    AND s.status = 'ready' AND {scope}
+                ORDER BY xp.source_id, linked.ordinal, c.ordinal LIMIT 12
+            """, (*by_source, *args)).fetchall()
+            linked = self._evidence(connection, list(dict.fromkeys(row["id"] for row in links)),
+                                    roles, projects, snapshot, actor["id"], "all")
+        for link in links:
+            for parent in by_source[link["parent_id"]]:
+                refs = parent.setdefault("linked_evidence_ids", [])
+                if link["id"] not in refs:
+                    refs.append(link["id"])
+        known = {item["id"] for item in evidence}
+        return [*evidence, *(item for item in linked if item["id"] not in known)]
+
     def evidence_visible(self, connection, actor, projects, evidence, *, snapshot=None):
         roles = self.store._project_roles(connection, actor)
         if not projects or any(project not in roles for project in projects):
             return False
-        combined = _indexed_scope(roles, projects, snapshot, actor["id"])
-        scopes = {project: _indexed_scope(roles, [project], snapshot, actor["id"])
+        combined = _indexed_scope(roles, projects, snapshot, actor["id"], "all")
+        scopes = {project: _indexed_scope(roles, [project], snapshot, actor["id"], "all")
                   for project in projects} if len(projects) > 1 else {}
         for item in evidence:
             source_id = item["source_id"]

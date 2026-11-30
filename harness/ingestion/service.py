@@ -4,17 +4,21 @@ from dataclasses import asdict
 from hashlib import sha256
 import json
 from pathlib import PurePosixPath
+from threading import Lock
 from time import perf_counter, time
 
 from harness.backend.store import SHARED_PROJECT, StoreError, filename, identifier
 
 from .classifier import (
-    DECISION, PROPOSAL, classify, mentioned_projects, project_names, split_units, structured_records,
+    CANCELLATION, CHANGE_KINDS, DECISION, PROPOSAL, SCHEDULE_CHANGE, _rule_change, classify,
+    explicit_projects, project_names, split_units, structured_records,
 )
+from .schema import CONTAINER_READER_ACCESS
 
 
 LEASE_SECONDS = 300
 MAX_ATTEMPTS = 3
+CHAT_WORKERS = 3
 
 
 def _json(data):
@@ -22,9 +26,10 @@ def _json(data):
 
 
 class MixedIngestion:
-    def __init__(self, store, model):
+    def __init__(self, store, model, *, knowledge_clock=None):
         self.store = store
         self.model = model
+        self.knowledge_clock = knowledge_clock
 
     def _candidates(self, connection, actor, selected):
         roles = self.store._project_roles(connection, actor)
@@ -35,7 +40,8 @@ class MixedIngestion:
             raise StoreError(404, "not_found")
         return sorted(set(selected))
 
-    def submit(self, actor, *, filename_value, kind, content, project_ids, reader_ids, aliases, request_id):
+    def submit(self, actor, *, filename_value, kind, content, project_ids, reader_ids, aliases, request_id,
+               record_provenance=None):
         name = filename(filename_value)
         if PurePosixPath(name).suffix.lower() not in {".md", ".markdown", ".txt", ".json"}:
             raise StoreError(422, "unsupported_source_type")
@@ -45,8 +51,19 @@ class MixedIngestion:
             raise StoreError(422, "invalid_container_encoding") from None
         if not content.strip() or "\x00" in content or len(raw) > 500_000:
             raise StoreError(422, "invalid_container_content")
-        if PurePosixPath(name).suffix.lower() == ".json":
-            structured_records(content, kind)
+        records = (structured_records(content, kind)
+                   if PurePosixPath(name).suffix.lower() == ".json" else [])
+        provenance = record_provenance or {}
+        if provenance and not actor["is_admin"]:
+            raise StoreError(403, "record_attestation_required")
+        if not provenance.keys() <= {origin.record_id for _, origin, _ in records}:
+            raise StoreError(422, "invalid_record_provenance")
+        provenance = {key: (value["author_id"], value["occurred_at"].timestamp())
+                      for key, value in provenance.items()}
+        if provenance:
+            now = self.knowledge_clock().timestamp() if self.knowledge_clock else time()
+            if any(occurred_at > now for _, occurred_at in provenance.values()):
+                raise StoreError(422, "invalid_record_provenance")
         readers = sorted({actor["id"], *reader_ids})
         normalized_aliases = {project: sorted({alias.strip() for alias in labels if alias.strip()})
                               for project, labels in aliases.items()}
@@ -56,8 +73,13 @@ class MixedIngestion:
                 raise StoreError(422, "invalid_project_aliases")
             for reader in readers:
                 self.store.actor_by_id(connection, reader)
+            for author, _ in set(provenance.values()):
+                self.store.actor_by_id(connection, author)
         digest = self.store.blobs.put(raw)
-        fingerprint = sha256(_json([name, kind, digest, projects, readers, normalized_aliases]).encode()).hexdigest()
+        fingerprint_input = [name, kind, digest, projects, readers, normalized_aliases]
+        if provenance:
+            fingerprint_input.append(provenance)
+        fingerprint = sha256(_json(fingerprint_input).encode()).hexdigest()
         with self.store.database.connect(write=True) as connection:
             self._candidates(connection, actor, projects)
             prior = connection.execute("""
@@ -74,21 +96,30 @@ class MixedIngestion:
                     """, (request_id, prior["id"]))
                     status = "queued"
                 return {"id": prior["id"], "status": status}
-            container = identifier()
-            connection.execute("""
-                INSERT INTO containers(id, name, kind, digest, fingerprint, actor_id, request_id, created_at, status)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued')
-            """, (container, name, kind, digest, fingerprint, actor["id"], request_id, time()))
-            connection.executemany("INSERT INTO container_readers VALUES (?, ?)", [(container, r) for r in readers])
-            connection.executemany("INSERT INTO container_projects VALUES (?, ?, ?)", [
-                (container, project, _json(normalized_aliases.get(project, []))) for project in projects
-            ])
+            container = self._enqueue(connection, actor, name, kind, digest, fingerprint, projects, readers,
+                                      normalized_aliases, provenance, request_id)
         return {"id": container, "status": "queued"}
 
+    @staticmethod
+    def _enqueue(connection, actor, name, kind, digest, fingerprint, projects, readers, aliases, provenance, request_id):
+        container = identifier()
+        connection.execute("""
+            INSERT INTO containers(id, name, kind, digest, fingerprint, actor_id, request_id, created_at, status)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued')
+        """, (container, name, kind, digest, fingerprint, actor["id"], request_id, time()))
+        connection.executemany("INSERT INTO container_readers VALUES (?, ?)", [(container, r) for r in readers])
+        connection.executemany("INSERT INTO container_projects VALUES (?, ?, ?)", [
+            (container, project, _json(aliases.get(project, []))) for project in projects
+        ])
+        connection.executemany("INSERT INTO container_record_provenance VALUES (?, ?, ?, ?)", [
+            (container, key, author, occurred_at) for key, (author, occurred_at) in provenance.items()
+        ])
+        return container
+
     def _visible_container(self, connection, actor, container_id):
-        row = connection.execute("""
+        row = connection.execute(f"""
             SELECT c.* FROM containers AS c JOIN container_readers AS a ON a.container_id = c.id
-            WHERE c.id = ? AND a.user_id = ?
+            WHERE c.id = ? AND a.user_id = ? AND {CONTAINER_READER_ACCESS}
         """, (container_id, actor["id"])).fetchone()
         roles = self.store._project_roles(connection, actor)
         projects = {item["project_id"] for item in connection.execute(
@@ -102,30 +133,45 @@ class MixedIngestion:
         with self.store.database.connect() as connection:
             row = self._visible_container(connection, actor, container_id)
             segments = connection.execute("""
-                SELECT g.*, p.source_id, s.status AS source_status, a.revision
+                SELECT g.*, p.source_id, s.status AS source_status, a.revision, e.kind AS evidence_kind
                 FROM segments AS g
                 LEFT JOIN source_projections AS p ON p.segment_id = g.id AND p.retired = 0
                 LEFT JOIN sources AS s ON s.id = p.source_id
                 LEFT JOIN qa_index_availability AS a ON a.source_id = p.source_id
+                LEFT JOIN segment_change_evidence AS e ON e.source_id = p.source_id
                 WHERE g.container_id = ? ORDER BY g.ordinal
             """, (container_id,)).fetchall()
-            indexes = [item for item in segments if item["source_id"]]
-            index_status = "waiting"
-            if row["status"] == "failed" or any(item["source_status"] == "failed" for item in indexes):
-                index_status = "failed"
-            elif row["status"] == "classified":
-                if not indexes:
-                    index_status = "no_projections"
-                elif all(item["source_status"] == "ready" and item["revision"] is not None for item in indexes):
-                    index_status = "ready"
+            facts = [item for item in segments if item["source_id"] and not item["evidence_kind"]]
+            changes = [item for item in segments if item["evidence_kind"]]
             return {**{key: row[key] for key in ("id", "name", "kind", "status", "model_calls", "duration_ms", "error")},
-                    "index_status": index_status,
+                    "index_status": self._index_status(row, facts),
+                    "change_index_status": self._index_status(row, changes),
+                    "matter_events": [dict(event) for event in connection.execute("""
+                        SELECT e.source_id, e.status, e.error FROM matter_events AS e
+                        JOIN source_projections AS p ON p.source_id = e.source_id
+                        JOIN segments AS g ON g.id = p.segment_id
+                        WHERE g.container_id = ? ORDER BY g.ordinal
+                    """, (container_id,))],
                     "segments": [{
-                        **{key: item[key] for key in ("id", "kind", "method", "source_id")},
+                        **{key: item[key] for key in ("id", "kind", "method")},
+                        "source_id": item["source_id"] if not item["evidence_kind"] else None,
+                        "change_source_id": item["source_id"] if item["evidence_kind"] else None,
+                        "evidence_kind": item["evidence_kind"],
                         "project_ids": json.loads(item["project_ids"]),
                         "origin": json.loads(item["origin"]),
                         "references": json.loads(item["reference_origins"]),
                     } for item in segments]}
+
+    @staticmethod
+    def _index_status(container, indexes):
+        if container["status"] == "failed" or any(item["source_status"] == "failed" for item in indexes):
+            return "failed"
+        if container["status"] != "classified":
+            return "waiting"
+        if not indexes:
+            return "no_projections"
+        return ("ready" if all(item["source_status"] == "ready" and item["revision"] is not None for item in indexes)
+                else "waiting")
 
     def raw(self, actor, container_id):
         with self.store.database.connect() as connection:
@@ -158,6 +204,7 @@ class MixedIngestion:
             WHERE b.container_id = ? ORDER BY p.id
         """, (job["id"],)).fetchall()
         try:
+            self._visible_container(connection, actor, job["id"])
             self._candidates(connection, actor, [row["id"] for row in rows])
         except StoreError:
             raise StoreError(404, "access_revoked") from None
@@ -187,6 +234,26 @@ class MixedIngestion:
         self.store.jobs.enqueue(connection, source, actor["id"], request_id)
         return source
 
+    @staticmethod
+    def _change_evidence(connection, job, segment, source):
+        provenance = connection.execute("""
+            SELECT author_id, occurred_at FROM container_record_provenance
+            WHERE container_id = ? AND record_id = ?
+        """, (job["id"], segment.origin.record_id)).fetchone()
+        observed_at = provenance["occurred_at"] if provenance else job["created_at"]
+        role = connection.execute("""
+            SELECT role FROM membership_history
+            WHERE project_id = ? AND user_id = ? AND observed_at <= ?
+            ORDER BY observed_at DESC, id DESC LIMIT 1
+        """, (segment.project_ids[0], provenance["author_id"], observed_at)).fetchone() if provenance else None
+        verified = role is not None and role["role"] == "owner"
+        kind = segment.kind
+        if kind == "decision":
+            kind = "owner_decision" if verified else "reported_decision"
+        connection.execute("INSERT INTO segment_change_evidence VALUES (?, ?, ?, ?)",
+                           (source, kind, observed_at, int(verified)))
+        connection.execute("INSERT INTO matter_events(source_id, status) VALUES (?, 'queued')", (source,))
+
     def _finish(self, job, segments, digests, calls, started, error=None):
         with self.store.database.connect(write=True) as connection:
             if not connection.execute("""
@@ -206,7 +273,10 @@ class MixedIngestion:
                         _json(asdict(segment.origin)), _json([asdict(origin) for origin in segment.references]),
                     ))
                     if digest is not None:
-                        self._project(connection, actor, segment_id, segment.project_ids[0], digest, job["request_id"])
+                        source = self._project(connection, actor, segment_id, segment.project_ids[0], digest,
+                                               job["request_id"])
+                        if segment.kind in CHANGE_KINDS:
+                            self._change_evidence(connection, job, segment, source)
             connection.execute("""
                 UPDATE containers SET status = ?, error = ?, duration_ms = ?, model_calls = ?,
                     lease_until = NULL, lease_token = NULL WHERE id = ?
@@ -219,19 +289,23 @@ class MixedIngestion:
             return False
         started = perf_counter()
         calls = 0
+        call_lock = Lock()
 
         def before_call():
             nonlocal calls
-            self._renew(job)
-            calls += 1
+            with call_lock:
+                self._renew(job)
+                calls += 1
 
         try:
             with self.store.database.connect() as connection:
                 _, projects = self._projects(connection, job)
             raw = self.store.blobs.path(job["digest"]).read_bytes().decode("utf-8")
             units = split_units(raw, structured=PurePosixPath(job["name"]).suffix.lower() == ".json", kind=job["kind"])
-            segments, _ = classify(units, projects, self.model, before_call=before_call)
-            digests = [self.store.blobs.put(item.text.encode("utf-8")) if item.kind == "fact" else None
+            workers = CHAT_WORKERS if job["kind"] == "chat" else 1
+            segments, _ = classify(units, projects, self.model, before_call=before_call, workers=workers)
+            digests = [self.store.blobs.put(item.text.encode("utf-8"))
+                       if item.kind == "fact" or item.kind in CHANGE_KINDS else None
                        for item in segments]
         except (StoreError, OSError, UnicodeError) as failure:
             self._finish(job, [], [], calls, started,
@@ -262,8 +336,9 @@ class MixedIngestion:
                     fragment = json.loads(fragment)["text"][origin["record_text_start"]:origin["record_text_end"]]
             except (OSError, ValueError, KeyError, TypeError):
                 raise StoreError(503, "source_file_unavailable") from None
-            if (PROPOSAL.search(fragment) or DECISION.search(fragment)
-                    or mentioned_projects(fragment, project_names(projects)) - {project_id}):
+            if (PROPOSAL.search(fragment) or DECISION.search(fragment) or _rule_change(fragment)
+                    or CANCELLATION.search(fragment) or SCHEDULE_CHANGE.search(fragment)
+                    or explicit_projects(fragment, project_names(projects)) - {project_id}):
                 raise StoreError(409, "segment_requires_review")
             current = connection.execute("""
                 SELECT p.source_id, s.project_id FROM source_projections AS p JOIN sources AS s ON s.id = p.source_id

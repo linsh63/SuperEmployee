@@ -9,12 +9,13 @@ from tempfile import TemporaryDirectory
 from threading import Thread
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from evaluation.m5_mixed.__main__ import main, run_replay
 from evaluation.m5_mixed.contract import freeze_bundle, load_dataset
 from evaluation.m5_mixed.replay import evaluate_baseline, frozen_process, runtime_view
-from evaluation.m5_mixed.scoring import score_qa, select_checkpoints, semantic_pass
+from evaluation.m5_mixed.scoring import score_qa, score_write, select_checkpoints, semantic_pass
+from harness.backend.store import StoreError
 from test_m5_mixed_contract import write_split
 
 
@@ -153,6 +154,48 @@ class ReplayTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "resume metadata"):
             run_replay(self.dataset, self.runtime, self.gold, self.manifest, selected, output,
                        SimpleNamespace(name="other"), worker_factory=factory)
+
+    def test_current_only_runs_no_legacy_worker_and_retries_independent_judge(self):
+        output = self.root / "current"
+        self.runtime["checkpoints"] = self.runtime["checkpoints"][:1]
+        worker = Worker("record-dev")
+        case = worker.evaluate({}, "current_harness")
+        case["focus_context_record_ids"] = ["record-dev"]
+        verdict = SimpleNamespace(model=Model(), family="judge-test")
+        verdict.evaluate = Mock(side_effect=[StoreError(503, "model_unavailable"), {"result": "valid"}])
+        with (patch("evaluation.m5_mixed.__main__.CurrentReplay") as replay,
+              patch("evaluation.m5_mixed.__main__.semantic_pass", return_value=True),
+              contextlib.redirect_stdout(StringIO())):
+            replay.return_value.evaluate.return_value = case
+            report = run_replay(self.dataset, self.runtime, self.gold, self.manifest,
+                                self.runtime["checkpoints"], output, Model(), verdict, current_only=True,
+                                embedder=Embedder(), worker_factory=lambda *a, **k: self.fail("legacy worker opened"))
+            resumed = run_replay(self.dataset, self.runtime, self.gold, self.manifest,
+                                 self.runtime["checkpoints"], output, Model(), verdict, current_only=True,
+                                 embedder=Embedder(), worker_factory=lambda *a, **k: self.fail("legacy worker opened"))
+        self.assertEqual(list(report["summary"]), ["current_harness"])
+        self.assertEqual(report["status"], "completed")
+        self.assertEqual(verdict.evaluate.call_count, 2)
+        self.assertEqual(replay.return_value.evaluate.call_count, 1)
+        self.assertEqual(report, resumed)
+
+    def test_matter_scoring_rejects_split_and_merge_and_requires_durable_worker_action(self):
+        state = {"record_id": "r1", "project_ids": ["p"], "classification": "proposal", "matter_id": "group"}
+        records = {"r1": state, "r2": {"matter_id": "group"}, "r3": {"matter_id": "other"}}
+        expected = {"expected_state": state,
+                    "expected_actions": [{"kind": "observe_change", "record_id": "r1", "matter_id": "group"}]}
+        event = {"classification": "proposal", "project_ids": ["p"], "fact_indexed": False,
+                 "matter_id": "db-id", "matter_event_status": "linked"}
+        run = {"records": {"r1": [event]}, "matters": {"db-id": {"project_id": "p", "record_ids": ["r1", "r2"]}}}
+        self.assertTrue(score_write(run, expected, records)["deterministic_pass"])
+        run["matters"]["db-id"]["record_ids"] = ["r1", "r2", "r3"]
+        self.assertFalse(score_write(run, expected, records)["persistent_matter_ok"])
+        run["matters"] = {"db-id": {"project_id": "p", "record_ids": ["r1"]},
+                          "new-id": {"project_id": "p", "record_ids": ["r2"]}}
+        self.assertFalse(score_write(run, expected, records)["persistent_matter_ok"])
+        del run["matters"]["new-id"]
+        event["matter_event_status"] = "needs_review"
+        self.assertFalse(score_write(run, expected, records)["automatic_event_action_ok"])
 
     def test_archived_subprocess_runs_pinned_legacy_app_against_loopback_model(self):
         requests = []

@@ -8,8 +8,35 @@ import sqlite3
 from tempfile import NamedTemporaryFile
 
 from harness.ingestion.schema import SCHEMA as MIXED_INGESTION_SCHEMA
+from harness.ingestion.schema import SQL_NOW
+from .matter_schema import SCHEMA as MATTER_SCHEMA
 from .runtime import measure
 
+
+OUTBOX_TABLE = """
+CREATE TABLE IF NOT EXISTS outbox_deliveries (
+    id TEXT PRIMARY KEY,
+    actor_id TEXT NOT NULL REFERENCES users(id),
+    operation_id TEXT NOT NULL,
+    recipient_id TEXT NOT NULL REFERENCES users(id),
+    kind TEXT NOT NULL CHECK (kind IN ('answer', 'change_review', 'matter_review')),
+    resource_id TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('queued', 'delivered', 'cancelled')),
+    queued_at REAL NOT NULL,
+    delivered_at REAL,
+    cancelled_at REAL,
+    read_at REAL,
+    UNIQUE (actor_id, operation_id),
+    CHECK ((status = 'delivered') = (delivered_at IS NOT NULL)),
+    CHECK ((status = 'cancelled') = (cancelled_at IS NOT NULL)),
+    CHECK (read_at IS NULL OR delivered_at IS NOT NULL)
+)
+"""
+OUTBOX_INDEXES = (
+    "CREATE INDEX IF NOT EXISTS outbox_deliveries_queue ON outbox_deliveries(status, queued_at, id)",
+    "CREATE INDEX IF NOT EXISTS outbox_deliveries_inbox ON outbox_deliveries(recipient_id, status, delivered_at DESC, id)",
+    "CREATE UNIQUE INDEX IF NOT EXISTS outbox_matter_review ON outbox_deliveries(resource_id) WHERE kind = 'matter_review'",
+)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
@@ -184,25 +211,6 @@ CREATE TABLE IF NOT EXISTS change_tasks (
     UNIQUE (dispatch_id, assignee_id)
 );
 CREATE INDEX IF NOT EXISTS change_tasks_assignee ON change_tasks(assignee_id, created_at);
-CREATE TABLE IF NOT EXISTS outbox_deliveries (
-    id TEXT PRIMARY KEY,
-    actor_id TEXT NOT NULL REFERENCES users(id),
-    operation_id TEXT NOT NULL,
-    recipient_id TEXT NOT NULL REFERENCES users(id),
-    kind TEXT NOT NULL CHECK (kind IN ('answer', 'change_review')),
-    resource_id TEXT NOT NULL,
-    status TEXT NOT NULL CHECK (status IN ('queued', 'delivered', 'cancelled')),
-    queued_at REAL NOT NULL,
-    delivered_at REAL,
-    cancelled_at REAL,
-    read_at REAL,
-    UNIQUE (actor_id, operation_id),
-    CHECK ((status = 'delivered') = (delivered_at IS NOT NULL)),
-    CHECK ((status = 'cancelled') = (cancelled_at IS NOT NULL)),
-    CHECK (read_at IS NULL OR delivered_at IS NOT NULL)
-);
-CREATE INDEX IF NOT EXISTS outbox_deliveries_queue ON outbox_deliveries(status, queued_at, id);
-CREATE INDEX IF NOT EXISTS outbox_deliveries_inbox ON outbox_deliveries(recipient_id, status, delivered_at DESC, id);
 CREATE TABLE IF NOT EXISTS runtime (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
     revision INTEGER NOT NULL DEFAULT 0,
@@ -219,9 +227,10 @@ class Database:
         self.path = root / "harness.sqlite3"
         with closing(sqlite3.connect(self.path, timeout=5)) as connection:
             connection.execute("PRAGMA journal_mode = WAL")
-            connection.executescript(SCHEMA + MIXED_INGESTION_SCHEMA)
+            connection.executescript(SCHEMA + MIXED_INGESTION_SCHEMA + MATTER_SCHEMA)
             with connection:
                 connection.execute("BEGIN IMMEDIATE")
+                self._ensure_outbox(connection)
                 additions = {
                     "change_regressions": {"queue_ms": "REAL", "duration_ms": "REAL"},
                     "task_dispatches": {"queue_ms": "REAL", "duration_ms": "REAL"},
@@ -232,6 +241,42 @@ class Database:
                     for column, type_ in required.items():
                         if column not in columns:
                             connection.execute(f"ALTER TABLE {table} ADD COLUMN {column} {type_}")
+                # Existing memberships are known from migration time onward.
+                connection.execute(f"""
+                    INSERT INTO membership_history(user_id, project_id, role, observed_at)
+                    SELECT m.user_id, m.project_id, m.role, {SQL_NOW} FROM memberships AS m
+                    WHERE NOT EXISTS (
+                        SELECT 1 FROM membership_history AS h
+                        WHERE h.user_id = m.user_id AND h.project_id = m.project_id
+                    )
+                """)
+                connection.execute(f"""
+                    INSERT INTO membership_history(user_id, project_id, role, observed_at)
+                    SELECT id, 'shared', 'owner', {SQL_NOW} FROM users AS u
+                    WHERE u.is_admin = 1 AND NOT EXISTS (
+                        SELECT 1 FROM membership_history AS h WHERE h.user_id = u.id AND h.project_id = 'shared'
+                    )
+                """)
+
+    @staticmethod
+    def _ensure_outbox(connection):
+        table = connection.execute("SELECT sql FROM sqlite_master WHERE name = 'outbox_deliveries'").fetchone()
+        if table and "'matter_review'" not in table[0]:
+            connection.execute("ALTER TABLE outbox_deliveries RENAME TO outbox_deliveries_old")
+            connection.execute(OUTBOX_TABLE)
+            connection.execute("""
+                INSERT INTO outbox_deliveries (
+                    id, actor_id, operation_id, recipient_id, kind, resource_id, status,
+                    queued_at, delivered_at, cancelled_at, read_at
+                )
+                SELECT id, actor_id, operation_id, recipient_id, kind, resource_id, status,
+                       queued_at, delivered_at, cancelled_at, read_at FROM outbox_deliveries_old
+            """)
+            connection.execute("DROP TABLE outbox_deliveries_old")
+        elif not table:
+            connection.execute(OUTBOX_TABLE)
+        for index in OUTBOX_INDEXES:
+            connection.execute(index)
 
     @contextmanager
     def connect(self, *, write=False):
