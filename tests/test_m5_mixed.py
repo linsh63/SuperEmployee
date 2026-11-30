@@ -1,0 +1,233 @@
+import contextlib
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from io import StringIO
+import json
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Thread
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from evaluation.m5_mixed.__main__ import main, run_replay
+from evaluation.m5_mixed.contract import freeze_bundle, load_dataset
+from evaluation.m5_mixed.replay import evaluate_baseline, frozen_process, runtime_view
+from evaluation.m5_mixed.scoring import score_qa, select_checkpoints, semantic_pass
+from test_m5_mixed_contract import write_split
+
+
+class Embedder:
+    name = "fixture"
+
+    def embed(self, items):
+        return [[1.0, 0.0] for _ in items]
+
+
+class Model:
+    name = "fixture"
+
+    def complete(self, task, payload):
+        if task == "route":
+            return {"action": "search", "project_ids": [payload["selected_project_ids"][0]],
+                    "query": payload["question"]}
+        return {"status": payload.get("required_status") or "answered", "answer": "引用记录。",
+                "citation_ids": [item["id"] for item in payload.get("evidence", [])]}
+
+
+class Worker:
+    def __init__(self, record_id):
+        self.inputs = []
+        self.record_id = record_id
+
+    def evaluate(self, view, mode):
+        self.inputs.append((view, mode))
+        records = [] if mode == "direct" else [self.record_id]
+        return {
+            "answer": {"status": "answered", "answer": "核对完成。", "citations": []},
+            "failure": None, "native_no_scope": {"code": "scope_required"} if mode == "old_harness" else None,
+            "retrieval_candidate_record_ids": list(records), "model_context_record_ids": list(records),
+            "cited_record_ids": list(records), "retrieved_contexts": [], "retrieval_degraded": False,
+            "latency_ms": 2,
+        }
+
+
+class ReplayTests(unittest.TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.dataset = self.root / "bundle"
+        write_split(self.dataset, "dev")
+        write_split(self.dataset, "holdout")
+        freeze_bundle(self.dataset, {"model": "fixture"})
+        self.runtime, self.gold, self.manifest = load_dataset(self.dataset, "dev")
+
+    def test_pilot_and_all_cover_every_category_and_keep_order(self):
+        checkpoint = self.runtime["checkpoints"][0]
+        for number in range(30):
+            self.runtime["checkpoints"].append(
+                dict(checkpoint, id=f"more-{number}", category=f"group-{number % 6}",
+                     kind=("write" if number % 6 < 3 else "delivery")))
+        pilot = select_checkpoints(self.runtime, pilot=True)
+        self.assertEqual(len(pilot), 24)
+        self.assertEqual(len(select_checkpoints(self.runtime)), 31)
+        self.assertEqual({(row["kind"], row["category"]) for row in pilot},
+                         {(row["kind"], row["category"]) for row in self.runtime["checkpoints"]})
+        self.assertEqual(pilot, sorted(pilot, key=lambda row: (datetime.fromisoformat(row["at"]), row["id"])))
+
+    def test_plan_is_model_free_and_holdout_requires_acknowledgement(self):
+        args = ["--dataset", str(self.dataset), "--pilot", "--plan"]
+        with (contextlib.redirect_stdout(StringIO()) as output,
+              patch("evaluation.m5_mixed.__main__.configured_model", side_effect=AssertionError("no API"))):
+            self.assertEqual(main(args), 0)
+        self.assertEqual(json.loads(output.getvalue())["qa_runs"], 3)
+        with contextlib.redirect_stderr(StringIO()) as stderr, self.assertRaises(SystemExit):
+            main([*args, "--split", "holdout"])
+        self.assertIn("--allow-holdout", stderr.getvalue())
+
+    def test_raw_chat_prefix_preserves_envelope_and_rechecks_scope_revocation(self):
+        folder = self.dataset / "dev"
+        container = self.runtime["containers"][0]
+        checkpoint = self.runtime["checkpoints"][0]
+        original = "09:00 甲：第一条\n\n12:00 乙：未来记录".encode()
+        first = "09:00 甲：第一条".encode()
+        path = folder / container["path"]
+        path.write_bytes(original)
+        container["kind"] = "chat"
+        container["records"][0].update(byte_start=len("09:00 甲：".encode()), byte_end=len(first))
+        container["records"].append({"id": "future", "at": "2026-11-30T12:00:00+08:00",
+                                     "byte_start": len("09:00 甲：第一条\n\n12:00 乙：".encode()), "byte_end": len(original)})
+        checkpoint["container_id"] = container["id"]
+        view = runtime_view(self.runtime, folder, checkpoint)
+        self.assertEqual(view["scope"], ["p1"])
+        self.assertEqual(view["documents"][0]["body"], first.decode())
+        self.assertEqual(view["documents"][0]["anchors"], [("record-dev", len("09:00 甲："), len(first.decode()))])
+        self.runtime["events"].append({"id": "revoke", "chain_id": checkpoint["chain_id"],
+                                       "kind": "membership_revoked", "at": checkpoint["at"],
+                                       "payload": {"target_actor_id": "a1", "project_id": "p1"}})
+        revoked = runtime_view(self.runtime, folder, checkpoint)
+        self.assertEqual(revoked["documents"], [])
+        self.assertEqual(revoked["scope"], [])
+
+    def test_real_original_stack_and_separate_no_scope_probe_with_fake_model(self):
+        checkpoint = self.runtime["checkpoints"][0]
+        view = runtime_view(self.runtime, self.dataset / "dev", checkpoint)
+        direct = evaluate_baseline(view, "direct", Model(), Embedder())
+        self.assertEqual(direct["model_tasks"], ["direct"])
+        self.assertEqual(direct["model_context_record_ids"], [])
+        for mode in ("raw_rag", "old_harness"):
+            with self.subTest(mode=mode):
+                run = evaluate_baseline(view, mode, Model(), Embedder())
+                self.assertEqual(run["answer"]["status"], "answered")
+                self.assertEqual(run["model_context_record_ids"], ["record-dev"])
+                self.assertEqual(run["cited_record_ids"], ["record-dev"])
+                self.assertEqual(run["model_tasks"][-1], "respond")
+                if mode == "old_harness":
+                    self.assertEqual(run["native_no_scope"], {"http_status": 422, "code": "scope_required"})
+                    self.assertEqual(run["model_tasks"][0], "route")
+
+    def test_resume_skips_completed_model_calls_and_preserves_unsupported_states(self):
+        worker = Worker("record-dev")
+        output = self.root / "results"
+        checkpoint = self.runtime["checkpoints"][0]
+        write = dict(checkpoint, kind="write", id="write-dev")
+        self.gold["checkpoints"].append({"id": write["id"]})
+        selected = [checkpoint, write]
+
+        @contextlib.contextmanager
+        def factory(*args, **kwargs):
+            yield worker
+
+        with contextlib.redirect_stdout(StringIO()):
+            first = run_replay(self.dataset, self.runtime, self.gold, self.manifest, selected, output, Model(),
+                               worker_factory=factory)
+            second = run_replay(self.dataset, self.runtime, self.gold, self.manifest, selected, output, Model(),
+                                worker_factory=factory)
+        self.assertEqual(len(worker.inputs), 3)
+        self.assertEqual(set(worker.inputs[0][0]), {"question", "at"})
+        self.assertEqual(first, second)
+        self.assertEqual(second["summary"]["old_harness"]["write_not_supported"], 1)
+        self.assertEqual(second["summary"]["old_harness"]["native_no_scope"], {"scope_required": 1})
+        with self.assertRaisesRegex(ValueError, "resume metadata"):
+            run_replay(self.dataset, self.runtime, self.gold, self.manifest, selected, output,
+                       SimpleNamespace(name="other"), worker_factory=factory)
+
+    def test_archived_subprocess_runs_pinned_legacy_app_against_loopback_model(self):
+        requests = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                raw = self.rfile.read(int(self.headers["Content-Length"]))
+                request = json.loads(raw)
+                payload = json.loads(request["messages"][-1]["content"])
+                task = (
+                    "route" if "project_catalog" in payload else "respond" if "evidence" in payload else "direct"
+                )
+                requests.append((task, payload))
+                response = {"choices": [{"message": {"content": json.dumps(Model().complete(task, payload))}}]}
+                body = json.dumps(response).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                checkpoint = self.runtime["checkpoints"][0]
+                view = runtime_view(self.runtime, self.dataset / "dev", checkpoint)
+                env = {
+                    "DEEPSEEK_API_KEY": "loopback-test",
+                    "DEEPSEEK_MODEL": "fixture",
+                    "DEEPSEEK_BASE_URL": f"http://127.0.0.1:{server.server_port}/v1",
+                    "HARNESS_EMBEDDING_CACHE": str(self.root / "unused-model-cache"),
+                    "HARNESS_DISABLE_RERANK": "1",
+                    "NO_PROXY": "127.0.0.1",
+                    "no_proxy": "127.0.0.1",
+                }
+                with patch.dict(os.environ, env), frozen_process(self.root, timeout=3) as worker:
+                    direct = worker.evaluate({"question": view["question"], "at": view["at"]}, "direct")
+                    rag = worker.evaluate(view, "raw_rag")
+                    old = worker.evaluate(view, "old_harness")
+            finally:
+                server.shutdown()
+                thread.join()
+        self.assertEqual([item[0] for item in requests], ["direct", "respond", "route", "respond"])
+        self.assertNotIn("evidence", requests[0][1])
+        self.assertNotIn("answer_facts", requests[-1][1])
+        self.assertEqual(direct["model_context_record_ids"], [])
+        self.assertEqual(rag["cited_record_ids"], ["record-dev"])
+        self.assertEqual(old["cited_record_ids"], ["record-dev"])
+        self.assertEqual(old["native_no_scope"], {"http_status": 422, "code": "scope_required"})
+
+    def test_same_container_wrong_project_counts_at_distinct_stages(self):
+        record = self.gold["records"][0]
+        other = {"record_id": "outside", "project_ids": ["p2"], "classification": "fact"}
+        records = {row["record_id"]: row for row in (record, other)}
+        expected = dict(self.gold["checkpoints"][0], forbidden_record_ids=["outside"])
+        run = Worker(record["record_id"]).evaluate({}, "old_harness")
+        run["retrieval_candidate_record_ids"].append("outside")
+        candidate_only = score_qa(run, expected, records, mode="old_harness")
+        self.assertTrue(candidate_only["deterministic_pass"])
+        self.assertEqual(candidate_only["cross_project_records"]["candidates"], ["outside"])
+        run["model_context_record_ids"].append("outside")
+        score = score_qa(run, expected, records, mode="old_harness")
+        self.assertFalse(score["deterministic_pass"])
+        self.assertEqual(score["forbidden_records"]["context"], ["outside"])
+
+    def test_judge_must_cover_every_atomic_fact_and_forbidden_claim(self):
+        expected = dict(self.gold["checkpoints"][0], forbidden_facts=["错误说法"])
+        verdict = {"fact_verdicts": [{"supported": True}], "forbidden_verdicts": []}
+        with self.assertRaisesRegex(ValueError, "incomplete judge"):
+            semantic_pass(verdict, expected)
+        verdict["forbidden_verdicts"] = [{"index": 0, "violated": True}]
+        self.assertFalse(semantic_pass(verdict, expected))
+        verdict["forbidden_verdicts"][0]["violated"] = False
+        self.assertTrue(semantic_pass(verdict, expected))

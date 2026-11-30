@@ -7,6 +7,7 @@ import re
 import sqlite3
 from tempfile import NamedTemporaryFile
 
+from harness.ingestion.schema import SCHEMA as MIXED_INGESTION_SCHEMA
 from .runtime import measure
 
 
@@ -183,6 +184,25 @@ CREATE TABLE IF NOT EXISTS change_tasks (
     UNIQUE (dispatch_id, assignee_id)
 );
 CREATE INDEX IF NOT EXISTS change_tasks_assignee ON change_tasks(assignee_id, created_at);
+CREATE TABLE IF NOT EXISTS outbox_deliveries (
+    id TEXT PRIMARY KEY,
+    actor_id TEXT NOT NULL REFERENCES users(id),
+    operation_id TEXT NOT NULL,
+    recipient_id TEXT NOT NULL REFERENCES users(id),
+    kind TEXT NOT NULL CHECK (kind IN ('answer', 'change_review')),
+    resource_id TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('queued', 'delivered', 'cancelled')),
+    queued_at REAL NOT NULL,
+    delivered_at REAL,
+    cancelled_at REAL,
+    read_at REAL,
+    UNIQUE (actor_id, operation_id),
+    CHECK ((status = 'delivered') = (delivered_at IS NOT NULL)),
+    CHECK ((status = 'cancelled') = (cancelled_at IS NOT NULL)),
+    CHECK (read_at IS NULL OR delivered_at IS NOT NULL)
+);
+CREATE INDEX IF NOT EXISTS outbox_deliveries_queue ON outbox_deliveries(status, queued_at, id);
+CREATE INDEX IF NOT EXISTS outbox_deliveries_inbox ON outbox_deliveries(recipient_id, status, delivered_at DESC, id);
 CREATE TABLE IF NOT EXISTS runtime (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
     revision INTEGER NOT NULL DEFAULT 0,
@@ -199,7 +219,7 @@ class Database:
         self.path = root / "harness.sqlite3"
         with closing(sqlite3.connect(self.path, timeout=5)) as connection:
             connection.execute("PRAGMA journal_mode = WAL")
-            connection.executescript(SCHEMA)
+            connection.executescript(SCHEMA + MIXED_INGESTION_SCHEMA)
             with connection:
                 connection.execute("BEGIN IMMEDIATE")
                 additions = {

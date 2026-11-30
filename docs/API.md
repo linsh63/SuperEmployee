@@ -136,3 +136,33 @@ Harness 对缺证的子问可在同一授权范围和知识快照内定向补搜
 回归的 `status` 表示 Worker 是否执行完成，`result.passed` 表示版本与证据断言是否通过。正式答案语义和禁答项仍由评测流程核验。
 
 回归和派发状态包含 `queue_ms`（入队至首次处理）和 `duration_ms`（执行耗时）。尚未采集的字段为 `null`。
+
+## 6. 混源资料归属
+
+用 `python -B -m harness.backend worker --qa-index` 启动后台。资料按原文保存，Worker 处理归属后，经原有入库队列和混合索引发布获授权的原文片段。
+
+| 方法与路径（省略 `/api/v1`） | 调用和返回要点 |
+| --- | --- |
+| `POST /containers` | 提交 `filename`、`kind`（`document`、`meeting`、`chat`）和 `content` 字符串，返回 HTTP 202、容器 ID 和状态。同一上传者重交相同内容、项目与阅读权限配置时复用同一容器。 |
+| `GET /containers/{id}` | 获取归属、原文定位、候选引用、模型批次数和处理毫秒数。`status=classified` 表示归属完成。`index_status=ready` 表示生成的子源已经可检索，`no_projections` 表示目前没有可投影片段。 |
+| `GET /containers/{id}/raw` | 在原始阅读名单内且仍能访问容器所绑定的所有项目时，读取完整原文。 |
+| `POST /containers/{id}/segments/{segment_id}/assignment` | 上传者用 `project_id` 和 `confirmed: true` 确认或纠正普通事实片段的归属。旧子源在同一事务内退出检索，新子源进入索引队列。含多个项目、提议或拍板的片段继续保留原文供核对。 |
+
+`project_ids` 可选，省略时用上传者可写的项目作为候选。`aliases` 可提供从候选项目 ID 到简称列表的映射。`reader_ids` 可指定同一原始资料的其他阅读者。默认只有上传者在名单内。片段可见性取原始阅读名单与该片段项目权限的交集。对子源调用 `GET /sources/{source_id}` 返回 `origin`，包括容器 ID 和零基半开原文字符区间。具备整份原文权限时也返回容器名称。子源的 `/raw` 返回该片段。
+
+文本支持 Markdown 和纯文本。JSON 会议与协同群分别用 `minutes` 和 `messages` 记录数组，每条带稳定的 `id` 和 `text`，可附 `reply_to`。结构化片段的 `origin` 另外包含原始记录 ID 和解码后记录内的字符区间。显式标为私聊的结构化报文在提交时拒绝。
+
+分诊采用分段规则与授权候选目录。明确项目标记可直接归属。难段按有限窗口批量交给已配置的 DeepSeek，短确认在必要时补查同一原文中的前文。模型输出必须逐字映射到输入；歧义、跨项目关系、待确认变动和拍板记录保留在容器结果里。规则发布仍通过 M3 的授权确认入口。事件先保存、再由后台处理的做法参考 [MindRoom 持久入站](https://github.com/mindroom-ai/mindroom/blob/4b290d029d93ee7400f759f1d0d70819d88731c6/src/mindroom/matrix/durable_ingestion.py#L125)。
+
+## 7. 站内收件箱与定向投递
+
+Worker 在 SQLite 事务内重新校验发起人与收件人的权限，再更新投递状态。收件箱只保存已授权结果的资源引用。列表、打开及标记已读每次都按收件人和当前资源权限核验。原问答和变更正文通过对应的鉴权接口读取。该设计参考 Hermes 的稳定投递标识和 DeerFlow 的发前授权复核，站内投递直接由现有 Worker 执行。 [Hermes 投递队列](https://github.com/NousResearch/hermes-agent/blob/bcda26ea60cd839f4f149e0d82b85ac669ec0da5/cron/delivery_queue.py#L165) · [DeerFlow 发前复核](https://github.com/bytedance/deer-flow/blob/7bc22218380fbe1d2bfc2f61d8928eaa1bb1c16c/backend/app/scheduler/notification_delivery.py#L437)
+
+| 方法与路径（省略 `/api/v1`） | 调用和返回要点 |
+| --- | --- |
+| `POST /inbox/deliveries` | 提交 `operation_id`、`kind`、`resource_id` 和 `recipient_id`，返回 HTTP 202 与投递记录。同一发起人重试同一操作和参数复用原记录，改参数重用操作 ID 返回 409。 |
+| `GET /inbox/deliveries/{id}` | 发起人查看 `queued`、`delivered` 或 `cancelled` 及对应时间。 |
+| `GET /inbox` 与 `GET /inbox/{id}` | 收件人列出及打开当前有权访问的已送达消息，返回消息类型、`resource_path`、送达时间和已读状态。列表可传 `limit`，默认 20，范围 1–100。 |
+| `POST /inbox/{id}/read` | 收件人标记已读，重复调用复用首次已读时间。 |
+
+`kind=answer` 使用问答运行 ID，发起人和收件人都是原提问者。`kind=change_review` 使用规则变更 ID，发起人是原作者或项目 Owner，收件人须是有权读取该变更的项目 Owner。资源权限不足或消息不属于当前账号时统一返回 404。送达前撤权时放入取消状态。送达后撤权时从收件箱隐藏，打开原链接仍按资源权限校验。现有 M3 待办通知继续使用 `/notifications`。

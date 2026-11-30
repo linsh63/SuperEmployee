@@ -2,6 +2,7 @@
 
 from array import array
 from collections import Counter, defaultdict
+import json
 import logging
 import math
 import os
@@ -17,6 +18,7 @@ except ImportError:  # pragma: no cover - optional pure-stdlib fallback
 from harness.backend.knowledge import active_version, shared_override_filter, version_filter
 from harness.backend.runtime import measure
 from harness.backend.store import SHARED_PROJECT, StoreError
+from harness.ingestion.schema import PROJECTION_ACCESS
 from .chunking import chunk_document
 from .providers import EmbeddingUnavailable, LocalBGE, LocalReranker
 
@@ -90,7 +92,7 @@ def _select_evidence(ranked, scores, limit):
     return [item for item in ranked if item["id"] in by_id]
 
 
-def scope_filter(roles, projects, snapshot=None, *, inherit_unassigned_shared=False):
+def scope_filter(roles, projects, snapshot=None, *, inherit_unassigned_shared=False, actor_id=None):
     if not projects or any(project not in roles for project in projects):
         raise StoreError(404, "not_found")
 
@@ -123,11 +125,11 @@ def scope_filter(roles, projects, snapshot=None, *, inherit_unassigned_shared=Fa
         versions, version_args = version_filter(snapshot)
         scope = f"{scope} AND {versions}"
         args.extend(version_args)
-    return scope, args
+    return f"{scope} AND {PROJECTION_ACCESS}", [*args, actor_id]
 
 
-def _indexed_scope(roles, projects, snapshot):
-    scope, args = scope_filter(roles, projects, snapshot)
+def _indexed_scope(roles, projects, snapshot, actor_id):
+    scope, args = scope_filter(roles, projects, snapshot, actor_id=actor_id)
     if snapshot is not None:
         scope += """ AND EXISTS (SELECT 1 FROM qa_index_availability AS a
                                  WHERE a.source_id = s.id AND a.revision <= ?)"""
@@ -303,15 +305,17 @@ class SQLiteRetriever:
         return scores
 
     @staticmethod
-    def _evidence(connection, shortlist, roles, projects, snapshot):
+    def _evidence(connection, shortlist, roles, projects, snapshot, actor_id):
         if not shortlist:
             return []
         active, active_args = active_version("p", snapshot)
         placeholders = ", ".join("?" for _ in shortlist)
         rows = connection.execute(f"""
-            SELECT c.id, c.source_id, c.ordinal, c.body, s.project_id, s.name, p.version_id
+            SELECT c.id, c.source_id, c.ordinal, c.body, s.project_id, s.name, p.version_id, g.origin
             FROM qa_chunks AS c JOIN sources AS s ON s.id = c.source_id
             LEFT JOIN knowledge_publications AS p ON p.source_id = s.id AND {active}
+            LEFT JOIN source_projections AS xp ON xp.source_id = s.id
+            LEFT JOIN segments AS g ON g.id = xp.segment_id
             WHERE c.id IN ({placeholders})
         """, (*active_args, *shortlist)).fetchall()
         by_id = {row["id"]: row for row in rows}
@@ -326,14 +330,22 @@ class SQLiteRetriever:
                 if project == SHARED_PROJECT:
                     applicable = []
                     for candidate in projects:
-                        scope, args = scope_filter(roles, [candidate], snapshot)
+                        scope, args = scope_filter(roles, [candidate], snapshot, actor_id=actor_id)
                         if connection.execute(f"SELECT 1 FROM sources AS s WHERE s.id = ? AND {scope}",
                                               (source, *args)).fetchone():
                             applicable.append(candidate)
                 applicability[source] = applicable
+            locator = f"索引片段 {row['ordinal']}"
+            if row["origin"]:
+                origin = json.loads(row["origin"])
+                if origin["record_id"] is None:
+                    locator = f"原文字符 {origin['char_start']}–{origin['char_end']} · {locator}"
+                else:
+                    locator = (f"原文记录 {origin['record_id']} 字符 "
+                               f"{origin['record_text_start']}–{origin['record_text_end']} · {locator}")
             evidence.append({
                 "id": row["id"], "source_id": source, "name": row["name"],
-                "project_id": project, "text": row["body"], "locator": f"索引片段 {row['ordinal']}",
+                "project_id": project, "text": row["body"], "locator": locator,
                 "applicable_project_ids": applicability[source], "knowledge_version_id": row["version_id"],
             })
         return evidence
@@ -376,7 +388,7 @@ class SQLiteRetriever:
         with self.store.database.connect() as connection:
             roles = self.store._project_roles(connection, actor)
             snapshot = snapshot or (self.store.database.revision(connection), time())
-            scope, args = _indexed_scope(roles, projects, snapshot)
+            scope, args = _indexed_scope(roles, projects, snapshot, actor["id"])
             with measure("fts"):
                 lexical_rows, features = self._lexical(connection, scope, args, terms, identifiers, pool)
             lexical = [row["id"] for row in lexical_rows]
@@ -390,7 +402,7 @@ class SQLiteRetriever:
 
             scores = self._candidate_scores(lexical, dense, features, bool(identifiers))
             shortlist = sorted(scores, key=lambda item: (-scores[item], item))[:rerank_pool]
-            candidates = self._evidence(connection, shortlist, roles, projects, snapshot)
+            candidates = self._evidence(connection, shortlist, roles, projects, snapshot, actor["id"])
 
         candidates, scores, reranked = self._rerank(query, candidates, scores)
         evidence = _select_evidence(candidates, scores, limit) if limit > 0 else []
@@ -404,8 +416,9 @@ class SQLiteRetriever:
         roles = self.store._project_roles(connection, actor)
         if not projects or any(project not in roles for project in projects):
             return False
-        combined = _indexed_scope(roles, projects, snapshot)
-        scopes = {project: _indexed_scope(roles, [project], snapshot) for project in projects} if len(projects) > 1 else {}
+        combined = _indexed_scope(roles, projects, snapshot, actor["id"])
+        scopes = {project: _indexed_scope(roles, [project], snapshot, actor["id"])
+                  for project in projects} if len(projects) > 1 else {}
         for item in evidence:
             source_id = item["source_id"]
             requirements = [scopes[project] for project in item.get("applicable_project_ids", []) if project in scopes]

@@ -1,0 +1,263 @@
+"""Mixed-source ingress tests using deterministic provider replies."""
+
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import Mock, patch
+
+from fastapi.testclient import TestClient
+
+from harness.backend import create_app
+from harness.backend.__main__ import main
+from harness.ingestion.service import MixedIngestion
+
+
+class Embeddings:
+    name = "test-bge"
+
+    def embed(self, texts):
+        return [[1.0, 0.0] for _ in texts]
+
+
+def fragment(quote, kind, project_ids=(), reference_ids=()):
+    return {"quote": quote, "kind": kind, "project_ids": list(project_ids), "reference_ids": list(reference_ids)}
+
+
+class ModelStub:
+    name = "test-mixed"
+
+    def __init__(self):
+        self.complete_json = Mock(side_effect=AssertionError("Unexpected attribution call"))
+        self.complete = Mock(side_effect=AssertionError("Unexpected answer call"))
+
+    def script_attribution(self, *batches):
+        self.complete_json.side_effect = [
+            ({"results": [{"id": unit, "parts": parts} for unit, parts in batch.items()]}, {})
+            for batch in batches
+        ]
+
+
+class MixedIngestionTests(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.model = ModelStub()
+        self.app = create_app(self.root, embedder=Embeddings(), qa_model=self.model)
+        self.client = TestClient(self.app)
+        self.addCleanup(self.client.close)
+        self.store = self.app.state.store
+        self.qa = self.app.state.qa
+        self.admin = self.store.bootstrap_admin("admin@example.com", "testing-password")
+        self.member = self.store.create_user("reader@example.com", "testing-password")
+        self.other = self.store.create_user("other@example.com", "testing-password")
+        self.a = self.store.create_project(self.admin, "甲项目")["id"]
+        self.b = self.store.create_project(self.admin, "乙项目")["id"]
+        for actor in (self.member, self.other):
+            self.store.set_membership(self.admin, self.a, actor["id"], "member")
+        self.ingestion = MixedIngestion(self.store, self.model)
+        self.headers = self.headers_for(self.admin)
+
+    def headers_for(self, actor):
+        return {"Authorization": "Bearer " + self.store.login(actor["email"], "testing-password")}
+
+    def submit(self, content, **options):
+        response = self.client.post("/api/v1/containers", headers=self.headers, json={
+            "filename": "跨项目周会.txt", "kind": "meeting", "content": content,
+            "reader_ids": [self.member["id"]], **options,
+        })
+        self.assertEqual(response.status_code, 202, response.text)
+        return response.json()["id"]
+
+    def status(self, container_id):
+        response = self.client.get(f"/api/v1/containers/{container_id}", headers=self.headers)
+        self.assertEqual(response.status_code, 200, response.text)
+        return response.json()
+
+    def drain(self):
+        self.assertTrue(self.ingestion.process_next())
+        while self.store.process_next():
+            pass
+        while self.qa.retriever.index_next():
+            pass
+
+    def test_projection_splits_single_turn_and_authorizes_before_retrieval(self):
+        first = "甲项目审批阈值是500元"
+        second = "而乙项目专有预算为200元。"
+        raw = f"{first}，{second}"
+        self.model.script_attribution({"u1": [
+            fragment(first, "fact", [self.a]), fragment(second, "fact", [self.b]),
+        ]})
+        container = self.submit(raw)
+        self.assertEqual(self.submit(raw), container)
+        self.assertEqual(self.status(container)["status"], "queued")
+        self.model.complete_json.assert_not_called()
+        self.drain()
+        status = self.status(container)
+        self.assertEqual(status["index_status"], "ready")
+        self.assertEqual(status["model_calls"], 1)
+        a_source, b_source = [row["source_id"] for row in status["segments"]]
+        self.assertNotEqual(a_source, b_source)
+        for actor in (self.admin, self.member):
+            evidence, trace = self.qa.retriever.search(actor, [self.a], "审批阈值")
+            self.assertEqual({item["source_id"] for item in evidence}, {a_source})
+            self.assertTrue(all("乙项目" not in item["text"] for item in evidence))
+            self.assertEqual({chunk.rsplit(":", 1)[0] for chunk in trace["evidence_ids"]}, {a_source})
+        other, trace = self.qa.retriever.search(self.other, [self.a], "审批阈值")
+        self.assertEqual((other, trace["lexical_ids"], trace["vector_ids"]), ([], [], []))
+        other_headers = self.headers_for(self.other)
+        self.assertEqual(self.client.get(f"/api/v1/sources/{a_source}", headers=other_headers).status_code, 404)
+        self.assertEqual(self.client.get(f"/api/v1/containers/{container}/raw", headers=self.headers).text, raw)
+        member = self.headers_for(self.member)
+        self.assertEqual(self.client.get(f"/api/v1/containers/{container}/raw", headers=member).status_code, 404)
+        raw_fragment = self.client.get(f"/api/v1/sources/{a_source}/raw", headers=member)
+        self.assertEqual(raw_fragment.text, first)
+        origin = self.store.source_info(self.member, a_source)["origin"]
+        self.assertEqual((origin["container_id"], origin["char_start"], origin["char_end"]),
+                         (container, 0, len(raw_fragment.text)))
+        question = "甲项目的审批阈值？"
+        citation = self.qa.retriever.search(self.member, [self.a], question)[0][0]["id"]
+        self.model.complete.side_effect = [
+            {"action": "search", "project_ids": [self.a], "query": question},
+            {"status": "answered", "answer": "有授权依据。", "citation_ids": [citation]},
+        ]
+        response = self.client.post("/api/v1/answers", headers=member, json={
+            "question": question,
+            "scope": {"kind": "projects", "project_ids": [self.a]},
+        })
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual([row["source_id"] for row in response.json()["citations"]], [a_source])
+        self.assertIn("原文字符", response.json()["citations"][0]["locator"])
+
+    def test_explicit_project_fast_path_and_conservative_cross_project_handling(self):
+        relation = "甲项目需要等乙项目的接口通过。"
+        self.model.script_attribution({"u2": [fragment(relation, "cross_project", [self.a, self.b])]})
+        container = self.submit(f"【甲项目】目前现有口径是500元。\n{relation}")
+        self.drain()
+        status = self.status(container)
+        self.assertEqual([row["kind"] for row in status["segments"]], ["fact", "cross_project"])
+        self.assertEqual([row["method"] for row in status["segments"]], ["rule", "model"])
+        self.assertIsNone(status["segments"][1]["source_id"])
+        self.model.complete_json.assert_called_once()
+        self.assertEqual([unit["id"] for unit in self.model.complete_json.call_args.args[2]["units"]], ["u2"])
+
+    def test_sparse_confirmation_requests_once_with_targeted_previous_reference(self):
+        proposal_text = "甲项目建议把审批上限调整为780元。"
+        confirmation_text = "就按780元那个方案走。"
+        chat = [f"会议闲聊第{n}条。" for n in range(8)]
+        raw = "\n".join([proposal_text, *chat, confirmation_text])
+        self.model.script_attribution({
+            "u1": [fragment(proposal_text, "proposal", [self.a])],
+            **{f"u{n}": [fragment(text, "noise")] for n, text in enumerate(chat, 2)},
+            "u10": [fragment(confirmation_text, "ambiguous")],
+        }, {"u10": [fragment(confirmation_text, "decision", [self.a], ["u1"])]})
+        container = self.submit(raw)
+        self.drain()
+        status = self.status(container)
+        proposal, confirmation = status["segments"][0], status["segments"][-1]
+        self.assertEqual(proposal["kind"], "proposal")
+        self.assertEqual(confirmation["kind"], "decision")
+        self.assertEqual(confirmation["project_ids"], [self.a])
+        self.assertEqual(confirmation["references"][0]["char_start"], 0)
+        self.assertIsNone(confirmation["source_id"])
+        first_call, retry_call = [call.args[2] for call in self.model.complete_json.call_args_list]
+        first_context = next(unit["context_ids"] for unit in first_call["units"] if unit["id"] == "u10")
+        self.assertNotIn("u1", first_context)
+        retried_unit, = retry_call["units"]
+        self.assertEqual(retried_unit["id"], "u10")
+        self.assertIn("u1", retried_unit["context_ids"])
+
+    def test_model_cannot_create_source_from_forged_project_or_quote(self):
+        container = self.submit("甲项目的预算依照批准口径计算。")
+        with patch.object(self.model, "complete_json", return_value=({"results": [{
+            "id": "u1", "parts": [{"quote": "凭空捏造的文字", "kind": "fact", "project_ids": [self.b]}],
+        }]}, {})):
+            self.drain()
+        rows = self.status(container)["segments"]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["kind"], "ambiguous")
+        self.assertIsNone(rows[0]["source_id"])
+
+    def test_platform_record_ids_and_unicode_origin_are_preserved(self):
+        text = "甲项目🙂进度已确认。"
+        self.model.script_attribution({"u1": [fragment(text, "fact", [self.a])]})
+        raw = json.dumps({"messages": [{"id": "group-message-1", "text": text}]})
+        container = self.submit(raw, kind="chat", filename="跨项目群聊.json")
+        self.drain()
+        row = self.status(container)["segments"][0]
+        info = self.store.source_info(self.admin, row["source_id"])["origin"]
+        self.assertEqual(info["record_id"], "group-message-1")
+        self.assertEqual(info["record_text_end"], len(text))
+        self.assertEqual(json.loads(raw[slice(info["char_start"], info["char_end"])])["id"], "group-message-1")
+
+    def test_existing_worker_indexes_mixed_projection(self):
+        container = self.submit("【甲项目】已确认预算上限为500元。")
+        args = ["harness.backend", "--data-dir", str(self.root), "worker", "--qa-index", "--once"]
+        with (patch("sys.argv", args), patch("harness.backend.__main__.configured_model", return_value=self.model),
+              patch("harness.backend.__main__.LocalBGE", return_value=Embeddings())):
+            for _ in range(3):
+                self.assertIsNone(main())
+        self.assertEqual(self.status(container)["index_status"], "ready")
+        self.model.complete_json.assert_not_called()
+
+    def test_confirming_new_attribution_retires_the_old_source_even_for_old_snapshots(self):
+        text = "会议需要确认归属的独立段落。"
+        self.model.script_attribution({"u1": [fragment(text, "ambiguous")]})
+        container = self.submit(text)
+        self.drain()
+        segment, = self.status(container)["segments"]
+        self.assertEqual(segment["kind"], "ambiguous")
+        url = f"/api/v1/containers/{container}/segments/{segment['id']}/assignment"
+        self.assertEqual(self.client.post(url, headers=self.headers, json={
+            "project_id": self.b, "confirmed": False,
+        }).status_code, 422)
+        for project in (self.a, self.b):
+            response = self.client.post(url, headers=self.headers, json={
+                "project_id": project, "confirmed": True,
+            })
+            self.assertEqual(response.status_code, 202, response.text)
+            source = response.json()["source_id"]
+            if project == self.a:
+                first_review = source
+                self.assertTrue(self.store.process_next())
+                self.assertTrue(self.qa.retriever.index_next())
+                with self.store.database.connect() as conn:
+                    revision = self.store.database.revision(conn)
+                evidence, _ = self.qa.retriever.search(self.admin, [self.a], "独立段落")
+                self.assertEqual([item["source_id"] for item in evidence], [first_review])
+        self.assertEqual(self.client.get(f"/api/v1/sources/{first_review}", headers=self.headers).status_code, 404)
+        evidence, _ = self.qa.retriever.search(self.admin, [self.a], "独立段落", snapshot=(revision, 1.0))
+        self.assertNotIn(first_review, {item["source_id"] for item in evidence})
+        self.assertTrue(self.store.process_next())
+        self.assertTrue(self.qa.retriever.index_next())
+        evidence, _ = self.qa.retriever.search(self.admin, [self.b], "独立段落")
+        self.assertEqual([item["source_id"] for item in evidence], [source])
+
+    def test_explicit_private_chat_marker_is_rejected_before_model_call(self):
+        content = json.dumps({"chat_type": "p2p", "messages": [{"id": "private-1", "text": "甲项目预算"}]})
+        response = self.client.post("/api/v1/containers", headers=self.headers, json={
+            "content": content, "kind": "chat", "filename": "聊天.json",
+        })
+        self.assertEqual(response.status_code, 422)
+        self.assertEqual(response.json()["code"], "private_chat_unsupported")
+        self.assertFalse(self.ingestion.process_next())
+        self.model.complete_json.assert_not_called()
+
+    def test_revoking_uploader_project_during_model_call_prevents_projection(self):
+        text = "甲项目的预算依照批准口径计算。"
+        self.model.script_attribution({"u1": [fragment(text, "fact", [self.a])]})
+        container = self.submit(text)
+        complete = self.model.complete_json
+
+        def classify_and_revoke(*args, **kwargs):
+            answer = complete(*args, **kwargs)
+            self.store.set_membership(self.admin, self.b, self.admin["id"], None)
+            return answer
+
+        with patch.object(self.model, "complete_json", side_effect=classify_and_revoke):
+            self.assertTrue(self.ingestion.process_next())
+        with self.store.database.connect() as conn:
+            row = conn.execute("SELECT status, error FROM containers WHERE id = ?", (container,)).fetchone()
+            self.assertEqual(tuple(row), ("failed", "access_revoked"))
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM sources").fetchone()[0], 0)

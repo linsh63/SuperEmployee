@@ -12,6 +12,7 @@ from uuid import uuid4
 
 from pwdlib import PasswordHash
 
+from harness.ingestion.schema import PROJECTION_ACCESS
 from .jobs import JobQueue
 from .runtime import CacheStore, measure
 from .storage import BlobStore, Database
@@ -256,16 +257,18 @@ class BackendStore:
             roles = self._project_roles(connection, actor)
             if project not in roles:
                 raise StoreError(404, "not_found")
-            rows = connection.execute("""
+            rows = connection.execute(f"""
                 SELECT id, project_id, name, status, visibility,
-                    EXISTS (SELECT 1 FROM governed_sources WHERE source_id = sources.id) AS governed
-                FROM sources WHERE project_id = ? AND (visibility = 'project' OR ? = 'owner')
+                    EXISTS (SELECT 1 FROM governed_sources WHERE source_id = s.id) AS governed
+                FROM sources AS s WHERE project_id = ? AND (visibility = 'project' OR ? = 'owner')
+                    AND {PROJECTION_ACCESS}
                 ORDER BY name, id
-            """, (project, roles[project]))
+            """, (project, roles[project], actor["id"]))
             return [{**dict(row), "governed": bool(row["governed"])} for row in rows]
 
     def _source(self, connection, actor, source_id):
-        source = connection.execute("SELECT * FROM sources WHERE id = ?", (source_id,)).fetchone()
+        source = connection.execute(f"SELECT s.* FROM sources AS s WHERE s.id = ? AND {PROJECTION_ACCESS}",
+                                    (source_id, actor["id"])).fetchone()
         roles = self._project_roles(connection, actor)
         if source is None or not self._can_read(roles, source["project_id"], source["visibility"]):
             raise StoreError(404, "not_found")
@@ -281,6 +284,19 @@ class BackendStore:
             info["attachments"] = [dict(row) for row in connection.execute(
                 "SELECT id, name FROM attachments WHERE source_id = ? ORDER BY name", (source_id,)
             )]
+            origin = connection.execute("""
+                SELECT c.id AS container_id, c.name, g.origin
+                FROM source_projections AS p JOIN segments AS g ON g.id = p.segment_id
+                JOIN containers AS c ON c.id = g.container_id WHERE p.source_id = ?
+            """, (source_id,)).fetchone()
+            if origin:
+                roles = self._project_roles(connection, actor)
+                complete = all(row["project_id"] in roles for row in connection.execute(
+                    "SELECT project_id FROM container_projects WHERE container_id = ?", (origin["container_id"],),
+                ))
+                info["origin"] = {"container_id": origin["container_id"],
+                                  "container_name": origin["name"] if complete else None,
+                                  **json.loads(origin["origin"])}
             return info
 
     def source_file(self, actor, source_id, attachment_id=None):
@@ -310,7 +326,7 @@ class BackendStore:
         with self.database.connect() as connection:
             roles = self._project_roles(connection, actor)
             snapshot = (self.database.revision(connection), time())
-            scope, args = scope_filter(roles, [project], snapshot, inherit_unassigned_shared=True)
+            scope, args = scope_filter(roles, [project], snapshot, inherit_unassigned_shared=True, actor_id=actor["id"])
             with measure("fts"):
                 rows = connection.execute(f"""
                     SELECT s.id, s.project_id, s.name

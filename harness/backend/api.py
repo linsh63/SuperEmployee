@@ -13,6 +13,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import AwareDatetime, BaseModel, ConfigDict, EmailStr, Field, SecretStr, StrictBool
 
+from .inbox import InboxService
 from .knowledge import ChangeService
 from .regression import RegressionService
 from .runtime import measure, request_started_at, timings
@@ -49,6 +50,28 @@ class SourceInput(BaseModel):
     attachments: list[AttachmentInput] = Field(default_factory=list)
     applies_to: list[str] = Field(default_factory=list)
     governed: bool = False
+
+
+ContainerId = Annotated[str, Field(min_length=1, max_length=256)]
+ProjectAliases = Annotated[list[Annotated[str, Field(min_length=1, max_length=100)]], Field(max_length=20)]
+
+
+class ContainerInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    filename: Annotated[str, Field(min_length=1, max_length=255)]
+    kind: Literal["document", "meeting", "chat"]
+    content: Annotated[str, Field(min_length=1, max_length=500_000)]
+    project_ids: list[ContainerId] = Field(default_factory=list, max_length=100)
+    reader_ids: list[ContainerId] = Field(default_factory=list, max_length=100)
+    aliases: dict[ContainerId, ProjectAliases] = Field(default_factory=dict, max_length=100)
+
+
+class ConfirmAssignmentInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    project_id: ContainerId
+    confirmed: StrictBool
 
 
 class ProjectScope(BaseModel):
@@ -106,7 +129,17 @@ class ConfirmTaskInput(BaseModel):
     confirmed: StrictBool
 
 
+class DeliveryInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    operation_id: str = Field(min_length=1, max_length=120)
+    kind: Literal["answer", "change_review"]
+    resource_id: str = Field(min_length=1, max_length=256)
+    recipient_id: str = Field(min_length=1, max_length=256)
+
+
 def create_app(data_dir: Path, *, rate_limit=60, qa_model=None, embedder=None, knowledge_clock=None):
+    from harness.ingestion.service import MixedIngestion
     from harness.qa.providers import LocalBGE, ModelRequestError, configured_model
     from harness.qa.service import AnswerService
 
@@ -117,9 +150,12 @@ def create_app(data_dir: Path, *, rate_limit=60, qa_model=None, embedder=None, k
     changes = ChangeService(store, qa, knowledge_clock=knowledge_clock)
     regressions = RegressionService(changes)
     tasks = TaskService(changes)
+    inbox = InboxService(changes)
+    mixed = MixedIngestion(store, qa.model)
     app = FastAPI(title="Team Knowledge Harness")
     app.state.store = store
     app.state.qa = qa
+    app.state.inbox = inbox
     api = APIRouter(prefix="/api/v1")
 
     @app.middleware("http")
@@ -230,6 +266,28 @@ def create_app(data_dir: Path, *, rate_limit=60, qa_model=None, embedder=None, k
     def sources(project_id: str, actor: Actor):
         return store.list_sources(actor, project_id)
 
+    @api.post("/containers", status_code=202)
+    def ingest_container(body: ContainerInput, request: Request, actor: Actor):
+        return mixed.submit(actor, filename_value=body.filename, kind=body.kind, content=body.content,
+                            project_ids=body.project_ids, reader_ids=body.reader_ids, aliases=body.aliases,
+                            request_id=request.state.request_id)
+
+    @api.get("/containers/{container_id}")
+    def container_status(container_id: str, actor: Actor):
+        return mixed.status(actor, container_id)
+
+    @api.get("/containers/{container_id}/raw")
+    def container_raw(container_id: str, actor: Actor):
+        return FileResponse(mixed.raw(actor, container_id), media_type="text/plain",
+                            headers={"X-Content-Type-Options": "nosniff", "Cache-Control": "private, no-store"})
+
+    @api.post("/containers/{container_id}/segments/{segment_id}/assignment", status_code=202)
+    def confirm_assignment(container_id: str, segment_id: str, body: ConfirmAssignmentInput,
+                           request: Request, actor: Actor):
+        if not body.confirmed:
+            raise StoreError(422, "explicit_confirmation_required")
+        return mixed.confirm_assignment(actor, container_id, segment_id, body.project_id, request.state.request_id)
+
     @api.get("/sources/{source_id}")
     def source(source_id: str, actor: Actor):
         return store.source_info(actor, source_id)
@@ -328,6 +386,27 @@ def create_app(data_dir: Path, *, rate_limit=60, qa_model=None, embedder=None, k
     def notifications(actor: Actor):
         return [{"task_id": row["id"], "title": row["title"], "created_at": row["created_at"],
                  "unread": row["status"] == "pending"} for row in tasks.list_tasks(actor)]
+
+    @api.post("/inbox/deliveries", status_code=202)
+    def enqueue_delivery(body: DeliveryInput, actor: Actor):
+        with store.database.connect(write=True) as connection:
+            return inbox.enqueue(connection, actor, **body.model_dump())
+
+    @api.get("/inbox/deliveries/{delivery_id}")
+    def delivery_status(delivery_id: str, actor: Actor):
+        return inbox.delivery(actor, delivery_id)
+
+    @api.get("/inbox")
+    def inbox_messages(actor: Actor, limit: Annotated[int, Query(ge=1, le=100)] = 20):
+        return inbox.list_messages(actor, limit)
+
+    @api.get("/inbox/{message_id}")
+    def inbox_message(message_id: str, actor: Actor):
+        return inbox.message(actor, message_id)
+
+    @api.post("/inbox/{message_id}/read")
+    def read_inbox_message(message_id: str, actor: Actor):
+        return inbox.message(actor, message_id, mark_read=True)
 
     @app.get("/healthz")
     def health(response: Response):

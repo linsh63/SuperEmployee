@@ -194,7 +194,7 @@ class LocalReranker:
             raise RerankingUnavailable(type(error).__name__) from error
 
 
-PROMPT_VERSION = "m3-qa-v4"
+PROMPT_VERSION = "m3-qa-v5"
 PROMPTS = {
     "route": (
         "Identify the project or projects needed for this turn from the authorized catalog. "
@@ -210,13 +210,13 @@ PROMPTS = {
         "'这个项目', or '总共批了多少' does not identify a specific project and does not ask for a comparison "
         "or parallel answers (such as '分别', '对比', '各自', or '有什么不同'), choose action clarify and "
         "project_ids []. Do not guess which project the user means. "
-        "An explicit target can be a full project name, a short name, or a recognizable alias. For example, "
-        "'618专项' identifies '年中618促销与用户运营专项', and '旗舰店' identifies '旗舰店季度推广与电商运营专项' "
-        "when those matches are unique in the authorized catalog. If only one project is explicitly targeted, "
+        "An explicit target can be a full project name, a short name, or a recognizable alias. Resolve "
+        "short names against the authorized catalog and relevant context, and require a unique match. "
+        "If only one project is explicitly targeted, "
         "choose action search and return only the matched project's catalog ID, even if several projects are "
         "selected. Do not ask which project they mean. For a genuine comparison, include each targeted project. "
         "For search, write a concise, standalone, complete natural-language question in the user's language. "
-        "Keep every entity identifier exactly as written (for example TPOL004 and POL-004) and keep every "
+        "Keep every entity identifier exactly as written, including its punctuation and case. Keep every "
         "subquestion and constraint. Never return a space-separated keyword list. Preserve the original "
         "structure of a self-contained question without ambiguous references. "
         "For an unambiguous historical or future question, return knowledge_at as an ISO 8601 timestamp "

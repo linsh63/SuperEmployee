@@ -11,9 +11,11 @@ from time import sleep
 from pydantic import ValidationError
 import uvicorn
 
+from harness.ingestion.service import MixedIngestion
 from harness.qa.providers import EmbeddingUnavailable, LocalBGE, LocalReranker, RerankingUnavailable, configured_model
 from harness.qa.service import AnswerService
 from .api import Credentials, create_app
+from .inbox import InboxService
 from .knowledge import ChangeService
 from .regression import RegressionService
 from .store import BackendStore, StoreError
@@ -75,7 +77,9 @@ def main():
     qa = AnswerService(store, configured_model(), LocalBGE(options.data_dir / "models")) if options.qa_index else None
     changes = ChangeService(store, qa)
     regressions = RegressionService(changes) if qa is not None else None
+    mixed = MixedIngestion(store, qa.model) if qa is not None else None
     tasks = TaskService(changes)
+    inbox = InboxService(changes)
     if options.retry_embeddings:
         if qa is None:
             parser.error("--retry-embeddings requires --qa-index")
@@ -85,10 +89,12 @@ def main():
         try:
             work = store.process_next()
             dispatched = tasks.process_next()
-            work = work or dispatched
+            delivered = inbox.process_next()
+            work = work or dispatched or delivered
             if qa is not None:
                 indexed = qa.retriever.index_next()
-                work = work or indexed
+                attributed = mixed.process_next()
+                work = work or indexed or attributed
                 if not work and qa.model is not None:
                     work = regressions.process_next(qa)
         except sqlite3.OperationalError as error:
