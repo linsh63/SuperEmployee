@@ -129,6 +129,22 @@ class ReplayTests(unittest.TestCase):
         self.assertEqual(replay.call_args.kwargs["chain_ids"], ["chain-dev"])
         self.assertEqual([row["id"] for row in replay.call_args.args[4]], ["checkpoint-dev"])
 
+    def test_dev_checkpoint_plan_runs_only_the_requested_rows_without_loading_a_model(self):
+        args = ["--dataset", str(self.dataset), "--current-only", "--plan",
+                "--checkpoint", "checkpoint-dev", "--checkpoint", "checkpoint-dev"]
+        with (contextlib.redirect_stdout(StringIO()) as output,
+              patch("evaluation.m5_mixed.__main__.configured_model", side_effect=AssertionError("no API"))):
+            self.assertEqual(main(args), 0)
+        plan = json.loads(output.getvalue())
+        self.assertEqual((plan["checkpoint_ids"], plan["qa_runs"]), (["checkpoint-dev"], 1))
+        with (contextlib.redirect_stderr(StringIO()) as stderr, self.assertRaises(SystemExit),
+              patch("evaluation.m5_mixed.__main__.load_dataset", side_effect=AssertionError("do not open"))):
+            main([*args, "--split", "holdout", "--allow-holdout"])
+        self.assertIn("--checkpoint is Dev only", stderr.getvalue())
+        with contextlib.redirect_stderr(StringIO()) as stderr, self.assertRaises(SystemExit):
+            main([*args, "--checkpoint", "unknown"])
+        self.assertIn("unknown Dev checkpoint IDs: unknown", stderr.getvalue())
+
     def test_raw_chat_prefix_preserves_envelope_and_rechecks_scope_revocation(self):
         folder = self.dataset / "dev"
         container = self.runtime["containers"][0]

@@ -112,3 +112,44 @@ unset HARNESS_DISABLE_RERANK
 这两条链共 30 个检查点，其中 12 道问答和 16 个写侧检查。用确定性结果检查回答上下文串台和专项事实是否仍索引到正确项目，语义裁判可用 `--judge` 另行启用。
 
 复测项目选择时可只留 `--chain mixed-06`，使用新的输出目录。检查流程问题能否锁定项目并进入第二阶段检索，同时确认真正含糊的问题仍会澄清，回答上下文维持零串台。问题所需原文缺失时，从相应写侧检查点核对该记录是否已经索引。
+
+## 逐段引用专项复测
+
+这组复测包含 v19 中所需证据已进入生成上下文、但严格评分失利的 10 道题，以及原本通过的 5 道对照题。10 道里有 5 道只差引用，对照覆盖拍板、共享规范、群投递问答、项目澄清和多源组合。沿用冻结 Dev、模型及评分，使用已配置 DeepSeek 和异底模裁判的终端运行。
+
+```bash
+cd /media/data2/linsih/compose
+m5_python=/media/data2/linsih/compose_ref/rag/.m2-venv/bin/python
+export HARNESS_EMBEDDING_CACHE=/media/data2/linsih/compose_ref/rag/m2-runtime/models
+export HARNESS_RERANK_CACHE="$HARNESS_EMBEDDING_CACHE"
+unset HARNESS_DISABLE_RERANK
+
+"$m5_python" -B -m evaluation.m5_mixed \
+  --dataset .local/synthesis/corp-ops-v4-mixed-v2 --split dev \
+  --current-only --judge --timeout 60 --judge-timeout 70 \
+  --checkpoint mixed-01-qa-01 --checkpoint mixed-02-qa-01 \
+  --checkpoint mixed-02-qa-02 --checkpoint mixed-02-qa-06 \
+  --checkpoint mixed-03-qa-02 --checkpoint mixed-03-qa-03 \
+  --checkpoint mixed-03-qa-04 --checkpoint mixed-04-qa-03 \
+  --checkpoint mixed-04-qa-05 --checkpoint mixed-05-qa-06 \
+  --checkpoint mixed-01-qa-05 --checkpoint mixed-01-qa-06 \
+  --checkpoint mixed-03-qa-01 --checkpoint mixed-06-qa-04 \
+  --checkpoint mixed-07-qa-04 \
+  --output .local/evaluation/m5-v2-dev-v20-citations-15
+```
+
+`--checkpoint` 仅用于 Dev，可重复传参。加 `--plan` 可离线确认待跑题目。报告中的 `run.answer_parts` 记录每段答案的引用及对应的原文记录 ID，可结合生成上下文、严格门禁和裁判结果区分漏引与答错。按指定题目重跑仍经过正常的数据接入和检索流程。
+
+引用复核参考本地 RAGFlow 快照 `70ed4c9` 的 `internal/agentic_rag/evidence_registry.go`，引用 ID 始终解析到本轮实际交给模型的证据。Team Pulse 保留原有引用协议。多段回答或同轮有其他适用证据时，最多增加一次复核，用来补齐直接所问的细节、移除无关文字并修正引用。复核保留状态、项目适用范围和已引用的权威依据。
+
+运行下面的命令可单独回放 5 道兼有引用和内容或状态问题的 Dev 题。它们沿用冻结数据及正式判分。评测中涉及会议拍板的题同时重走写侧归属、Owner 身份核验和读侧状态判断。
+
+```bash
+"$m5_python" -B -m evaluation.m5_mixed \
+  --dataset .local/synthesis/corp-ops-v4-mixed-v2 --split dev \
+  --current-only --judge --timeout 60 --judge-timeout 70 \
+  --checkpoint mixed-01-qa-01 --checkpoint mixed-02-qa-02 \
+  --checkpoint mixed-03-qa-02 --checkpoint mixed-03-qa-03 \
+  --checkpoint mixed-05-qa-06 \
+  --output .local/evaluation/m5-v2-dev-v21-followup-5
+```

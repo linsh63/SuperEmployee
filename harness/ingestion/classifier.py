@@ -13,7 +13,7 @@ from harness.backend.store import SHARED_PROJECT, StoreError
 from harness.qa.chunking import _sentence_ranges, json_record_ranges
 
 
-PROMPT_VERSION = "mixed-attribution-v6"
+PROMPT_VERSION = "mixed-attribution-v7"
 BATCH_SIZE = 12
 BATCH_CHARS = 2000
 NEARBY = 2
@@ -23,6 +23,9 @@ LABEL = re.compile(r"^【([^】\n]{1,100})】\s*(.+)$")
 PROPOSAL = re.compile(r"提议|建议|待确认|待定|拟把|拟将|拟调整|考虑将|尚未确认|未生效")
 REFERENCE = re.compile(r"(?:按|照).{0,24}(?:那个|这个)(?:方案|口径)|就这么定")
 DECISION = re.compile(r"(?<!未)(?<!不)(?:正式拍板|同意发布|确认采用|最终确定|就这么定)")
+IN_RECORD_APPROVAL = re.compile(
+    r"(?:^|[，。！；：,:;!])\s*我(?:现在|在此)?拍板\s*(?=[：:，,。！!]|按|同意|决定|采用|确认|继续|不再)"
+)
 RULE_CONTEXT = re.compile(r"口径|规则|阈值|流程|审批|复核|标准")
 UNRESOLVED = re.compile(r"有冲突|不一致|对不上|待审核|待裁决|还没最终确认|需要明确|尚未同意|未同意发布|不同意发布")
 SCHEDULE_CHANGE = re.compile(r"(?:改期|延期|提前|延后)(?:到|至)|(?:改到|调整至).{0,24}(?:日|点|周|月)")
@@ -64,6 +67,8 @@ shared 仅用于适用全团队、且与具体业务专项无关的通用规范�
 等待审核的新口径、冲突或未确定的阈值使用 suspected_rule_change，保留完整记录里的旧口径与拟议差异。
 复述现行制度、共享规范或同步已生效规则属于 fact，即使发言人用了“确认”也一样。
 本轮明确批准、修改或驳回具体提议才属于 decision。改期和撤回分别标 schedule_change 与 cancellation。
+如果发言人明确在本条拍板一个调整方向，同时交代细则待定或过渡期继续执行旧流程，整条作为 decision；
+保留已定方向、未定细则和过渡条件。复述“之前已经拍板”或提议“请负责人拍板”并非本条发出决定。
 短确认结合单位自己的 context_ids 指向的已给内容，引用所指提议的单位 ID。如果存在多个合理指向，就
 ambiguous。proposal 和 decision 仅表示记录里的提议和拍板迹象，权限及规则是否生效由程序处理。
 返回 JSON，保留逐字证据和 ID。"""
@@ -291,16 +296,19 @@ def _parts(unit, attribution, allowed, context, positions, names):
                 explicit = specific
         if kind == "fact" and explicit - set(projects):
             kind, projects = "ambiguous", ()
-        if (kind in {"fact", "proposal", "decision"} and _rule_change(unit.text)
+        approves = IN_RECORD_APPROVAL.search(part.quote) is not None
+        if (kind in {"fact", "proposal", "decision"} and not approves and _rule_change(unit.text)
                 and (len(attributed_projects) == 1 or set(projects) <= disputed_projects)):
             kind = "suspected_rule_change"
         if kind in {"fact", "decision"} and CANCELLATION.search(part.quote):
             kind = "cancellation"
         if kind in {"fact", "decision"} and SCHEDULE_CHANGE.search(part.quote):
             kind = "schedule_change"
-        if kind == "fact" and PROPOSAL.search(part.quote):
+        if kind in {"fact", "proposal"} and approves:
+            kind = "decision"
+        elif kind == "fact" and PROPOSAL.search(part.quote):
             kind = "proposal"
-        restates_rule = RESTATEMENT.search(part.quote) and not NEW_RULE.search(part.quote)
+        restates_rule = not approves and RESTATEMENT.search(part.quote) and not NEW_RULE.search(part.quote)
         if kind == "decision" and restates_rule:
             kind = "fact"
         elif kind == "fact" and DECISION.search(part.quote) and not restates_rule:

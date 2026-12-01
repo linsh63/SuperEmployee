@@ -239,10 +239,13 @@ def _summary_text(report):
 
 
 def run_replay(dataset, runtime, gold, manifest, checkpoints, output, model, judge=None, *, timeout=25,
-               worker_factory=frozen_process, include_current=False, current_only=False, embedder=None, chain_ids=()):
+               worker_factory=frozen_process, include_current=False, current_only=False, embedder=None,
+               chain_ids=(), checkpoint_ids=()):
     metadata = _run_metadata(manifest, runtime["split"], model, judge, timeout=timeout)
     if chain_ids:
         metadata["chain_ids"] = sorted(set(chain_ids))
+    if checkpoint_ids:
+        metadata["checkpoint_ids"] = sorted(set(checkpoint_ids))
     modes = (CURRENT,) if current_only else (*MODES, CURRENT) if include_current else MODES
     if current_only:
         metadata["modes"] = list(modes)
@@ -345,6 +348,8 @@ def main(argv=None):
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument("--pilot", action="store_true", help="select up to 24 category-balanced checkpoints")
     selection.add_argument("--all", action="store_true", help="run all checkpoints, resuming completed rows")
+    selection.add_argument("--checkpoint", action="append", default=[], metavar="CHECKPOINT_ID",
+                           help="run only the specified Dev checkpoints; may be repeated")
     parser.add_argument("--chain", action="append", default=[], metavar="CHAIN_ID",
                         help="limit replay to one or two Dev chains; repeat to select another")
     parser.add_argument("--plan", action="store_true", help="validate and list checkpoints without running models")
@@ -357,8 +362,13 @@ def main(argv=None):
     parser.add_argument("--judge-timeout", type=int)
     args = parser.parse_args(argv)
     chain_ids = sorted(set(args.chain))
-    if not (args.pilot or args.all or chain_ids):
-        parser.error("select --pilot, --all, or --chain CHAIN_ID")
+    checkpoint_ids = sorted(set(args.checkpoint))
+    if not (args.pilot or args.all or chain_ids or checkpoint_ids):
+        parser.error("select --pilot, --all, --chain CHAIN_ID, or --checkpoint CHECKPOINT_ID")
+    if checkpoint_ids and args.split != "dev":
+        parser.error("--checkpoint is Dev only")
+    if checkpoint_ids and chain_ids:
+        parser.error("--checkpoint cannot be combined with --chain")
     if chain_ids and args.split != "dev":
         parser.error("--chain is Dev only")
     if len(chain_ids) > 2:
@@ -374,7 +384,8 @@ def main(argv=None):
         parser.error("timeouts must be positive")
     try:
         runtime, gold, manifest = load_dataset(dataset, args.split)
-        checkpoints = select_checkpoints(runtime, pilot=args.pilot, chain_ids=chain_ids)
+        checkpoints = select_checkpoints(runtime, pilot=args.pilot, chain_ids=chain_ids,
+                                         checkpoint_ids=checkpoint_ids)
     except (OSError, ValueError, KeyError) as error:
         parser.error(str(error))
     if args.plan:
@@ -394,6 +405,8 @@ def main(argv=None):
         suffix = ("current-only-" if args.current_only else "current-") + suffix
     if chain_ids:
         suffix += "-chains-" + sha256(json.dumps(chain_ids).encode("utf-8")).hexdigest()[:12]
+    if checkpoint_ids:
+        suffix += "-checks-" + sha256(json.dumps(checkpoint_ids).encode("utf-8")).hexdigest()[:12]
     output = (args.output or Path(f".local/evaluation/m5-mixed-{args.split}-{suffix}")).resolve()
     v3_frozen = Path(".local/synthesis/zh-enterprise-v3-max").resolve()
     if output.is_relative_to(dataset) or output.is_relative_to(v3_frozen):
@@ -412,7 +425,7 @@ def main(argv=None):
     try:
         report = run_replay(dataset, runtime, gold, manifest, checkpoints, output, model, judge,
                             timeout=args.timeout, include_current=args.include_current, current_only=args.current_only,
-                            chain_ids=chain_ids)
+                            chain_ids=chain_ids, checkpoint_ids=checkpoint_ids)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         parser.exit(1, f"{parser.prog}: {error}\n")
     print(f"Report: {output / 'report.json'}")

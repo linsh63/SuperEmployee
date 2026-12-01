@@ -247,6 +247,20 @@ class MixedIngestionTests(unittest.TestCase):
         self.assertEqual([(part.kind, part.project_ids) for part in segments],
                          [("decision", (self.a,)), ("fact", ("shared",))])
 
+    def test_in_record_approval_wins_over_the_word_proposal_but_reporting_does_not(self):
+        approved = "试运行的调整提议，我拍板按新版流程准备，正式通知前仍按现行规则执行。"
+        reported = "同事问我是否要拍板；这只是一个调整提议。"
+        units = split_units(json.dumps({"minutes": [{"id": "a", "text": approved},
+                                                   {"id": "b", "text": reported}]}),
+                            structured=True, kind="meeting")
+        self.model.script_attribution({
+            "u1": [fragment(approved, "fact", [self.a])],
+            "u2": [fragment(reported, "fact", [self.a])],
+        })
+        segments, _ = classify(units, [{"id": self.a, "name": "甲项目", "aliases": []}], self.model)
+        self.assertEqual([(row.text, row.kind) for row in segments],
+                         [(approved, "decision"), (reported, "proposal")])
+
     def test_project_fact_mislabelled_shared_retains_recall_in_its_project_only(self):
         local = "甲项目对照组的巡检上限为十八项。"
         general = "公司统一规定全体员工的办公设备须登记。"

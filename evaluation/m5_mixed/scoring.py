@@ -10,7 +10,7 @@ from .replay import MODES
 PILOT_LIMIT = 24
 
 
-def select_checkpoints(runtime, *, pilot=False, chain_ids=()):
+def select_checkpoints(runtime, *, pilot=False, chain_ids=(), checkpoint_ids=()):
     checkpoints = runtime["checkpoints"]
     if chain_ids:
         requested = set(chain_ids)
@@ -18,6 +18,12 @@ def select_checkpoints(runtime, *, pilot=False, chain_ids=()):
         if unknown:
             raise ValueError("unknown Dev chain IDs: " + ", ".join(sorted(unknown)))
         checkpoints = [row for row in checkpoints if row["chain_id"] in requested]
+    if checkpoint_ids:
+        requested = set(checkpoint_ids)
+        unknown = requested - {row["id"] for row in checkpoints}
+        if unknown:
+            raise ValueError("unknown Dev checkpoint IDs: " + ", ".join(sorted(unknown)))
+        checkpoints = [row for row in checkpoints if row["id"] in requested]
     ordered = sorted(checkpoints, key=lambda row: (datetime.fromisoformat(row["at"]), row["id"]))
     if not pilot or len(ordered) <= PILOT_LIMIT:
         return ordered

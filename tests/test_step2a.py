@@ -13,7 +13,8 @@ from harness.backend import create_app
 from harness.backend.group_answers import GROUP_PRIVATE_NOTICE
 from harness.ingestion.classifier import classify, split_units
 from harness.ingestion.service import MixedIngestion
-from harness.qa.service import AnswerService, Resolution
+from harness.qa.providers import ModelRequestError
+from harness.qa.service import AnswerService, Draft, Resolution
 
 
 class Embeddings:
@@ -277,6 +278,128 @@ class Step2ATests(unittest.TestCase):
         self.assertTrue(any("followup" in item["locator"] for item in result["citations"]))
         self.assertFalse(any(item["source_id"] == unrelated for item in result["citations"]))
 
+    def test_answer_parts_bind_each_claim_and_review_can_select_better_support(self):
+        values = [
+            ("登记", "线上申请走资产登记系统。"),
+            ("转述", "群内转述：资产审批由值班经理负责。"),
+            ("原文", "资产流程：线上申请由值班经理审批。"),
+        ]
+        sources = {key: self.source(self.a, value) for key, value in values}
+        hidden = self.source(self.b, "乙项目的资产审批由采购组负责。")
+        self.drain()
+        original = self.model.complete
+        reviewed = []
+
+        def complete(task, payload):
+            if task == "respond":
+                self.assertTrue(payload["cite_per_part"])
+                by_source = {row["source_id"]: row["id"] for row in payload["evidence"]}
+                self.assertNotIn(hidden, by_source)
+                return {"status": "answered", "answer": None, "answer_parts": [
+                    {"text": "通过资产登记系统申请。", "citation_ids": [by_source[sources["登记"]]]},
+                    {"text": "由值班经理审批。", "citation_ids": [by_source[sources["转述"]]]},
+                ]}
+            if task == "review_answer_citations":
+                reviewed.append(payload)
+                return {"parts": [
+                    {"part_index": 0, "citation_ids": ["unseen:1"]},
+                    {"part_index": 1, "citation_ids": [f'{sources["原文"]}:1']},
+                ]}
+            return original(task, payload)
+
+        self.model.complete = complete
+        body = {"question": "甲项目资产怎么登记？找谁审批？"}
+        result = self.ask(headers=self.auth(self.member), **body)
+        self.assertEqual(result["answer"], "通过资产登记系统申请。\n\n由值班经理审批。")
+        self.assertEqual([row["source_id"] for row in result["citations"]], [sources["登记"], sources["原文"]])
+        self.assertEqual(len(reviewed), 1)
+        seen = {row["source_id"] for row in reviewed[0]["evidence"]}
+        self.assertEqual(seen, set(sources.values()))
+        run = self.qa.run(self.member, result["run_id"])
+        self.assertEqual(run["answer_parts"], [
+            {"text": "通过资产登记系统申请。", "citation_ids": [f'{sources["登记"]}:1']},
+            {"text": "由值班经理审批。", "citation_ids": [f'{sources["原文"]}:1']},
+        ])
+
+        def unavailable(task, payload):
+            if task == "review_answer_citations":
+                raise ModelRequestError(task, "http_503", 3)
+            return complete(task, payload)
+
+        self.model.complete = unavailable
+        result = self.ask(headers=self.auth(self.member), **body)
+        self.assertEqual(result["status"], "answered")
+        self.assertEqual([row["source_id"] for row in result["citations"]], [sources["登记"], sources["转述"]])
+
+        def ungrounded(task, payload):
+            if task == "respond":
+                return {"status": "answered", "answer_parts": [{"text": "审批人是甲。", "citation_ids": ["unseen:1"]}]}
+            return complete(task, payload)
+
+        self.model.complete = ungrounded
+        response = self.client.post("/api/v1/qa/ask", headers=self.auth(self.member), json=body)
+        self.assertEqual((response.status_code, response.json()["code"]), (502, "invalid_model_output"))
+
+    def test_part_review_preserves_original_project_and_pending_authority(self):
+        rows = [
+            {"id": "pending", "applicable_project_ids": [self.a], "knowledge_version_id": None},
+            {"id": "published", "applicable_project_ids": [self.a], "knowledge_version_id": "v1"},
+            {"id": "decision", "applicable_project_ids": [self.a], "knowledge_version_id": None,
+             "change_evidence": {"kind": "owner_decision", "owner_verified": True}},
+            {"id": "local", "applicable_project_ids": [self.a], "knowledge_version_id": None},
+            {"id": "neighbor", "applicable_project_ids": [self.b], "knowledge_version_id": None},
+        ]
+        draft = Draft.model_validate({"status": "pending_confirmation", "answer_parts": [
+            {"text": "甲项目本轮仍有冲突待确认。", "citation_ids": ["pending", "published"]},
+            {"text": "甲项目此前已确认相关安排。", "citation_ids": ["decision"]},
+        ]})
+        draft = draft.with_parts(draft.answer_parts)
+        timestamp = datetime.now(timezone.utc).timestamp()
+        state = {"actor": self.admin, "projects": [self.a, self.b], "question": "规则的冲突处理进展如何？",
+                 "intent": "conflict", "snapshot": (1, timestamp), "now": timestamp, "search_first": True,
+                 "evidence": rows, "pending_ids": ["pending"], "model_metrics": {"calls": 0, "usage": {}}}
+        self.qa.retriever.evidence_visible = lambda *_args, **_kwargs: True
+
+        def review(task, payload):
+            self.assertEqual(task, "review_answer_citations")
+            self.assertEqual(payload["status"], "pending_confirmation")
+            return {"parts": [
+                {"part_index": 0, "citation_ids": ["local"]},
+                {"part_index": 1, "citation_ids": ["decision", "neighbor"]},
+            ]}
+
+        self.model.complete = review
+        reviewed = self.qa._review_answer_citations(state, draft)["draft"]
+        self.assertEqual(reviewed, draft)
+        self.assertEqual(state["model_metrics"]["calls"], 1)
+
+    def test_answer_review_can_fill_requested_details_and_prune_unrelated_prose(self):
+        primary = self.source(self.a, "平台迁移的自有容量是80台，对照集群容量是110台。")
+        policy = self.source(self.a, "平台迁移本周起分两批执行。")
+        unrelated = self.source(self.a, "平台迁移简报没有列出采购预算。")
+        self.drain()
+        original = self.model.complete
+
+        def complete(task, payload):
+            if task == "respond":
+                by_source = {row["source_id"]: row["id"] for row in payload["evidence"]}
+                return {"status": "answered", "answer_parts": [
+                    {"text": "自有容量80台。", "citation_ids": [by_source[primary]]},
+                    {"text": "本周起分两批执行。", "citation_ids": [by_source[policy]]},
+                    {"text": "简报未列采购预算。", "citation_ids": [by_source[unrelated]]},
+                ]}
+            if task == "review_answer_citations":
+                return {"parts": [
+                    {"part_index": 0, "text": "自有容量80台，对照集群110台。", "citation_ids": [f"{primary}:1"]},
+                    {"part_index": 1, "text": "未验证的执行安排。", "citation_ids": ["unseen:1"]},
+                    {"part_index": 2, "omit": True},
+                ]}
+            return original(task, payload)
+
+        self.model.complete = complete
+        result = self.ask(question="甲项目平台迁移的容量对照值和执行批次分别是什么？")
+        self.assertEqual(result["answer"], "自有容量80台，对照集群110台。\n\n本周起分两批执行。")
+        self.assertEqual({row["source_id"] for row in result["citations"]}, {primary, policy})
     def test_inherited_shared_and_unprobed_ids_cannot_establish_a_direct_project_match(self):
         self.store.queue_import(self.admin, "shared", "safety.txt", "公司每周统一做设备巡检。",
                                 [], "project", "test", applies_to=[self.a, "shared"])
@@ -751,6 +874,49 @@ class Step2ATests(unittest.TestCase):
         answer = self.ask(question="甲项目加急申请的批准上限是多少？")
         self.assertEqual(answer["status"], "insufficient_evidence")
         self.assertTrue(answer["citations"])
+
+    def test_confirmed_current_workflow_is_not_blocked_by_distinct_future_details(self):
+        baseline = "目前设备领用仍由当班主管登记，再交仓管发放。"
+        decision = "设备领用的线上签批方向已经确认，细则另定，正式通知前继续按旧流程执行。"
+        proposal = "设备领用建议改为线上签批，现行登记发放口径不一致，具体切换时间待审核。"
+        current = self.source(self.a, baseline)
+        self.model.project = self.a
+        self.model.kinds = {decision: "decision", proposal: "suspected_rule_change"}
+        now = datetime.now(timezone.utc)
+        submit = self.client.post("/api/v1/containers", headers=self.headers, json={
+            "kind": "meeting", "filename": "transition.json", "project_ids": [self.a],
+            "content": json.dumps({"minutes": [{"id": "d", "text": decision}, {"id": "p", "text": proposal}]}),
+            "record_provenance": {
+                "d": {"author_id": self.admin["id"], "occurred_at": (now - timedelta(milliseconds=1)).isoformat()},
+                "p": {"author_id": self.member["id"], "occurred_at": now.isoformat()},
+            },
+        })
+        self.assertEqual(submit.status_code, 202, submit.text)
+        self.drain()
+        original = self.model.complete
+        self.model.intent = "decision_and_rule"
+
+        def complete(task, data):
+            if task == "assess_changes":
+                self.assertTrue(any(row["source_id"] == current for row in data["evidence"]))
+                self.assertTrue(any(row.get("change_evidence", {}).get("kind") == "owner_decision"
+                                    for row in data["evidence"]))
+                blocking = data["pending_ids"] if "切换时间" in data["question"] else []
+                return {"relevant_pending_ids": data["pending_ids"], "blocking_pending_ids": blocking}
+            if task == "respond":
+                if "切换时间" in data["question"]:
+                    self.assertEqual(data["required_status"], "pending_confirmation")
+                    self.assertTrue(any(proposal in row["text"] for row in data["evidence"]))
+                else:
+                    self.assertIsNone(data["required_status"])
+                    self.assertFalse(any(proposal in row["text"] for row in data["evidence"]))
+                    self.assertTrue(any(decision in row["text"] for row in data["evidence"]))
+            return original(task, data)
+
+        self.model.complete = complete
+        self.assertEqual(self.ask(question="甲项目现在设备怎么领用，线上审批已经生效了吗？")["status"], "answered")
+        self.assertEqual(self.ask(question="甲项目设备领用有争议的切换时间确认了吗？")["status"],
+                         "pending_confirmation")
 
     def test_empty_locked_scope_cannot_become_answered(self):
         original = self.model.complete

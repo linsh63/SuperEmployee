@@ -371,6 +371,7 @@ class ChainReplay:
         latency = round((perf_counter() - started) * 1000, 2)
         public = body if group and response.status_code == 200 else None
         failure = None
+        answer_parts = []
         run_id = body.get("run_id")
         if group and response.status_code == 200:
             # The group response deliberately omits the private run ID.
@@ -385,8 +386,9 @@ class ChainReplay:
                 failure["first_failure"] = first_failure
             answer = {"status": failure["code"], "answer": None, "citations": []}
         elif run_id:
-            answer = _http(self.client.get(f"/api/v1/runs/{run_id}", headers=self._headers(actor_key)), 200)
-            answer = {key: answer[key] for key in ("status", "answer", "citations", "scope_issue")}
+            record = _http(self.client.get(f"/api/v1/runs/{run_id}", headers=self._headers(actor_key)), 200)
+            answer = {key: record[key] for key in ("status", "answer", "citations", "scope_issue")}
+            answer_parts = record.get("answer_parts", [])
         else:
             answer = body
         searches = [trace for trace in self.searches if trace.get("stage") != "probe"]
@@ -413,6 +415,10 @@ class ChainReplay:
             "reranked": any(trace["reranked"] for trace in self.searches) if self.searches else None,
             "latency_ms": latency,
         }
+        if answer_parts:
+            result["answer_parts"] = [
+                {**part, "record_ids": _anchors(self.chunk_anchors, part["citation_ids"])} for part in answer_parts
+            ]
         if first_failure is not None:
             result.update(first_failure=first_failure, provider_retry_count=provider_retries,
                           provider_recovered=failure is None)
