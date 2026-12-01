@@ -10,8 +10,15 @@ from .replay import MODES
 PILOT_LIMIT = 24
 
 
-def select_checkpoints(runtime, *, pilot=False):
-    ordered = sorted(runtime["checkpoints"], key=lambda row: (datetime.fromisoformat(row["at"]), row["id"]))
+def select_checkpoints(runtime, *, pilot=False, chain_ids=()):
+    checkpoints = runtime["checkpoints"]
+    if chain_ids:
+        requested = set(chain_ids)
+        unknown = requested - {row["chain_id"] for row in checkpoints}
+        if unknown:
+            raise ValueError("unknown Dev chain IDs: " + ", ".join(sorted(unknown)))
+        checkpoints = [row for row in checkpoints if row["chain_id"] in requested]
+    ordered = sorted(checkpoints, key=lambda row: (datetime.fromisoformat(row["at"]), row["id"]))
     if not pilot or len(ordered) <= PILOT_LIMIT:
         return ordered
     buckets = {}
@@ -171,6 +178,15 @@ def aggregate(rows, *, judged, modes=MODES):
         clean_checks = [item["score"] for item in qa]
         status = Counter(item["run"]["answer"]["status"] for item in qa)
         provider_failures = [item["run"]["failure"]["code"] for item in qa if item["run"]["failure"]]
+        qa_provider_fail = sum(
+            (item["run"].get("failure") or {}).get("code") == "model_unavailable" for item in qa
+        )
+        qa_business_fail = sum(
+            not item["score"]["deterministic_pass"]
+            and (item["run"].get("failure") or {}).get("code") != "model_unavailable"
+            for item in qa
+        )
+        qa_provider_recovered = sum(bool(item["run"].get("provider_recovered")) for item in qa)
         stage_hits = {
             stage: sum(bool(check.get("cross_project_records", {}).get(stage)) for check in clean_checks)
             for stage in ("candidates", "context", "citations")
@@ -189,6 +205,9 @@ def aggregate(rows, *, judged, modes=MODES):
             "status_ok": sum(check["status_ok"] for check in clean_checks),
             "status_counts": dict(status),
             "model_failures": dict(Counter(provider_failures)),
+            "qa_provider_failures": qa_provider_fail,
+            "qa_business_failures": qa_business_fail,
+            "qa_provider_retry_recovered": qa_provider_recovered,
             "deterministic_pass": sum(check["deterministic_pass"] for check in clean_checks),
             "complete_citation_pass": sum(reference_required) if reference_required else None,
             "complete_citation_checked": len(reference_required) if mode != "direct" else None,
@@ -207,7 +226,18 @@ def aggregate(rows, *, judged, modes=MODES):
         }
         if mode not in MODES:
             write = [item["score"] for item in group if item["kind"] == "write"]
-            deliveries = [item["score"] for item in group if item["kind"] == "delivery"]
+            delivery_rows = [item for item in group if item["kind"] == "delivery"]
+            deliveries = [item["score"] for item in delivery_rows]
+            delivery_provider_fail = sum(
+                item["score"]["deterministic_pass"] is False
+                and ((item["run"].get("group_run") or {}).get("failure") or {}).get("code") == "model_unavailable"
+                for item in delivery_rows
+            )
+            delivery_business_fail = sum(
+                item["score"]["deterministic_pass"] is False
+                and ((item["run"].get("group_run") or {}).get("failure") or {}).get("code") != "model_unavailable"
+                for item in delivery_rows
+            )
             summary[mode].update(
                 write_evaluated=len(write), write_state_pass=sum(bool(item["state_pass"]) for item in write),
                 write_full_pass=sum(item["deterministic_pass"] is True for item in write),
@@ -218,6 +248,8 @@ def aggregate(rows, *, judged, modes=MODES):
                 automatic_event_action_pass=sum(item["automatic_event_action_ok"] is True for item in write),
                 delivery_evaluated=sum(item["deterministic_pass"] is not None for item in deliveries),
                 delivery_pass=sum(item["deterministic_pass"] is True for item in deliveries),
+                delivery_provider_failures=delivery_provider_fail,
+                delivery_business_failures=delivery_business_fail,
                 qa_focus_context_with_forbidden_records=sum(
                     bool(item["score"].get("focus_forbidden_records", [])) for item in qa
                 ),

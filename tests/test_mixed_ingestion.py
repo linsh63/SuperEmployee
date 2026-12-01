@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 
 from harness.backend import create_app
 from harness.backend.__main__ import main
+from harness.backend.store import StoreError
 from harness.ingestion.service import MixedIngestion
 from harness.ingestion.classifier import classify, split_units
 
@@ -246,6 +247,71 @@ class MixedIngestionTests(unittest.TestCase):
         self.assertEqual([(part.kind, part.project_ids) for part in segments],
                          [("decision", (self.a,)), ("fact", ("shared",))])
 
+    def test_project_fact_mislabelled_shared_retains_recall_in_its_project_only(self):
+        local = "甲项目对照组的巡检上限为十八项。"
+        general = "公司统一规定全体员工的办公设备须登记。"
+        self.model.script_attribution({"u1": [fragment(local.rstrip("。"), "fact", ["shared"])],
+                                       "u2": [fragment(general, "fact", ["shared"])]})
+        container = self.submit(f"{local}\n\n{general}", project_ids=[self.a, self.b, "shared"])
+        self.drain()
+        own, shared = self.status(container)["segments"]
+        self.assertEqual((own["kind"], own["project_ids"]), ("fact", [self.a]))
+        self.assertEqual((shared["kind"], shared["project_ids"]), ("fact", ["shared"]))
+        for project in (self.a, self.b, "shared"):
+            evidence, _ = self.qa.retriever.search(self.admin, [project], "巡检和办公设备登记")
+            sources = {row["source_id"] for row in evidence}
+            self.assertEqual(own["source_id"] in sources, project == self.a)
+        self.model.complete_json.assert_called_once()
+
+    def test_shared_mixed_project_unit_gets_one_retry_to_split(self):
+        left = "甲项目需做实地巡检"
+        right = "乙项目用线上复核"
+        text = f"{left}，{right}。"
+        units = split_units(text, structured=False, kind="document")
+        self.model.script_attribution({"u1": [fragment(text, "fact", ["shared"])]},
+                                      {"u1": [fragment(left, "fact", [self.a]),
+                                              fragment(right, "fact", [self.b])]})
+        projects = [{"id": self.a, "name": "甲项目", "aliases": []},
+                    {"id": self.b, "name": "乙项目", "aliases": []},
+                    {"id": "shared", "name": "团队共享", "aliases": []}]
+        segments, calls = classify(units, projects, self.model)
+        self.assertEqual(calls, 2)
+        self.assertEqual([part.project_ids for part in segments], [(self.a,), (self.b,)])
+
+    def test_document_scope_review_uses_whole_passages_and_prior_attribution(self):
+        first = "《入库设备复检手册》规定，仓库班长先核对清单；后续由值班员登记。"
+        followup = "上述手册另要求保存签收凭证。"
+        general = "所有部门的办公场地都须张贴急救联系方式。"
+        units = split_units(f"{first}\n\n{followup}\n\n{general}", structured=False, kind="document")
+        self.assertEqual([unit.text for unit in units], [first, followup, general])
+        self.model.script_attribution({"u1": [fragment(first, "fact", [self.a])],
+                                       "u2": [fragment(followup, "fact", [self.b])],
+                                       "u3": [fragment(general, "ambiguous")]},
+                                      {"u1": [fragment(first, "fact", [self.a])],
+                                       "u2": [fragment(followup, "fact", [self.a])],
+                                       "u3": [fragment(general, "fact", ["shared"])]})
+        projects = [{"id": self.a, "name": "甲项目", "aliases": []},
+                    {"id": self.b, "name": "乙项目", "aliases": []},
+                    {"id": "shared", "name": "团队共享", "aliases": []}]
+        segments, calls = classify(units, projects, self.model, review_scope=True)
+        self.assertEqual(calls, 2)
+        self.assertEqual([part.project_ids for part in segments], [(self.a,), (self.a,), ("shared",)])
+        payload = self.model.complete_json.call_args.args[2]
+        self.assertEqual([item["id"] for item in payload["units"]], ["u1", "u2", "u3"])
+        first_context = next(item for item in payload["context"] if item["id"] == "u1")
+        self.assertEqual(first_context["initial_scope"], [{"kind": "fact", "project_ids": [self.a]}])
+
+    def test_full_unit_attribution_keeps_the_original_text_verbatim(self):
+        text = "临时库位按申请材料标识；过期时由保管员核对。"
+        units = split_units(text, structured=False, kind="document")
+        self.model.script_attribution({"u1": [fragment(None, "fact", [self.a])]})
+        projects = [{"id": self.a, "name": "甲项目", "aliases": []}]
+        segments, calls = classify(units, projects, self.model)
+        self.assertEqual(calls, 1)
+        part, = segments
+        self.assertEqual((part.kind, part.project_ids, part.text), ("fact", (self.a,), text))
+        self.assertEqual(text[part.origin.char_start:part.origin.char_end], text)
+
     def test_existing_worker_indexes_mixed_projection(self):
         container = self.submit("【甲项目】已确认预算上限为500元。")
         args = ["harness.backend", "--data-dir", str(self.root), "worker", "--qa-index", "--once"]
@@ -316,3 +382,49 @@ class MixedIngestionTests(unittest.TestCase):
             row = conn.execute("SELECT status, error FROM containers WHERE id = ?", (container,)).fetchone()
             self.assertEqual(tuple(row), ("failed", "access_revoked"))
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM sources").fetchone()[0], 0)
+
+    def test_long_fact_ending_with_reference_phrase_is_not_promoted_to_decision(self):
+        long_fact = ("甲项目验收基线包含三项核心指标：一是流程单据回传时效不超过两小时，"
+                     "二是巡检抽查覆盖率不低于九成，三是季度复盘材料须在月底前归档，后面都按这个口径。")
+        explicit = "甲项目正式拍板将抽查覆盖率固定为九成，就这么定。"
+        raw = json.dumps({"messages": [{"id": "m1", "text": long_fact}, {"id": "m2", "text": explicit}]})
+        units = split_units(raw, structured=True, kind="chat")
+        self.model.script_attribution({
+            "u1": [fragment(long_fact, "fact", [self.a])],
+            "u2": [fragment(explicit, "fact", [self.a])],
+        })
+        segments, _ = classify(units, [{"id": self.a, "name": "甲项目", "aliases": []}], self.model)
+        self.assertEqual([segment.kind for segment in segments], ["fact", "decision"])
+
+    def test_mixed_ingestion_retries_once_on_model_unavailable_and_serializes_retry(self):
+        text = "甲项目的审批上限按300元执行。"
+        raw = json.dumps({"messages": [{"id": "m1", "text": text}]})
+        self.model.script_attribution({"u1": [fragment(text, "fact", [self.a])]})
+        container = self.submit(raw, kind="chat", filename="群聊.json")
+        seen_workers = []
+        original_classify = classify
+
+        def flaky_classify(*args, **kwargs):
+            seen_workers.append(kwargs.get("workers"))
+            if len(seen_workers) == 1:
+                raise StoreError(503, "model_unavailable")
+            return original_classify(*args, **kwargs)
+
+        with patch("harness.ingestion.service.classify", side_effect=flaky_classify):
+            self.assertTrue(self.ingestion.process_next())
+            mid = self.status(container)
+            self.assertEqual((mid["status"], mid["error"]), ("queued", "model_unavailable"))
+            self.assertTrue(self.ingestion.process_next())
+            done = self.status(container)
+            self.assertEqual((done["status"], done["error"]), ("classified", None))
+        self.assertEqual(seen_workers, [3, 1])
+
+        other = self.submit(json.dumps({"messages": [{"id": "m2", "text": "甲项目补充说明。"}]}),
+                            kind="chat", filename="群聊2.json")
+        with patch("harness.ingestion.service.classify", side_effect=StoreError(503, "model_unavailable")):
+            self.assertTrue(self.ingestion.process_next())
+            self.assertEqual(self.status(other)["status"], "queued")
+            self.assertTrue(self.ingestion.process_next())
+            failed = self.status(other)
+            self.assertEqual((failed["status"], failed["error"]), ("failed", "model_unavailable"))
+            self.assertFalse(self.ingestion.process_next())

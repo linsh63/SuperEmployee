@@ -154,7 +154,17 @@ class CollaborationRun:
         self.request("GET", f"/matters/{target['id']}", actor=PEER, status=404)
         before = self.ask("滨海项目目前已正式生效的工单复核规则写的是几天？")
         said = self.ask("滨海项目 Owner 在群里拍板的工单复核期限是几天？")
-        self.check("decision_is_citable_before_formal_publication", cited(said, decision_sources, AFTER),
+        message = self.request("GET", f"/containers/{posted['id']}")
+        # One original remark can be projected as a decision and a separate
+        # factual qualifier. The verified decision itself must still be cited.
+        same_record_sources = {
+            segment["source_id"] for segment in message["segments"]
+            if segment["source_id"] and segment["project_ids"] == [a]
+            and segment["origin"]["record_id"] == posted["event_id"]
+        }
+        self.check("decision_is_citable_before_formal_publication",
+                   bool(decision_sources) and cited(said, decision_sources | same_record_sources, AFTER,
+                                                    required=decision_sources),
                    run_id=said.get("run_id"))
         self.check("old_published_rule_applies_before_release", cited(before, {base_source}, BEFORE),
                    run_id=before.get("run_id"))
@@ -192,9 +202,11 @@ class CollaborationRun:
                    confirmed and confirmed["status"] == "confirmed", task_id=confirmed["id"] if confirmed else None)
 
 
-def cited(answer, allowed, duration):
+def cited(answer, allowed, duration, *, required=()):
     cited_sources = {item["source_id"] for item in answer.get("citations", [])}
     if answer.get("status") != "answered" or not cited_sources or not cited_sources <= allowed:
+        return False
+    if required and cited_sources.isdisjoint(required):
         return False
     number = {BEFORE: "[2２两二]", AFTER: "[3３三]", ADJACENT: "[5５五]"}[duration]
     text = answer["answer"].replace("*", "").replace("`", "")

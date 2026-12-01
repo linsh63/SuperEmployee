@@ -88,6 +88,47 @@ class ReplayTests(unittest.TestCase):
             main([*args, "--split", "holdout"])
         self.assertIn("--allow-holdout", stderr.getvalue())
 
+    def test_dev_chain_selection_keeps_timeline_and_deduplicates_requests(self):
+        row = self.runtime["checkpoints"][0]
+        runtime = {**self.runtime, "checkpoints": [
+            dict(row, id="one-later", chain_id="one", at="2026-11-30T15:00:00+08:00"),
+            dict(row, id="other", chain_id="other"),
+            dict(row, id="two-first", chain_id="two"),
+            dict(row, id="one-earlier", chain_id="one"),
+        ]}
+        args = ["--dataset", str(self.dataset), "--current-only", "--chain", "two",
+                "--chain", "one", "--chain", "two", "--plan"]
+        with (patch("evaluation.m5_mixed.__main__.load_dataset", return_value=(runtime, self.gold, self.manifest)),
+              contextlib.redirect_stdout(StringIO()) as output,
+              patch("evaluation.m5_mixed.__main__.configured_model", side_effect=AssertionError("no API"))):
+            self.assertEqual(main(args), 0)
+        plan = json.loads(output.getvalue())
+        self.assertEqual(plan["chain_ids"], ["one", "two"])
+        self.assertEqual(plan["checkpoint_ids"], ["one-earlier", "two-first", "one-later"])
+
+    def test_chain_errors_do_not_start_the_model_or_open_holdout(self):
+        args = ["--dataset", str(self.dataset), "--all", "--plan"]
+        with (contextlib.redirect_stderr(StringIO()) as stderr, self.assertRaises(SystemExit),
+              patch("evaluation.m5_mixed.__main__.load_dataset", side_effect=AssertionError("do not load"))):
+            main([*args, "--split", "holdout", "--allow-holdout", "--chain", "chain-dev"])
+        self.assertIn("Dev", stderr.getvalue())
+        with contextlib.redirect_stderr(StringIO()) as stderr, self.assertRaises(SystemExit):
+            main([*args, "--chain", "unknown"])
+        self.assertIn("unknown", stderr.getvalue())
+        with (contextlib.redirect_stderr(StringIO()) as stderr, self.assertRaises(SystemExit),
+              patch("evaluation.m5_mixed.__main__.load_dataset", side_effect=AssertionError("do not load"))):
+            main([*args, "--chain", "a", "--chain", "b", "--chain", "c"])
+        self.assertIn("at most two", stderr.getvalue())
+
+    def test_chain_run_forwards_selection_without_all_or_pilot(self):
+        args = ["--dataset", str(self.dataset), "--chain", "chain-dev"]
+        with (patch("evaluation.m5_mixed.__main__.configured_model", return_value=Model()),
+              patch("evaluation.m5_mixed.__main__.run_replay", return_value={"status": "completed"}) as replay,
+              contextlib.redirect_stdout(StringIO())):
+            self.assertEqual(main(args), 0)
+        self.assertEqual(replay.call_args.kwargs["chain_ids"], ["chain-dev"])
+        self.assertEqual([row["id"] for row in replay.call_args.args[4]], ["checkpoint-dev"])
+
     def test_raw_chat_prefix_preserves_envelope_and_rechecks_scope_revocation(self):
         folder = self.dataset / "dev"
         container = self.runtime["containers"][0]
@@ -154,6 +195,9 @@ class ReplayTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "resume metadata"):
             run_replay(self.dataset, self.runtime, self.gold, self.manifest, selected, output,
                        SimpleNamespace(name="other"), worker_factory=factory)
+        with self.assertRaisesRegex(ValueError, "resume metadata"):
+            run_replay(self.dataset, self.runtime, self.gold, self.manifest, selected, output,
+                       Model(), worker_factory=factory, chain_ids=["chain-dev"])
 
     def test_current_only_runs_no_legacy_worker_and_retries_independent_judge(self):
         output = self.root / "current"

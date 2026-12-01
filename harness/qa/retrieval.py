@@ -328,13 +328,21 @@ class SQLiteRetriever:
         active, active_args = active_version("p", snapshot)
         placeholders = ", ".join("?" for _ in shortlist)
         rows = connection.execute(f"""
-            SELECT c.id, c.source_id, c.ordinal, c.body, s.project_id, s.name, p.version_id, g.origin,
-                   e.kind AS change_kind, e.occurred_at, e.owner_verified
+            SELECT c.id, c.source_id, c.ordinal, c.body, s.project_id, s.name, p.version_id,
+                   g.origin, g.container_id, origin.kind AS origin_kind,
+                   e.kind AS change_kind, e.occurred_at, e.owner_verified,
+                   COALESCE(e.occurred_at, cp.occurred_at) AS record_occurred_at,
+                   me.matter_id, mt.state AS matter_state
             FROM qa_chunks AS c JOIN sources AS s ON s.id = c.source_id
             LEFT JOIN knowledge_publications AS p ON p.source_id = s.id AND {active}
             LEFT JOIN source_projections AS xp ON xp.source_id = s.id
             LEFT JOIN segments AS g ON g.id = xp.segment_id
+            LEFT JOIN containers AS origin ON origin.id = g.container_id
+            LEFT JOIN container_record_provenance AS cp
+                ON cp.container_id = g.container_id AND cp.record_id = json_extract(g.origin, '$.record_id')
             LEFT JOIN segment_change_evidence AS e ON e.source_id = s.id
+            LEFT JOIN matter_events AS me ON me.source_id = s.id AND me.status = 'linked'
+            LEFT JOIN matters AS mt ON mt.id = me.matter_id
             WHERE c.id IN ({placeholders})
         """, (*active_args, *shortlist)).fetchall()
         by_id = {row["id"]: row for row in rows}
@@ -367,9 +375,16 @@ class SQLiteRetriever:
                 "project_id": project, "text": row["body"], "locator": locator,
                 "applicable_project_ids": applicability[source], "knowledge_version_id": row["version_id"],
             }
+            if row["origin"]:
+                entry.update(origin_container_id=row["container_id"], origin_start=origin["char_start"],
+                             origin_kind=row["origin_kind"])
+            if row["record_occurred_at"] is not None:
+                entry["record_occurred_at"] = row["record_occurred_at"]
             if row["change_kind"]:
                 entry["change_evidence"] = {"kind": row["change_kind"], "occurred_at": row["occurred_at"],
                                             "owner_verified": bool(row["owner_verified"])}
+                if row["matter_id"]:
+                    entry.update(matter_id=row["matter_id"], matter_state=row["matter_state"])
             evidence.append(entry)
         return evidence
 
@@ -477,12 +492,33 @@ class SQLiteRetriever:
                 )
                 SELECT source_id, id FROM ranked WHERE rank <= 3 ORDER BY source_id, rank
             """, (*by_source, *args)).fetchall()
-            related = self._evidence(connection, list(dict.fromkeys(row["id"] for row in links)),
+            earlier_links = connection.execute(f"""
+                WITH ranked AS (
+                    SELECT pending.source_id, c.id, ROW_NUMBER() OVER (
+                        PARTITION BY pending.source_id
+                        ORDER BY decision.occurred_at DESC, decision.kind = 'cancellation' DESC, c.ordinal
+                    ) AS rank
+                    FROM matter_events AS pending
+                    JOIN segment_change_evidence AS event ON event.source_id = pending.source_id
+                    JOIN matter_events AS resolved ON resolved.matter_id = pending.matter_id AND resolved.status = 'linked'
+                    JOIN segment_change_evidence AS decision ON decision.source_id = resolved.source_id
+                    JOIN sources AS s ON s.id = resolved.source_id
+                    JOIN sources AS p ON p.id = pending.source_id AND p.project_id = s.project_id
+                    JOIN qa_chunks AS c ON c.source_id = s.id
+                    WHERE pending.source_id IN ({placeholders}) AND pending.status = 'linked'
+                        AND event.owner_verified = 0
+                        AND decision.occurred_at < event.occurred_at AND s.status = 'ready' AND {scope}
+                )
+                SELECT source_id, id FROM ranked WHERE rank <= 2 ORDER BY source_id, rank
+            """, (*by_source, *args)).fetchall()
+            related_ids = list(dict.fromkeys([*(row["id"] for row in links), *(row["id"] for row in earlier_links)]))
+            related = self._evidence(connection, related_ids,
                                      roles, projects, snapshot, actor["id"], "decisions")
         for link in links:
             for item in by_source[link["source_id"]]:
                 item.setdefault("resolution_ids", []).append(link["id"])
-        return [*evidence, *related]
+        known = {item["id"] for item in evidence}
+        return [*evidence, *(item for item in related if item["id"] not in known)]
 
     def _linked_evidence(self, actor, projects, snapshot, evidence):
         """Recover explicitly linked excerpts in the same scope and snapshot."""

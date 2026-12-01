@@ -9,11 +9,11 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from harness.backend.store import StoreError
+from harness.backend.store import SHARED_PROJECT, StoreError
 from harness.qa.chunking import _sentence_ranges, json_record_ranges
 
 
-PROMPT_VERSION = "mixed-attribution-v3"
+PROMPT_VERSION = "mixed-attribution-v6"
 BATCH_SIZE = 12
 BATCH_CHARS = 2000
 NEARBY = 2
@@ -22,7 +22,7 @@ RECORD_CHARS = 420
 LABEL = re.compile(r"^【([^】\n]{1,100})】\s*(.+)$")
 PROPOSAL = re.compile(r"提议|建议|待确认|待定|拟把|拟将|拟调整|考虑将|尚未确认|未生效")
 REFERENCE = re.compile(r"(?:按|照).{0,24}(?:那个|这个)(?:方案|口径)|就这么定")
-DECISION = re.compile(r"(?<!未)(?<!不)(?:正式拍板|同意发布|确认采用|最终确定|" + REFERENCE.pattern + ")")
+DECISION = re.compile(r"(?<!未)(?<!不)(?:正式拍板|同意发布|确认采用|最终确定|就这么定)")
 RULE_CONTEXT = re.compile(r"口径|规则|阈值|流程|审批|复核|标准")
 UNRESOLVED = re.compile(r"有冲突|不一致|对不上|待审核|待裁决|还没最终确认|需要明确|尚未同意|未同意发布|不同意发布")
 SCHEDULE_CHANGE = re.compile(r"(?:改期|延期|提前|延后)(?:到|至)|(?:改到|调整至).{0,24}(?:日|点|周|月)")
@@ -50,8 +50,16 @@ projects 是唯一可用项目目录，已知别名可帮助定位。目录外�
 按 units 的顺序返回 {"results":[{"id":"单位ID","parts":[{"quote":"逐字原文","kind":"fact",
 "project_ids":["项目ID"],"reference_ids":[]}]}]}。每条单位都有至少一个 part。按原文顺序覆盖整个 text，
 之间可省略空白和分隔标点。项目切换时分成可独立引用的连续原文，交叉依赖留作一条 cross_project。
+若整个单位只需一个 part，quote 填 null，系统直接引用完整原文。只有拆分单位时才复制逐字引文。
 kind 为 fact、proposal、decision、suspected_rule_change、schedule_change、cancellation、
-cross_project、ambiguous 或 noise。事实和变更记录各有一个确定项目，团队通则才能归 shared。
+cross_project、ambiguous 或 noise。事实和变更记录各有一个确定项目。
+shared 仅用于适用全团队、且与具体业务专项无关的通用规范。判断的是这段材料在此处支持哪个议题，
+不是标题是否写着“规范”，也不是材料是否被多个团队读到。只要记录服务于目录中某个专项的主题、
+业务对象、任务或指标，就归该专项。即使记录来自通用底稿、写在部门文件中、或被用作共同参照，
+只要它在当前材料中是专项的依据，仍属于该专项。用项目全称、别名和语义识别专项。
+遇到“同一规范”“上述报告”“这组数据”等承接句，在 context_ids 指向的原文中找实际所指，不按相邻顺序猜。
+如果下一句明确说明前一句数据是某专项的依据，前一句也应归该专项。并列多个专项时按各自所指归属，
+无法独立拆出的依赖用 cross_project。归属缺少足够证据时用 ambiguous，禁止用 shared 兜底。
 拿不准就 ambiguous，闲聊 noise。噪声的 project_ids 为空。部门作为审批或申请的接收方不等于项目归属。
 等待审核的新口径、冲突或未确定的阈值使用 suspected_rule_change，保留完整记录里的旧口径与拟议差异。
 复述现行制度、共享规范或同步已生效规则属于 fact，即使发言人用了“确认”也一样。
@@ -96,7 +104,7 @@ class Segment:
 
 class Part(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
-    quote: str = Field(min_length=1, max_length=650)
+    quote: str | None = Field(min_length=1, max_length=650)
     kind: Literal["fact", "proposal", "decision", "suspected_rule_change", "schedule_change",
                   "cancellation", "cross_project", "ambiguous", "noise"]
     project_ids: list[str] = Field(max_length=12)
@@ -150,12 +158,21 @@ def structured_records(text, kind):
 
 
 def split_units(text, *, structured, kind):
-    inputs = structured_records(text, kind) if structured else [(text, Origin(0, len(text)), None)]
+    if not structured and kind == "document":
+        # Keep paragraphs intact so a follow-on clause can see its subject.
+        start = 0
+        inputs = []
+        for separator in re.finditer(r"(?:\n[^\S\n]*){2,}", text):
+            inputs.append((text[start:separator.start()], Origin(start, separator.start()), None))
+            start = separator.end()
+        inputs.append((text[start:], Origin(start, len(text)), None))
+    else:
+        inputs = structured_records(text, kind) if structured else [(text, Origin(0, len(text)), None)]
     units = []
     for body, origin, reply in inputs:
         trimmed = body.strip()
         start = len(body) - len(body.lstrip())
-        ranges = ([(start, start + len(trimmed))] if structured and 0 < len(trimmed) <= RECORD_CHARS
+        ranges = ([(start, start + len(trimmed))] if (structured or kind == "document") and 0 < len(trimmed) <= RECORD_CHARS
                   else _sentence_ranges(body, 0, len(body)))
         for start, end in ranges:
             units.append(Unit(f"u{len(units) + 1}", body[start:end], origin.cut(start, end), reply))
@@ -240,10 +257,15 @@ def _batches(indices, units):
 def _parts(unit, attribution, allowed, context, positions, names):
     result = []
     cursor = 0
-    attributed_projects = {project for part in attribution.parts for project in part.project_ids}
-    disputed_projects = {p for part in attribution.parts for p in part.project_ids
+    parts = attribution.parts
+    if any(part.quote is None for part in parts):
+        if len(parts) != 1:
+            return None
+        parts = [parts[0].model_copy(update={"quote": unit.text})]
+    attributed_projects = {project for part in parts for project in part.project_ids}
+    disputed_projects = {p for part in parts for p in part.project_ids
                          if part.kind == "suspected_rule_change" or UNRESOLVED.search(part.quote)}
-    for part in attribution.parts:
+    for part in parts:
         start = unit.text.find(part.quote, cursor)
         projects = tuple(dict.fromkeys(part.project_ids))
         if (start < 0 or unit.text[cursor:start].strip(SEPARATORS)
@@ -256,7 +278,18 @@ def _parts(unit, attribution, allowed, context, positions, names):
         if any(context[key] >= positions[unit.id] for key in part.reference_ids):
             return None
         kind = part.kind
-        if kind == "fact" and explicit_projects(part.quote, names) - set(projects):
+        explicit = explicit_projects(part.quote, names) if kind == "fact" or projects == (SHARED_PROJECT,) else set()
+        if projects == (SHARED_PROJECT,) and (kind == "fact" or kind in CHANGE_KINDS):
+            if label := LABEL.fullmatch(part.quote):
+                if explicit == {SHARED_PROJECT}:
+                    explicit = explicit | explicit_projects(label[2], names)
+            specific = explicit - {SHARED_PROJECT}
+            if len(specific) > 1:
+                return None  # Ask the existing repair pass to split or mark a cross-project relation.
+            if specific:
+                projects = (next(iter(specific)),)
+                explicit = specific
+        if kind == "fact" and explicit - set(projects):
             kind, projects = "ambiguous", ()
         if (kind in {"fact", "proposal", "decision"} and _rule_change(unit.text)
                 and (len(attributed_projects) == 1 or set(projects) <= disputed_projects)):
@@ -279,7 +312,7 @@ def _parts(unit, attribution, allowed, context, positions, names):
     return result if not unit.text[cursor:].strip(SEPARATORS) else None
 
 
-def classify(units, projects, model, *, before_call=lambda: None, workers=1):
+def classify(units, projects, model, *, before_call=lambda: None, workers=1, review_scope=False):
     """Run rules, short model windows and at most one targeted supplement per unit."""
     names = project_names(projects)
     allowed = {project["id"] for project in projects}
@@ -309,11 +342,21 @@ def classify(units, projects, model, *, before_call=lambda: None, workers=1):
                            "context_ids": [units[j].id for j in contexts[i]]} for i in batch],
                 "context": [{"id": units[j].id, "text": units[j].text} for j in context_ids],
             }
+            if repair:
+                for row, index in zip(payload["context"], context_ids, strict=True):
+                    row["initial_scope"] = [{"kind": part.kind, "project_ids": list(part.project_ids)}
+                                            for part in resolved[index]]
             before_call()
             try:
                 prompt = INSTRUCTIONS
                 if repair:
-                    prompt += "\n请重新核对这些单位的原文、项目 ID 和引证。quote 必须能逐字定位，禁止补写或改写。"
+                    prompt += ("\n请重新核对这些单位的原文、项目 ID 和引证。完整单位使用 null。"
+                               "拆分时引文必须能逐字定位，禁止补写或改写。")
+                    prompt += "如一处引文涉及多个专项，按实际归属拆分或标 cross_project。"
+                    prompt += (" initial_scope 是邻段的第一次判断，仅供核对。续述条款如果继续引用同一文件或议题，"
+                               "优先用条款的业务对象和适用条件核对先行主题，而不是套用上一段的项目。"
+                               "相似文件名或业务术语不足以继承范围。独立适用全体成员的制度仍可归 shared。"
+                               "逐字保留每段能独立引用的完整口径。")
                 raw, _ = model.complete_json("attribute_segments", prompt, payload, max_tokens=4800)
             except StoreError as error:
                 if error.code != "invalid_model_output" and not (repair and error.code == "model_unavailable"):
@@ -371,7 +414,13 @@ def classify(units, projects, model, *, before_call=lambda: None, workers=1):
             by_number[key].append(i)
         if unit.origin.record_id:
             by_record[unit.origin.record_id].append(i)
-    evaluate(sorted(invalid | supplements.keys()), lambda i: supplements.get(i, nearby(i)), repair=True)
+    scope_checks = set()
+    if review_scope and SHARED_PROJECT in allowed and len(allowed) > 1:
+        # A fact may already have a specific but incorrect scope. Recheck both
+        # specific and shared facts in the same mixed document.
+        scope_checks = {i for i in hard if any(part.kind in {"fact", "ambiguous"} for part in resolved[i])}
+    evaluate(sorted(invalid | supplements.keys() | scope_checks),
+             lambda i: supplements.get(i, nearby(i)), repair=True)
 
     output = []
     for i, parts in sorted(resolved.items()):

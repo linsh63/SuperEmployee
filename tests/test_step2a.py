@@ -140,6 +140,201 @@ class Step2ATests(unittest.TestCase):
         self.assertEqual(self.model.calls[-1][1]["evidence"], [])
         self.assertEqual(self.ask(scope_project_ids=[self.a])["status"], "answered")
 
+    def test_only_a_direct_match_can_resolve_overlapping_project_topics(self):
+        local = self.source(self.a, "托盘交接先验收，再由仓管登记。")
+        other = self.source(self.b, "托盘采购走供应商比价与预算复核。")
+        self.drain()
+        original = self.model.complete
+
+        def complete(task, data):
+            if task == "select_projects":
+                row = next(row for row in data["evidence"] if row["source_id"] == local)
+                return {"action": action, "project_ids": candidates,
+                        "direct_evidence": {self.a: [row["id"]], self.b: [row["id"]]}}
+            return original(task, data)
+
+        self.model.complete = complete
+        for action, candidates in (("clarify", [self.a, self.b]), ("insufficient", [])):
+            with self.subTest(action=action):
+                result = self.ask(question="托盘验收和交接登记该按什么顺序？")
+                self.assertEqual(result["status"], "answered")
+                self.assertEqual(result["scope"]["project_ids"], [self.a])
+                self.assertEqual({row["source_id"] for row in self.model.calls[-1][1]["evidence"]}, {local})
+                self.assertNotIn(other, {row["source_id"] for row in result["citations"]})
+
+    def test_two_direct_matches_require_clarification_even_if_model_picks_one(self):
+        self.source(self.a, "试制物料由仓管验收。")
+        self.source(self.b, "试制物料由质量员验收。")
+        self.drain()
+        original = self.model.complete
+
+        def complete(task, data):
+            if task == "select_projects":
+                direct = {row["project_id"]: [row["id"]] for row in data["evidence"]}
+                return {"action": "select", "project_ids": [self.a], "direct_evidence": direct}
+            return original(task, data)
+
+        self.model.complete = complete
+        result = self.ask(question="这边的试制物料由谁验收？")
+        self.assertEqual(result["status"], "clarify")
+        self.assertEqual(set(result["scope_issue"]["candidate_project_ids"]), {self.a, self.b})
+        self.assertEqual(self.model.calls[-1][1]["evidence"], [])
+
+    def test_underspecified_reference_preserves_supported_alternatives_only(self):
+        first = self.source(self.a, "叉车交接先试车，再由仓管登记。")
+        second = self.source(self.b, "装卸设备采购走安全验收，经采购主管审批。")
+        self.drain()
+        original = self.model.complete
+
+        def complete(task, data):
+            if task == "select_projects":
+                direct = next(row["id"] for row in data["evidence"] if row["source_id"] == first)
+                related = next(row["id"] for row in data["evidence"] if row["source_id"] == second)
+                return {"action": "select", "project_ids": [self.a], "scope_reference": reference,
+                        "direct_evidence": {self.a: [direct]},
+                        "plausible_evidence": {self.b: [related if valid else direct]}}
+            return original(task, data)
+
+        self.model.complete = complete
+        cases = [
+            ("刚才会上提到的验收和登记要求该怎么办？", "underspecified", True, "clarify"),
+            ("叉车交接试车和登记该按什么顺序？", "specific", True, "answered"),
+            ("刚才会上提到的验收和登记要求该怎么办？", "underspecified", False, "answered"),
+        ]
+        for question, reference, valid, expected in cases:
+            with self.subTest(reference=reference, valid=valid):
+                result = self.ask(question=question)
+                self.assertEqual(result["status"], expected)
+                if expected == "clarify":
+                    self.assertEqual(set(result["scope_issue"]["candidate_project_ids"]), {self.a, self.b})
+                    self.assertEqual(self.model.calls[-1][1]["evidence"], [])
+                    record = self.qa.run(self.admin, result["run_id"])
+                    self.assertTrue(all(stage["stage"] == "probe" for stage in record["retrieval"]))
+                else:
+                    self.assertEqual(result["scope"]["project_ids"], [self.a])
+                    self.assertEqual([item["source_id"] for item in result["citations"]], [first])
+
+    def test_corroborated_subject_can_resolve_scope_without_project_keywords(self):
+        subject = "临时仓储设备通电核验申请单"
+        first = self.source(self.a, f"{subject}交值班员初审。")
+        self.source(self.a, f"{subject}经仓库主管确认后归档。")
+        self.source(self.b, "采购新设备的用电验收由工程组复核。")
+        self.drain()
+        original = self.model.complete
+
+        def complete(task, data):
+            if task == "interpret":
+                return {"intent": "current", "subject_texts": ["现场设备检查", subject]}
+            if task == "select_projects":
+                raise AssertionError("a corroborated subject already resolved the scope")
+            return original(task, data)
+
+        self.model.complete = complete
+        result = self.ask(question=f"现场设备检查和{subject}由谁先审？")
+        self.assertEqual((result["status"], result["scope"]["project_ids"]), ("answered", [self.a]))
+        run = self.qa.run(self.admin, result["run_id"])
+        self.assertIn(first, {ref["source_id"] for ref in run["context_refs"]})
+        self.assertTrue(all(trace["project_ids"] == [self.a] for trace in run["retrieval"]
+                            if trace["stage"] == "retrieve"))
+
+    def test_citation_verification_adds_only_an_authorized_followup_supporting_the_answer(self):
+        decision = "决定仍由仓库主管审批设备入库。"
+        followup = "办理时，设备入库审批由仓库主管签署。"
+        self.model.project = self.a
+        self.model.kinds = {decision: "decision"}
+        data = {"kind": "meeting", "filename": "intake.json", "project_ids": [self.a],
+                "content": json.dumps({"minutes": [{"id": "decision", "text": decision},
+                                                   {"id": "followup", "text": followup}]}),
+                "record_provenance": {"decision": {"author_id": self.admin["id"],
+                                                     "occurred_at": datetime.now(timezone.utc).isoformat()}}}
+        submit = self.client.post("/api/v1/containers", headers=self.headers, json=data)
+        self.assertEqual(submit.status_code, 202)
+        rule = "库存管理原始手册规定，设备入库审批由仓库主管签署。"
+        document = self.client.post("/api/v1/containers", headers=self.headers, json={
+            "kind": "document", "filename": "rules.txt", "project_ids": [self.a], "content": rule,
+        })
+        self.assertEqual(document.status_code, 202)
+        unrelated = self.source(self.a, "设备报废由财务审批。")
+        self.drain()
+        original = self.model.complete
+
+        def complete(task, payload):
+            if task == "verify_implementation_citations":
+                candidates = payload["candidates"]
+                self.assertEqual(len(candidates), 2)
+                self.assertTrue(any(followup in row["text"] for row in candidates))
+                self.assertTrue(any(rule in row["text"] for row in candidates))
+                self.assertFalse(any(row["source_id"] == unrelated for row in candidates))
+                return {"citation_ids": [*[row["id"] for row in candidates], "unseen-source:1"]}
+            return original(task, payload)
+
+        self.model.complete = complete
+        result = self.ask(question="甲项目设备入库实际按谁审批？")
+        self.assertEqual(result["status"], "answered")
+        self.assertEqual(len(result["citations"]), 3)
+        self.assertEqual(len([item for item in result["citations"] if item.get("change_evidence", {}).get("kind")
+                              == "owner_decision"]), 1)
+        self.assertTrue(any("followup" in item["locator"] for item in result["citations"]))
+        self.assertFalse(any(item["source_id"] == unrelated for item in result["citations"]))
+
+    def test_inherited_shared_and_unprobed_ids_cannot_establish_a_direct_project_match(self):
+        self.store.queue_import(self.admin, "shared", "safety.txt", "公司每周统一做设备巡检。",
+                                [], "project", "test", applies_to=[self.a, "shared"])
+        self.source(self.b, "运营日报每天登记。")
+        self.drain()
+        original = self.model.complete
+
+        def complete(task, data):
+            if task == "select_projects":
+                row = next(row for row in data["evidence"] if row["probe_project_id"] == self.a)
+                self.assertEqual(row["project_id"], "shared")
+                return {"action": "select", "project_ids": [self.a],
+                        "direct_evidence": {self.a: [row["id"]], "unavailable": ["missing"]}}
+            return original(task, data)
+
+        self.model.complete = complete
+        result = self.ask(question="具体设备检修预算是多少？")
+        self.assertEqual(result["status"], "insufficient_evidence")
+        self.assertEqual(self.model.calls[-1][1]["evidence"], [])
+
+    def test_unrecognized_route_action_keeps_only_verified_direct_scope(self):
+        shared = self.source("shared", "公司食堂统一使用员工卡结算。")
+        self.source(self.a, "项目活动餐券须交指定人员签收。")
+        self.drain()
+        original = self.model.complete
+
+        def complete(task, data):
+            if task == "select_projects":
+                row = next(row for row in data["evidence"] if row["source_id"] == shared)
+                return {"action": "team_shared", "scope_reference": "general_policy", "project_ids": [self.a],
+                        "direct_evidence": {"shared": [row["id"]]}}
+            return original(task, data)
+
+        self.model.complete = complete
+        result = self.ask(question="公司食堂怎么结算？")
+        self.assertEqual(result["status"], "answered")
+        self.assertEqual(result["scope"], {"kind": "team_shared"})
+        self.assertEqual([item["source_id"] for item in result["citations"]], [shared])
+
+    def test_current_answer_does_not_expose_unapproved_proposals(self):
+        procedure = "设备领用须先登记，再由保管员核对。"
+        proposal = "建议将设备领用登记改成交回后补录。"
+        self.source(self.a, procedure)
+        self.model.project = self.a
+        self.model.kinds = {proposal: "proposal"}
+        response = self.client.post("/api/v1/containers", headers=self.headers, json={
+            "kind": "meeting", "filename": "materials.json", "project_ids": [self.a],
+            "content": json.dumps({"minutes": [{"id": "proposal", "text": proposal}]}),
+        })
+        self.assertEqual(response.status_code, 202)
+        self.drain()
+        result = self.ask(question="甲项目现在的设备领用流程是什么？")
+        self.assertEqual(result["status"], "answered")
+        self.assertFalse(any(proposal in row["text"] for row in self.model.calls[-1][1]["evidence"]))
+        self.model.intent = "discussion"
+        self.ask(question="甲项目对设备领用提出过哪些建议？")
+        self.assertTrue(any(proposal in row["text"] for row in self.model.calls[-1][1]["evidence"]))
+
     def test_project_clarification_wins_over_pending_even_if_responder_misclassifies(self):
         self.source(self.a, "试点费用额度是十万元。")
         self.source(self.b, "试点费用额度是八万元。")
@@ -338,6 +533,167 @@ class Step2ATests(unittest.TestCase):
         selected, removed = AnswerService._resolve_changes([pending], evidence, invalid)
         self.assertEqual(selected, [verified])
         self.assertEqual(removed, {"p"})
+
+    def test_settled_restatement_requires_same_matter_and_non_owner_pending(self):
+        def change(key, project, kind, at, *, owner=False, matter=None):
+            entry = {"id": key, "source_id": key, "project_id": project,
+                     "change_evidence": {"kind": kind, "occurred_at": at, "owner_verified": owner}}
+            if matter is not None:
+                entry["matter_id"] = matter
+            return entry
+
+        earlier = change("d1", self.a, "owner_decision", 10, owner=True, matter="m1")
+        later_non_owner = change("p1", self.a, "suspected_rule_change", 20, owner=False, matter="m1")
+        later_owner = change("p2", self.a, "suspected_rule_change", 20, owner=True, matter="m1")
+        other_matter = change("p3", self.a, "suspected_rule_change", 20, owner=False, matter="m2")
+        no_matter = change("p4", self.a, "suspected_rule_change", 20, owner=False)
+        cross_project = change("d2", self.b, "owner_decision", 10, owner=True, matter="m1")
+        unverified = change("d3", self.a, "owner_decision", 10, owner=False, matter="m1")
+        evidence = {row["id"]: row for row in (earlier, later_non_owner, later_owner, other_matter,
+                                               no_matter, cross_project, unverified)}
+
+        # Valid same-matter settled restatement suppresses the stale non-Owner pending record.
+        selected, removed = AnswerService._resolve_changes(
+            [later_non_owner], evidence, [],
+            settled_restatements=[Resolution(pending_id="p1", resolver_id="d1")],
+        )
+        self.assertEqual(selected, [earlier])
+        self.assertEqual(removed, {"p1"})
+
+        # Guard checks: Owner reopening, different/missing matter, cross-project, or unverified resolver are rejected.
+        for pending, resolver_id in (
+            (later_owner, "d1"),
+            (other_matter, "d1"),
+            (no_matter, "d1"),
+            (later_non_owner, "d2"),
+            (later_non_owner, "d3"),
+        ):
+            selected, removed = AnswerService._resolve_changes(
+                [pending], evidence, [],
+                settled_restatements=[Resolution(pending_id=pending["id"], resolver_id=resolver_id)],
+            )
+            self.assertEqual(selected, [pending])
+            self.assertEqual(removed, set())
+
+    def test_earlier_same_matter_decision_surfaces_for_assessment_without_auto_resolving(self):
+        self.model.project = self.a
+        opening = "提议把专项预算改成按季度统筹。"
+        decision = "专项预算正式拍板继续单独核算，不做季度统筹。"
+        restatement = "有人还在反复提议按季度统筹，和现行专项预算口径有冲突，待确认。"
+        self.model.kinds = {opening: "proposal", decision: "decision", restatement: "suspected_rule_change"}
+        original_json = self.model.complete_json
+
+        def complete_json(task, instructions, data, *, max_tokens):
+            if task == "link_matter":
+                return {"action": "link", "matter_id": data["candidates"][0]["id"]}, {}
+            return original_json(task, instructions, data, max_tokens=max_tokens)
+
+        self.model.complete_json = complete_json
+        with self.store.database.connect() as conn:
+            granted = conn.execute("SELECT MAX(observed_at) FROM membership_history").fetchone()[0]
+        at = datetime.fromtimestamp(granted, timezone.utc) + timedelta(milliseconds=1)
+        submitted = self.client.post("/api/v1/containers", headers=self.headers, json={
+            "kind": "chat", "filename": "budget-chat.json", "project_ids": [self.a],
+            "reader_ids": [self.admin["id"], self.member["id"]],
+            "content": json.dumps({"messages": [
+                {"id": "q0", "text": opening},
+                {"id": "d", "text": decision},
+                {"id": "p", "text": restatement},
+            ]}),
+            "record_provenance": {
+                "q0": {"author_id": self.member["id"], "occurred_at": at.isoformat()},
+                "d": {"author_id": self.admin["id"], "occurred_at": (at + timedelta(milliseconds=2)).isoformat()},
+                "p": {"author_id": self.member["id"], "occurred_at": (at + timedelta(milliseconds=5)).isoformat()},
+            },
+        })
+        self.assertEqual(submitted.status_code, 202, submitted.text)
+        self.source(self.a, "现行方案未规定季度统筹方式。")
+        self.drain()
+        while self.app.state.matters.process_next():
+            pass
+
+        changes, _ = self.qa.retriever.search(self.admin, [self.a], "专项预算季度统筹", channel="pending_changes")
+        pending_row = next(row for row in changes if restatement in row["text"])
+        decision_row = next(row for row in changes if decision in row["text"])
+        self.assertEqual(pending_row["matter_id"], decision_row["matter_id"])
+        self.assertNotIn("resolution_ids", pending_row)
+
+        original_complete = self.model.complete
+        suppress = {"enabled": True}
+
+        def complete(task, data):
+            if task != "assess_changes":
+                return original_complete(task, data)
+            self.model.calls.append((task, data))
+            ids = {text: row["id"] for row in data["evidence"] for text in (decision, restatement) if text in row["text"]}
+            self.assertIn(decision, ids)
+            self.assertIn(restatement, ids)
+            if suppress["enabled"]:
+                return {
+                    "relevant_pending_ids": [ids[restatement]],
+                    "settled_restatements": [{"pending_id": ids[restatement], "resolver_id": ids[decision]}],
+                }
+            return {"relevant_pending_ids": [ids[restatement]]}
+
+        self.model.complete = complete
+        answered = self.ask(question="现行方案是否规定专项预算季度统筹？")
+        self.assertEqual(answered["status"], "answered")
+        self.assertIn("继续单独核算", answered["answer"])
+        respond_evidence = self.model.calls[-1][1]["evidence"]
+        self.assertFalse(any(restatement in row["text"] for row in respond_evidence))
+        self.assertTrue(any(decision in row["text"] for row in respond_evidence))
+        self.assertTrue(all("matter_id" not in row and "matter_state" not in row for row in respond_evidence))
+
+        suppress["enabled"] = False
+        pending_ans = self.ask(question="现行方案是否规定专项预算季度统筹？")
+        self.assertEqual(pending_ans["status"], "pending_confirmation")
+
+    def test_projected_fact_exposes_occurred_at_cst_in_respond_evidence(self):
+        self.model.project = self.a
+        fact = "专项设备巡检须由值班组在每日班前登记。"
+        with self.store.database.connect() as conn:
+            granted = conn.execute("SELECT MAX(observed_at) FROM membership_history").fetchone()[0]
+        at = datetime.fromtimestamp(granted, timezone.utc) + timedelta(milliseconds=1)
+        submitted = self.client.post("/api/v1/containers", headers=self.headers, json={
+            "kind": "meeting", "filename": "ops-meeting.json", "project_ids": [self.a],
+            "reader_ids": [self.admin["id"]],
+            "content": json.dumps({"minutes": [{"id": "f1", "text": fact}]}),
+            "record_provenance": {"f1": {"author_id": self.admin["id"], "occurred_at": at.isoformat()}},
+        })
+        self.assertEqual(submitted.status_code, 202, submitted.text)
+        self.drain()
+        answer = self.ask(question="专项设备巡检怎么登记？")
+        self.assertEqual(answer["status"], "answered")
+        respond_evidence = self.model.calls[-1][1]["evidence"]
+        row = next(item for item in respond_evidence if fact in item["text"])
+        self.assertIn("occurred_at_cst", row)
+        self.assertTrue(row["occurred_at_cst"].endswith("+08:00"))
+        self.assertNotIn("record_occurred_at", row)
+
+    def test_unique_direct_shared_standard_is_not_overridden_by_underspecified_plausible_alternatives(self):
+        shared = self.source("shared", "设施预订需满足可用状态且状态按待确认到已完成流转。")
+        proj_a = self.source(self.a, "甲项目讨论中提到参考设施状态登记设备。")
+        proj_b = self.source(self.b, "乙项目讨论中提到空调不并入设施预订系统。")
+        self.drain()
+        original = self.model.complete
+
+        def complete(task, data):
+            if task != "select_projects":
+                return original(task, data)
+            self.model.calls.append((task, data))
+            by_source = {row["source_id"]: row["id"] for row in data["evidence"]
+                         if row["project_id"] == row["probe_project_id"]}
+            return {
+                "action": "select", "project_ids": ["shared"], "scope_reference": "underspecified",
+                "direct_evidence": {"shared": [by_source[shared]]},
+                "plausible_evidence": {self.a: [by_source[proj_a]], self.b: [by_source[proj_b]]},
+            }
+
+        self.model.complete = complete
+        answer = self.ask(question="咱们预订设施时有什么条件和状态流转？")
+        self.assertEqual(answer["status"], "answered")
+        self.assertEqual(answer["scope"], {"kind": "team_shared"})
+        self.assertEqual({item["source_id"] for item in answer["citations"]}, {shared})
 
     def test_stage_two_keeps_same_project_sources_and_does_not_probe_on_supplement(self):
         first = self.source(self.a, "上线环境使用蓝色部署槽。")

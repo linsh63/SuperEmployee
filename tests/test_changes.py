@@ -10,6 +10,8 @@ from fastapi.testclient import TestClient
 from harness.backend import create_app
 from harness.backend.__main__ import main as worker_main
 from harness.backend.knowledge import ChangeService
+from harness.backend.regression import RegressionService
+from harness.backend.store import StoreError
 from harness.backend.tasks import TaskService, WorkbenchNotifier
 from test_qa import PREFIX, QA_TIMINGS, TestEmbeddings, TestModel
 
@@ -319,3 +321,46 @@ class ChangeTests(unittest.TestCase):
             self.assertGreater(job["duration_ms"], 0)
         self.assertEqual([item["title"] for item in self.request("GET", "/tasks", user=self.member).json()],
                          ["healthy"])
+
+    def test_regression_retries_once_on_model_unavailable_and_records_first_failure(self):
+        first = self.publish(self.propose(self.stage(90))).json()
+        before = self.ask()
+        feedback = self.request("POST", "/feedback", user=self.member, body={
+            "run_id": before["run_id"], "project_id": self.project, "message": "验证503重试",
+        }).json()
+        change = self.propose(self.stage(95), base=first["version_id"], feedback=feedback["id"])
+        self.assertEqual(self.publish(change).status_code, 200)
+        path = f"/changes/{change['id']}/regressions"
+        self.assertEqual(self.request("POST", path).status_code, 202)
+        regressions = RegressionService(ChangeService(self.store, self.qa))
+        original = regressions._replay
+        calls = {"count": 0}
+
+        def flaky(job, qa):
+            calls["count"] += 1
+            if calls["count"] == 1:
+                raise StoreError(503, "model_unavailable")
+            return original(job, qa)
+
+        with patch.object(regressions, "_replay", side_effect=flaky):
+            self.assertTrue(regressions.process_next(self.qa))
+            mid = self.request("GET", path).json()
+            self.assertEqual((mid["status"], mid["attempts"], mid["error"]), ("queued", 1, "model_unavailable"))
+            self.assertTrue(regressions.process_next(self.qa))
+            done = self.request("GET", path).json()
+            self.assertEqual((done["status"], done["attempts"], done["error"]), ("succeeded", 2, None))
+            self.assertTrue(done["result"]["passed"])
+            self.assertEqual(done["result"]["recovered_from_error"], "model_unavailable")
+
+        # Exhausting the bounded single retry marks the job failed and preserves the first error.
+        second = self.propose(self.stage(98), base=change["id"], feedback=feedback["id"])
+        self.assertEqual(self.publish(second).status_code, 200)
+        path2 = f"/changes/{second['id']}/regressions"
+        self.assertEqual(self.request("POST", path2).status_code, 202)
+        with patch.object(regressions, "_replay", side_effect=StoreError(503, "model_unavailable")):
+            self.assertTrue(regressions.process_next(self.qa))
+            self.assertEqual(self.request("GET", path2).json()["status"], "queued")
+            self.assertTrue(regressions.process_next(self.qa))
+            failed = self.request("GET", path2).json()
+            self.assertEqual((failed["status"], failed["attempts"], failed["error"]), ("failed", 2, "model_unavailable"))
+            self.assertFalse(regressions.process_next(self.qa))

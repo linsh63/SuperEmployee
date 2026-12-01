@@ -49,18 +49,24 @@ class RegressionService:
         started = perf_counter()
         error = None
         result = None
+        previous_error = job["error"]
         try:
             result = self._replay(job, qa)
         except StoreError as failure:
             error = failure.code
         duration_ms = round((perf_counter() - started) * 1_000, 3)
+        requeue = error == "model_unavailable" and job["attempts"] < 2
+        if error is None and previous_error:
+            result = {**result, "recovered_from_error": previous_error}
+        next_status = "queued" if requeue else ("failed" if error else "succeeded")
+        recorded_error = previous_error or error if error else None
         with self.store.database.connect(write=True) as connection:
             connection.execute("""
                 UPDATE change_regressions SET status = ?, result = ?, error = ?,
                     lease_until = NULL, lease_token = NULL, duration_ms = ?
                 WHERE id = ? AND lease_token = ? AND status = 'running'
-            """, ("failed" if error else "succeeded", json.dumps(result) if result else None,
-                  error, duration_ms, job["id"], job["lease_token"]))
+            """, (next_status, json.dumps(result) if result else None,
+                  recorded_error, duration_ms, job["id"], job["lease_token"]))
         return True
 
     def _replay(self, job, qa):

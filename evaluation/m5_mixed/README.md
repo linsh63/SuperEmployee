@@ -97,3 +97,18 @@ unset HARNESS_DISABLE_RERANK
   --current-only --all --judge --timeout 60 --judge-timeout 70 \
   --output .local/evaluation/m5-v2-dev-step2d
 ```
+
+## Dev 按事件链调试
+
+`--chain` 可重复传，支持一到两条 Dev 事件链。单用 `--chain` 时按原时间顺序运行所选链的全部检查点。结合 `--pilot` 时，从所选链抽取覆盖各题型的检查点。`--plan` 可核对实际选择，`run.json` 记录链 ID，续跑时校验链范围一致。
+
+```bash
+"$m5_python" -B -m evaluation.m5_mixed \
+  --dataset .local/synthesis/corp-ops-v4-mixed-v2 --split dev --current-only \
+  --chain mixed-05 --chain mixed-06 --timeout 60 \
+  --output .local/evaluation/m5-v2-dev-shared-step1
+```
+
+这两条链共 30 个检查点，其中 12 道问答和 16 个写侧检查。用确定性结果检查回答上下文串台和专项事实是否仍索引到正确项目，语义裁判可用 `--judge` 另行启用。
+
+复测项目选择时可只留 `--chain mixed-06`，使用新的输出目录。检查流程问题能否锁定项目并进入第二阶段检索，同时确认真正含糊的问题仍会澄清，回答上下文维持零串台。问题所需原文缺失时，从相应写侧检查点核对该记录是否已经索引。

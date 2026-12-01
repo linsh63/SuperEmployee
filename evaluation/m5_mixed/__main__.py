@@ -199,8 +199,13 @@ def _summary_text(report):
             f"Full checkpoint passes: {current['write_full_pass']}/{current['write_evaluated']}.",
             f"- Matter continuity: {current['persistent_matter_pass']}/{current['persistent_matter_checked']}. "
             f"Observed Worker actions: {current['automatic_event_action_pass']}/{current['automatic_event_action_checked']}.",
-            f"- Group delivery checks passed: {current['delivery_pass']}/{current['delivery_evaluated']}. "
+            f"- Group delivery checks passed: {current['delivery_pass']}/{current['delivery_evaluated']} "
+            f"(provider failures: {current['delivery_provider_failures']}, "
+            f"business failures: {current['delivery_business_failures']}). "
             f"Scheduled delivery checks unsupported: {current['delivery_not_supported']}.",
+            f"- QA deterministic failures split: provider={current['qa_provider_failures']}, "
+            f"business={current['qa_business_failures']} "
+            f"(bounded provider retry recoveries: {current['qa_provider_retry_recovered']}).",
             f"- QA checkpoints with forbidden records in the scope-selection context: "
             f"{current['qa_focus_context_with_forbidden_records']}. With cross-project records in that context: "
             f"{current['qa_focus_context_with_cross_project_records']}. Strict QA checks use the answer model context "
@@ -234,8 +239,10 @@ def _summary_text(report):
 
 
 def run_replay(dataset, runtime, gold, manifest, checkpoints, output, model, judge=None, *, timeout=25,
-               worker_factory=frozen_process, include_current=False, current_only=False, embedder=None):
+               worker_factory=frozen_process, include_current=False, current_only=False, embedder=None, chain_ids=()):
     metadata = _run_metadata(manifest, runtime["split"], model, judge, timeout=timeout)
+    if chain_ids:
+        metadata["chain_ids"] = sorted(set(chain_ids))
     modes = (CURRENT,) if current_only else (*MODES, CURRENT) if include_current else MODES
     if current_only:
         metadata["modes"] = list(modes)
@@ -335,9 +342,11 @@ def main(argv=None):
     parser.add_argument("--dataset", type=Path)
     parser.add_argument("--split", choices=SPLITS, default="dev")
     parser.add_argument("--allow-holdout", action="store_true")
-    selection = parser.add_mutually_exclusive_group(required=True)
+    selection = parser.add_mutually_exclusive_group()
     selection.add_argument("--pilot", action="store_true", help="select up to 24 category-balanced checkpoints")
     selection.add_argument("--all", action="store_true", help="run all checkpoints, resuming completed rows")
+    parser.add_argument("--chain", action="append", default=[], metavar="CHAIN_ID",
+                        help="limit replay to one or two Dev chains; repeat to select another")
     parser.add_argument("--plan", action="store_true", help="validate and list checkpoints without running models")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--judge", action="store_true", help="add independent answer judgments")
@@ -347,6 +356,13 @@ def main(argv=None):
     parser.add_argument("--timeout", type=int, default=25)
     parser.add_argument("--judge-timeout", type=int)
     args = parser.parse_args(argv)
+    chain_ids = sorted(set(args.chain))
+    if not (args.pilot or args.all or chain_ids):
+        parser.error("select --pilot, --all, or --chain CHAIN_ID")
+    if chain_ids and args.split != "dev":
+        parser.error("--chain is Dev only")
+    if len(chain_ids) > 2:
+        parser.error("--chain accepts at most two distinct Dev chains")
     current = args.include_current or args.current_only
     judge_timeout = args.judge_timeout if args.judge_timeout is not None else (70 if current else 45)
     dataset = (args.dataset or (DEFAULT_CURRENT_DATASET if current else DEFAULT_DATASET)).resolve()
@@ -358,7 +374,7 @@ def main(argv=None):
         parser.error("timeouts must be positive")
     try:
         runtime, gold, manifest = load_dataset(dataset, args.split)
-        checkpoints = select_checkpoints(runtime, pilot=args.pilot)
+        checkpoints = select_checkpoints(runtime, pilot=args.pilot, chain_ids=chain_ids)
     except (OSError, ValueError, KeyError) as error:
         parser.error(str(error))
     if args.plan:
@@ -370,11 +386,14 @@ def main(argv=None):
             "qa_runs": sum(row["kind"] == "qa" for row in checkpoints) * len(modes),
             "modes": modes,
             "checkpoint_ids": [row["id"] for row in checkpoints],
+            **({"chain_ids": chain_ids} if chain_ids else {}),
         }, ensure_ascii=False, indent=2))
         return 0
     suffix = "pilot" if args.pilot else ("all" if current else "baseline")
     if current:
         suffix = ("current-only-" if args.current_only else "current-") + suffix
+    if chain_ids:
+        suffix += "-chains-" + sha256(json.dumps(chain_ids).encode("utf-8")).hexdigest()[:12]
     output = (args.output or Path(f".local/evaluation/m5-mixed-{args.split}-{suffix}")).resolve()
     v3_frozen = Path(".local/synthesis/zh-enterprise-v3-max").resolve()
     if output.is_relative_to(dataset) or output.is_relative_to(v3_frozen):
@@ -392,7 +411,8 @@ def main(argv=None):
             parser.error("the judge and baseline generator must use different model families")
     try:
         report = run_replay(dataset, runtime, gold, manifest, checkpoints, output, model, judge,
-                            timeout=args.timeout, include_current=args.include_current, current_only=args.current_only)
+                            timeout=args.timeout, include_current=args.include_current, current_only=args.current_only,
+                            chain_ids=chain_ids)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         parser.exit(1, f"{parser.prog}: {error}\n")
     print(f"Report: {output / 'report.json'}")

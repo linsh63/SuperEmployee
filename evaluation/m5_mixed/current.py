@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 from secrets import token_urlsafe
 from tempfile import TemporaryDirectory
-from time import perf_counter
+from time import perf_counter, sleep
 
 from fastapi.testclient import TestClient
 
@@ -255,12 +255,23 @@ class ChainReplay:
             "reader_ids": [self.actors[key]["id"] for key in container["reader_ids"]],
             "record_provenance": provenance,
         }), 202)
-        self.mixed.process_next()
+        first_failure = None
+        provider_retries = 0
+        url = f'/api/v1/containers/{submitted["id"]}'
+        for _ in range(2):
+            self.mixed.process_next()
+            result = _http(self.client.get(url, headers=self.admin_headers), 200)
+            if result["status"] == "queued" and result["error"] == "model_unavailable":
+                if first_failure is None:
+                    first_failure = result["error"]
+                provider_retries += 1
+                sleep(4)
+                continue
+            break
         while self.store.process_next():
             pass
         while self.qa.retriever.index_next():
             pass
-        url = f'/api/v1/containers/{submitted["id"]}'
         result = _http(self.client.get(url, headers=self.admin_headers), 200)
         if result["status"] != "classified" or any(result[key] not in TERMINAL
                                                    for key in ("index_status", "change_index_status")):
@@ -271,6 +282,8 @@ class ChainReplay:
             }), 200)
         stats = {"container_id": container["id"], "visible_records": len(records), "model_calls": result["model_calls"],
                  "classification_ms": result["duration_ms"], "ingest_ms": round((perf_counter() - started) * 1000, 2)}
+        if first_failure is not None:
+            stats.update(first_failure=first_failure, provider_retry_count=provider_retries, provider_recovered=True)
         print(f'  [ingest] {container["id"]} · {len(records)} records · {result["model_calls"]} model calls', flush=True)
         return sample, result, stats
 
@@ -331,15 +344,31 @@ class ChainReplay:
 
     def _ask(self, checkpoint, *, group=False):
         actor_key = checkpoint["actor_id"]
-        self.observed.reset()
-        self.searches.clear()
         request = {"question": checkpoint["question"]}
         if group:
             request["container_id"] = self.uploads[checkpoint["container_id"]][1]["id"]
+        first_failure = None
+        provider_retries = 0
+        max_attempts = 2
         started = perf_counter()
-        response = self.client.post("/api/v1/qa/ask", headers=self._headers(actor_key), json=request)
+        for attempt in range(max_attempts):
+            self.observed.reset()
+            self.searches.clear()
+            response = self.client.post("/api/v1/qa/ask", headers=self._headers(actor_key), json=request)
+            body = response.json()
+            if response.status_code == 503 and body.get("code") == "model_unavailable":
+                if first_failure is None:
+                    first_failure = {
+                        "http_status": response.status_code,
+                        "code": body.get("code", "model_unavailable"),
+                        "model_tasks": list(self.observed.tasks),
+                    }
+                if attempt + 1 < max_attempts:
+                    provider_retries += 1
+                    sleep(4)
+                    continue
+            break
         latency = round((perf_counter() - started) * 1000, 2)
-        body = response.json()
         public = body if group and response.status_code == 200 else None
         failure = None
         run_id = body.get("run_id")
@@ -352,6 +381,8 @@ class ChainReplay:
             run_id = row["id"] if row else None
         if response.status_code != 200:
             failure = {"http_status": response.status_code, "code": body.get("code", "request_failed")}
+            if first_failure is not None:
+                failure["first_failure"] = first_failure
             answer = {"status": failure["code"], "answer": None, "citations": []}
         elif run_id:
             answer = _http(self.client.get(f"/api/v1/runs/{run_id}", headers=self._headers(actor_key)), 200)
@@ -382,6 +413,9 @@ class ChainReplay:
             "reranked": any(trace["reranked"] for trace in self.searches) if self.searches else None,
             "latency_ms": latency,
         }
+        if first_failure is not None:
+            result.update(first_failure=first_failure, provider_retry_count=provider_retries,
+                          provider_recovered=failure is None)
         if group:
             while self.app.state.inbox.process_next():
                 pass

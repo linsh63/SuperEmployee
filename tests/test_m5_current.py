@@ -7,9 +7,12 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from evaluation.m5_mixed.__main__ import _current_case
 from evaluation.m5_mixed.current import CurrentReplay
+from evaluation.m5_mixed.scoring import aggregate
+from harness.backend.store import StoreError
 
 
 class Embedder:
@@ -163,3 +166,93 @@ class CurrentReplayTests(unittest.TestCase):
         self.assertEqual(resolved["change_evidence"]["kind"], "owner_decision")
         original, = changes(start)
         self.assertNotIn("resolution_ids", original)
+
+    def test_ask_retries_once_on_model_unavailable_and_aggregate_separates_provider_failures(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        root = Path(stack.enter_context(TemporaryDirectory()))
+        (root / "containers").mkdir()
+        body = "乙组审批限额为300元。"
+        at = "2026-12-01T09:00:00+08:00"
+        path = "containers/doc.txt"
+        (root / path).write_text(body, encoding="utf-8")
+        qa = {"id": "q1", "chain_id": "chain", "kind": "qa", "category": "current_fact",
+              "at": at, "actor_id": "sender", "container_id": None, "question": "审批限额？"}
+        runtime = {
+            "projects": [{"id": "b", "name": "乙专项", "aliases": []}],
+            "actors": [{"id": "sender", "memberships": {"b": "owner"}}],
+            "events": [],
+            "containers": [{"id": "doc", "chain_id": "chain", "kind": "document", "title": "规范",
+                            "available_at": at, "path": path, "reader_ids": ["sender"],
+                            "project_ids": ["b"], "records": [
+                                {"id": "r1", "actor_id": "sender", "at": at, "byte_start": 0,
+                                 "byte_end": len(body.encode())},
+                            ]}],
+            "checkpoints": [qa],
+        }
+        provider = Model()
+        original_complete = provider.complete
+        state = {"fail_remaining": 1}
+
+        def flaky(task, payload):
+            if task == "interpret" and state["fail_remaining"] > 0:
+                state["fail_remaining"] -= 1
+                raise StoreError(503, "model_unavailable")
+            return original_complete(task, payload)
+
+        provider.complete = flaky
+        worker = CurrentReplay(stack, runtime, root, provider, Embedder())
+        with patch("evaluation.m5_mixed.current.sleep") as sleeper, redirect_stdout(StringIO()):
+            recovered = worker.evaluate(qa)
+            state["fail_remaining"] = 5
+            exhausted = worker.evaluate({**qa, "id": "q2"})
+        self.assertEqual(sleeper.call_count, 2)
+        self.assertIsNone(recovered["failure"])
+        self.assertEqual(recovered["provider_retry_count"], 1)
+        self.assertTrue(recovered["provider_recovered"])
+        self.assertEqual(recovered["first_failure"]["code"], "model_unavailable")
+        self.assertEqual(exhausted["failure"]["code"], "model_unavailable")
+        self.assertEqual(exhausted["failure"]["first_failure"]["code"], "model_unavailable")
+        self.assertEqual(exhausted["provider_retry_count"], 1)
+        self.assertFalse(exhausted["provider_recovered"])
+
+        summary = aggregate([
+            {
+                "mode": "current_harness", "kind": "qa", "status": "evaluated",
+                "run": recovered,
+                "score": {"status_ok": True, "deterministic_pass": True, "required_evidence_cited": True,
+                          "cross_project_records": {}, "forbidden_records": {"candidates": [], "context": [], "citations": []},
+                          "unneeded_context": False},
+            },
+            {
+                "mode": "current_harness", "kind": "qa", "status": "evaluated",
+                "run": exhausted,
+                "score": {"status_ok": False, "deterministic_pass": False, "required_evidence_cited": False,
+                          "cross_project_records": {}, "forbidden_records": {"candidates": [], "context": [], "citations": []},
+                          "unneeded_context": False},
+            },
+            {
+                "mode": "current_harness", "kind": "qa", "status": "evaluated",
+                "run": {"answer": {"status": "pending_confirmation"}, "failure": None, "native_no_scope": None,
+                        "latency_ms": 5, "retrieval_degraded": False},
+                "score": {"status_ok": False, "deterministic_pass": False, "required_evidence_cited": False,
+                          "cross_project_records": {}, "forbidden_records": {"candidates": [], "context": [], "citations": []},
+                          "unneeded_context": False},
+            },
+            {
+                "mode": "current_harness", "kind": "delivery", "status": "evaluated",
+                "run": {"group_run": {"failure": {"code": "model_unavailable"}}},
+                "score": {"deterministic_pass": False},
+            },
+            {
+                "mode": "current_harness", "kind": "delivery", "status": "evaluated",
+                "run": {"group_run": {"failure": None}},
+                "score": {"deterministic_pass": False},
+            },
+        ], judged=False, modes=("current_harness",))["current_harness"]
+        self.assertEqual(summary["deterministic_pass"], 1)
+        self.assertEqual(summary["qa_provider_failures"], 1)
+        self.assertEqual(summary["qa_business_failures"], 1)
+        self.assertEqual(summary["qa_provider_retry_recovered"], 1)
+        self.assertEqual(summary["delivery_provider_failures"], 1)
+        self.assertEqual(summary["delivery_business_failures"], 1)

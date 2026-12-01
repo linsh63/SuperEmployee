@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
-from evaluation.m5_mixed.collaboration_acceptance import CollaborationRun, DECISION, PROJECTS, PROPOSALS
+from evaluation.m5_mixed.collaboration_acceptance import AFTER, CollaborationRun, DECISION, PROJECTS, PROPOSALS, cited
 from harness.backend import create_app
 from harness.backend.__main__ import main as worker_main
 from test_step2a import Embeddings, Model
@@ -69,6 +69,16 @@ class ScenarioModel(MatterModel):
 
 
 class CollaborationAcceptanceTests(unittest.TestCase):
+    def test_citation_allows_companion_source_only_when_primary_evidence_is_also_cited(self):
+        def answer(*sources):
+            return {"status": "answered", "answer": "三天", "citations": [{"source_id": id_} for id_ in sources]}
+
+        allowed = {"decision", "same-record-fact"}
+        required = {"decision"}
+        self.assertTrue(cited(answer("decision", "same-record-fact"), allowed, AFTER, required=required))
+        self.assertFalse(cited(answer("same-record-fact"), allowed, AFTER, required=required))
+        self.assertFalse(cited(answer("decision", "irrelevant"), allowed, AFTER, required=required))
+
     def test_workbench_acceptance_uses_real_http_and_worker_with_deterministic_model(self):
         with TemporaryDirectory() as directory:
             app = create_app(Path(directory), qa_model=ScenarioModel(), embedder=Embeddings())

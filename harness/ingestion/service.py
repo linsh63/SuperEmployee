@@ -277,10 +277,14 @@ class MixedIngestion:
                                                job["request_id"])
                         if segment.kind in CHANGE_KINDS:
                             self._change_evidence(connection, job, segment, source)
+            previous_error = job["error"]
+            requeue = error == "model_unavailable" and job["attempts"] < 2
+            next_status = "queued" if requeue else ("failed" if error else "classified")
+            recorded_error = (previous_error or error) if error else None
             connection.execute("""
                 UPDATE containers SET status = ?, error = ?, duration_ms = ?, model_calls = ?,
                     lease_until = NULL, lease_token = NULL WHERE id = ?
-            """, ("failed" if error else "classified", error, round((perf_counter() - started) * 1000, 3),
+            """, (next_status, recorded_error, round((perf_counter() - started) * 1000, 3),
                   calls, job["id"]))
 
     def process_next(self):
@@ -302,8 +306,9 @@ class MixedIngestion:
                 _, projects = self._projects(connection, job)
             raw = self.store.blobs.path(job["digest"]).read_bytes().decode("utf-8")
             units = split_units(raw, structured=PurePosixPath(job["name"]).suffix.lower() == ".json", kind=job["kind"])
-            workers = CHAT_WORKERS if job["kind"] == "chat" else 1
-            segments, _ = classify(units, projects, self.model, before_call=before_call, workers=workers)
+            workers = CHAT_WORKERS if job["kind"] == "chat" and job["attempts"] == 1 else 1
+            segments, _ = classify(units, projects, self.model, before_call=before_call, workers=workers,
+                                   review_scope=job["kind"] == "document")
             digests = [self.store.blobs.put(item.text.encode("utf-8"))
                        if item.kind == "fact" or item.kind in CHANGE_KINDS else None
                        for item in segments]
