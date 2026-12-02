@@ -372,6 +372,7 @@ class ChainReplay:
         public = body if group and response.status_code == 200 else None
         failure = None
         answer_parts = []
+        diagnostics = {}
         run_id = body.get("run_id")
         if group and response.status_code == 200:
             # The group response deliberately omits the private run ID.
@@ -389,6 +390,7 @@ class ChainReplay:
             record = _http(self.client.get(f"/api/v1/runs/{run_id}", headers=self._headers(actor_key)), 200)
             answer = {key: record[key] for key in ("status", "answer", "citations", "scope_issue")}
             answer_parts = record.get("answer_parts", [])
+            diagnostics = {key: record[key] for key in ("response_repair", "unanswered_question_parts") if key in record}
         else:
             answer = body
         searches = [trace for trace in self.searches if trace.get("stage") != "probe"]
@@ -414,6 +416,7 @@ class ChainReplay:
             "retrieval_degraded": any(trace["degraded"] for trace in self.searches) if self.searches else None,
             "reranked": any(trace["reranked"] for trace in self.searches) if self.searches else None,
             "latency_ms": latency,
+            **diagnostics,
         }
         if answer_parts:
             result["answer_parts"] = [

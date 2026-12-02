@@ -183,7 +183,7 @@ class DeliveryInput(BaseModel):
 
 def create_app(data_dir: Path, *, rate_limit=60, qa_model=None, embedder=None, knowledge_clock=None):
     from harness.ingestion.service import MixedIngestion
-    from harness.qa.providers import LocalBGE, ModelRequestError, configured_model
+    from harness.qa.providers import AnswerOutputError, LocalBGE, RunFailure, configured_model
     from harness.qa.service import AnswerService
 
     store = BackendStore(Path(data_dir))
@@ -230,8 +230,13 @@ def create_app(data_dir: Path, *, rate_limit=60, qa_model=None, embedder=None, k
     async def store_error(request, error):
         headers = {"WWW-Authenticate": "Bearer"} if error.status == 401 else None
         content = {"code": error.code, "request_id": request.state.request_id}
-        if isinstance(error, ModelRequestError) and error.run_id:
+        if isinstance(error, RunFailure) and error.run_id:
             content.update(run_id=error.run_id, evidence=error.evidence)
+            if isinstance(error, AnswerOutputError):
+                content["message"] = (
+                    "已找到相关资料，但暂时无法可靠整理成答案。可从附带的出处核对。"
+                    if error.evidence else "暂时无法可靠整理答案，请重试。"
+                )
         return JSONResponse(status_code=error.status, headers=headers, content=content)
 
     @app.exception_handler(RequestValidationError)
@@ -413,7 +418,7 @@ def create_app(data_dir: Path, *, rate_limit=60, qa_model=None, embedder=None, k
         try:
             result = qa.answer(actor, body.question, scope, conversation_id=body.conversation_id,
                                request_id=request.state.request_id, knowledge_at=body.knowledge_at, search_first=True)
-        except ModelRequestError as error:
+        except RunFailure as error:
             if body.container_id:
                 raise StoreError(error.status, error.code) from None
             raise

@@ -15,7 +15,7 @@ from pydantic import AwareDatetime, BaseModel, BeforeValidator, Field, Validatio
 from harness.backend.knowledge import iso_time
 from harness.backend.runtime import measure, request_started_at, timings
 from harness.backend.store import SHARED_PROJECT, StoreError
-from .providers import PROMPT_VERSION, ModelRequestError
+from .providers import PROMPT_VERSION, AnswerOutputError, ModelRequestError, RunFailure
 from .retrieval import SQLiteRetriever
 
 
@@ -175,7 +175,7 @@ class CitationVerification(BaseModel):
 
 class AnswerPart(BaseModel):
     text: str = Field(min_length=1)
-    citation_ids: IdentifierList = Field(min_length=1)
+    citation_ids: IdentifierList = Field(default_factory=list)
 
     @field_validator("text", mode="before")
     @classmethod
@@ -190,8 +190,15 @@ class ReviewedPart(BaseModel):
     omit: bool = False
 
 
+class ReviewedRequirement(BaseModel):
+    question_span: str = Field(min_length=1, max_length=200)
+    verdict: Literal["covered", "missing", "unsupported"]
+    citation_ids: IdentifierList = Field(default_factory=list)
+
+
 class CitationReview(BaseModel):
     parts: list[ReviewedPart]
+    requirements: list[ReviewedRequirement] = Field(default_factory=list, max_length=20)
 
 
 class Draft(BaseModel):
@@ -236,8 +243,10 @@ class Turn(TypedDict, total=False):
     requested_time: bool
     now: float
     model_metrics: ModelMetrics
-    failure: ModelRequestError
+    failure: RunFailure
     search_first: bool
+    response_repair: str
+    unanswered_question_parts: list[str]
     intent: str
     required_status: str | None
     clarification_refs: list
@@ -665,7 +674,10 @@ class AnswerService:
 
     def _review_changes(self, state):
         evidence = {item["id"]: item for item in state["evidence"]}
+        timeline = state["intent"] == "discussion"
         selected, superseded = self._resolve_changes(evidence.values(), evidence, [])
+        if timeline:
+            selected = list(evidence.values())
         pending = {item["id"] for item in selected if item.get("change_evidence", {}).get("kind") in PENDING_KINDS}
         relevant = set()
         blocking = set()
@@ -681,10 +693,12 @@ class AnswerService:
                     "evidence": selected,
                 })
                 assessed = ChangeAssessment.model_validate(raw)
-                selected, resolved = self._resolve_changes(
+                resolved_selection, resolved = self._resolve_changes(
                     selected, evidence, assessed.resolutions,
                     settled_restatements=assessed.settled_restatements,
                 )
+                if not timeline:
+                    selected = resolved_selection
                 superseded |= resolved
                 relevant = pending.intersection(assessed.relevant_pending_ids)
                 blocking = (relevant if assessed.blocking_pending_ids is None
@@ -694,8 +708,14 @@ class AnswerService:
                     relevant = blocking
             except (ValidationError, ModelRequestError):
                 logger.warning("change_assessment_unavailable")
-        selected = [item for item in selected if item["source_id"] not in superseded
+        selected = [item for item in selected if (timeline or item["source_id"] not in superseded)
                     and (item["id"] not in pending or item["id"] in relevant)]
+        if timeline:
+            selected = [{**item, "event_state": "superseded"} if item["source_id"] in superseded else item
+                        for item in selected]
+            selected.sort(key=lambda row: row.get(
+                "record_occurred_at", row.get("change_evidence", {}).get("occurred_at", float("inf")),
+            ))
         if state["intent"] in {"current", "formal_rule"}:
             selected = [row for row in selected if row.get("change_evidence", {}).get("kind") != "proposal"]
         question = state["question"]
@@ -751,12 +771,6 @@ class AnswerService:
 
         history_refs = [item for turn in history for item in turn["context_refs"]]
         refs = evidence + state.get("clarification_refs", []) + history_refs
-        with measure("auth"), self.store.database.connect() as connection:
-            self._require_projects(connection, state["actor"], (*state["selected"], *candidates))
-            if refs and not self.retriever.evidence_visible(
-                connection, state["actor"], state["projects"], refs, snapshot=state["snapshot"],
-            ):
-                raise StoreError(404, "not_found")
 
         payload = {
             "question": state["question"], "history": self._model_history(history),
@@ -788,28 +802,51 @@ class AnswerService:
                                pending_ids=state.get("pending_ids", []))
         task = "direct" if mode == "direct" else "respond"
         known = {item["id"] for item in evidence}
+        repair = state.get("response_repair")
+        attempts = 2 if state["search_first"] and not state["retried"] and not repair else 1
+        for attempt in range(1, attempts + 1):
+            with measure("auth"), self.store.database.connect() as connection:
+                self._require_projects(connection, state["actor"], (*state["selected"], *candidates))
+                if refs and not self.retriever.evidence_visible(
+                    connection, state["actor"], state["projects"], refs, snapshot=state["snapshot"],
+                ):
+                    raise StoreError(404, "not_found")
+            try:
+                draft = self._response_draft(state, task, payload, required, known)
+                return {"draft": draft, "history": history, **({"response_repair": repair} if repair else {})}
+            except RunFailure as error:
+                if issue and issue["reason"] == "evidence_conflict":
+                    names = "、".join(project["name"] for project in payload["candidate_projects"])
+                    draft = Draft(status="clarify", answer=f"这个问题涉及多个可能的项目。请确认你问的是哪一个：{names}？",
+                                  citation_ids=[])
+                    return {"draft": draft, "history": history}
+                if isinstance(error, AnswerOutputError):
+                    if not state["search_first"]:
+                        raise
+                    error.attempts = attempt
+                    if attempt < attempts:
+                        repair = error.detail
+                        payload = {**payload, "repair_reason": repair}
+                        continue
+                return {"failure": error, "history": history, **({"response_repair": repair} if repair else {})}
+
+    def _response_draft(self, state, task, payload, required, known):
+        mode = state["mode"]
         try:
             draft = Draft.model_validate(self._complete(state, task, payload))
-            if state["search_first"] and draft.answer_parts and draft.status in {"answered", "pending_confirmation"}:
-                if not set(draft.citation_ids) <= known:
-                    logger.warning("invalid_model_output stage=%s reason=citation", task)
-                    raise StoreError(502, "invalid_model_output")
-                draft = draft.with_parts(draft.answer_parts)
-            elif draft.answer_parts:
-                draft = draft.model_copy(update={"answer_parts": []})
-        except (ModelRequestError, ValidationError) as error:
-            if not issue or issue["reason"] != "evidence_conflict":
-                if isinstance(error, ModelRequestError):
-                    return {"failure": error, "history": history}
-                _warn_validation(task, Draft, error)
-                raise StoreError(502, "invalid_model_output") from None
-            draft = None
-        if issue and issue["reason"] == "evidence_conflict" and (
-            draft is None or draft.status != "clarify" or not draft.answer.strip() or draft.citation_ids
-        ):
-            names = "、".join(project["name"] for project in payload["candidate_projects"])
-            draft = Draft(status="clarify", answer=f"这个问题涉及多个可能的项目。请确认你问的是哪一个：{names}？",
-                          citation_ids=[])
+        except ValidationError as error:
+            _warn_validation(task, Draft, error)
+            raise AnswerOutputError(task, "validation") from None
+        except StoreError as error:
+            if error.code != "invalid_model_output":
+                raise
+            raise AnswerOutputError(task, "json_parse") from None
+        if state["search_first"] and draft.answer_parts:
+            if not set(draft.citation_ids) <= known:
+                raise AnswerOutputError(task, "citation")
+            draft = draft.with_parts(draft.answer_parts)
+        elif draft.answer_parts:
+            draft = draft.model_copy(update={"answer_parts": []})
         if state["search_first"] and required == "insufficient_evidence" and draft.status != required:
             draft = Draft(status=required, answer="现有资料不足以确定答案。", citation_ids=[],
                           followup_query=draft.followup_query)
@@ -824,15 +861,17 @@ class AnswerService:
             reason = "empty_answer"
         elif not set(draft.citation_ids) <= known:
             reason = "citation"
+        elif required == "clarify" and draft.citation_ids:
+            reason = "citation"
         elif required and draft.status != required:
             reason = "status_mismatch"
         elif (mode != "direct" and (draft.status == "answered" or required == "pending_confirmation")
-              and not draft.citation_ids):
+              and (not draft.citation_ids or any(not part.citation_ids for part in draft.answer_parts))):
             reason = "citation"
         if reason:
             logger.warning("invalid_model_output stage=%s reason=%s", task, reason)
-            raise StoreError(502, "invalid_model_output")
-        return {"draft": draft, "history": history}
+            raise AnswerOutputError(task, reason)
+        return draft
 
     def _verify_citations(self, state):
         if state.get("failure") or not state["search_first"]:
@@ -891,10 +930,6 @@ class AnswerService:
                          for part in draft.answer_parts]
         eligible = [{chunk for chunk, projects in applicability.items() if projects & covered}
                     for covered in part_projects]
-        alternatives = any(choices.difference(part.citation_ids)
-                           for choices, part in zip(eligible, draft.answer_parts))
-        if len(draft.answer_parts) == 1 and not alternatives:
-            return {}
         with measure("auth"), self.store.database.connect() as connection:
             if not self.retriever.evidence_visible(connection, state["actor"], state["projects"],
                                                   list(evidence.values()), snapshot=state["snapshot"]):
@@ -947,7 +982,20 @@ class AnswerService:
                               for project in projects}
         if remaining and remaining_projects == set().union(*part_projects):
             parts = remaining
-        return {"draft": draft.with_parts(parts)}
+        verified = draft.with_parts(parts)
+        question = " ".join(state["question"].split())
+        missing = list(dict.fromkeys(
+            " ".join(item.question_span.split()) for item in result.requirements
+            if item.verdict == "missing" and not item.citation_ids
+            and " ".join(item.question_span.split()) in question and item.question_span.strip()
+        ))
+        if missing and draft.status == "answered" and not state.get("required_status"):
+            label = "、".join(f"「{span.rstrip('？?')}」" for span in missing)
+            verified = verified.with_parts([*verified.answer_parts, AnswerPart(text=f"现有资料不足以确认{label}。")])
+            verified = verified.model_copy(update={
+                "status": "insufficient_evidence",
+            })
+        return {"draft": verified, "unanswered_question_parts": missing}
 
     @staticmethod
     def _after_response(state):
@@ -957,7 +1005,8 @@ class AnswerService:
         query = draft.followup_query.strip()
         key = _query_key(query[:MAX_MODEL_QUERY_LENGTH])
         previous = _query_key(state["query"])
-        if (not state["retried"] and not state["scope_issue"] and draft.status in {"insufficient_evidence", "answered"}
+        if (not state["retried"] and not state.get("response_repair") and not state["scope_issue"]
+                and draft.status in {"insufficient_evidence", "answered"}
                 and (not state["search_first"] or state["projects"])
                 and key and previous not in (key, _query_key(query))):
             return "retry"
@@ -1063,6 +1112,10 @@ class AnswerService:
         }
         if state["retried"]:
             record["retry_from_status"] = state["retry_from_status"]
+        if state.get("response_repair"):
+            record["response_repair"] = state["response_repair"]
+        if state.get("unanswered_question_parts"):
+            record["unanswered_question_parts"] = state["unanswered_question_parts"]
         if search_first:
             record.update(search_first=True, intent=state["intent"])
             if draft and draft.answer_parts:
@@ -1070,6 +1123,8 @@ class AnswerService:
         if failure:
             record["failure"] = {"code": failure.code, "stage": failure.task, "attempts": failure.attempts,
                                  "retry_count": max(0, failure.attempts - 1)}
+            if isinstance(failure, AnswerOutputError):
+                record["failure"]["reason"] = failure.detail
         db_started = perf_counter()
         with self.store.database.connect(write=True) as connection:
             with measure("auth"):

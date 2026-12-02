@@ -184,6 +184,8 @@ Worker 在 SQLite 事务内重新校验发起人与收件人的权限，再更�
 
 在 `/qa/ask` 带协同群的 `container_id` 启用群回复。范围受群绑定限制。可信管理员用 `PUT /api/v1/containers/{id}/audience` 登记 `member_ids` 和 `complete`。名单维护方须在成员变动或同步失效时更新状态。服务端出站前重读名单，对所有引用及生成上下文逐一检查群全员当前权限。可公开时返回 `status`、`answer` 和 `citations`。任一成员不可见或名单不完整时返回 `private_delivery`、固定提示和空引用，定向结果由 Worker 投递到原提问者的站内收件箱。
 
+免勾选问答遇到无效模型输出时，尝试用同一批经重新鉴权的证据修复一次，修复与定向补搜共享一次重试预算。仍无法作答时，站内请求返回 HTTP 502、`code: "invalid_model_output"`、`message`、`run_id` 和 `evidence`。出处只含当前身份可见的元数据。群请求的错误响应只返回错误码和请求 ID。
+
 ## 9. 站内群消息与持续事项
 
 浏览器工作台通过 `/workbench/` 使用同一组 API。 [工作台运行与验收](WORKBENCH.md)

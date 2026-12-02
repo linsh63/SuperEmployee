@@ -340,6 +340,63 @@ class Step2ATests(unittest.TestCase):
         response = self.client.post("/api/v1/qa/ask", headers=self.auth(self.member), json=body)
         self.assertEqual((response.status_code, response.json()["code"]), (502, "invalid_model_output"))
 
+    def test_insufficient_answer_accepts_text_in_parts_without_retry(self):
+        self.source(self.a, "设备领用预算上限仍未记录。")
+        self.drain()
+        original = self.model.complete
+        calls = []
+
+        def complete(task, data):
+            if task == "respond":
+                calls.append(task)
+                return {"status": "insufficient_evidence", "answer_parts": [
+                    {"text": "可见资料未记录预算上限。", "citation_ids": []},
+                ]}
+            return original(task, data)
+
+        self.model.complete = complete
+        body = self.ask(question="甲项目设备领用上限是多少？")
+        self.assertEqual((body["status"], body["answer"]), ("insufficient_evidence", "可见资料未记录预算上限。"))
+        self.assertEqual(calls, ["respond"])
+
+    def test_empty_draft_retries_once_and_persistent_invalid_ids_return_visible_refs(self):
+        source = self.source(self.a, "设备领用由仓管登记。")
+        hidden = self.source(self.b, "设备领用由财务登记。")
+        self.drain()
+        original = self.model.complete
+        calls = []
+        mode = "recover"
+
+        def complete(task, data):
+            if task != "respond":
+                return original(task, data)
+            calls.append(data)
+            if mode == "invalid":
+                return {"status": "answered", "answer": "错误片段。", "citation_ids": [f"{hidden}:1"]}
+            if "repair_reason" not in data:
+                return {"status": "answered", "answer": ""}
+            return {"status": "answered", "answer": "设备由仓管登记。", "citation_ids": [f"{source}:1"]}
+
+        self.model.complete = complete
+        headers = self.auth(self.member)
+        question = "甲项目设备领用由谁登记？"
+        body = self.ask(headers=headers, question=question)
+        self.assertEqual(body["answer"], "设备由仓管登记。")
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0]["evidence"], calls[1]["evidence"])
+        self.assertEqual(calls[1]["repair_reason"], "empty_answer")
+
+        mode = "invalid"
+        calls.clear()
+        response = self.client.post("/api/v1/qa/ask", headers=headers, json={"question": question})
+        self.assertEqual(response.status_code, 502)
+        error = response.json()
+        self.assertEqual(error["code"], "invalid_model_output")
+        self.assertEqual([row["source_id"] for row in error["evidence"]], [source])
+        self.assertEqual(self.qa.run(self.member, error["run_id"])["failure"]["attempts"], 2)
+        self.assertEqual(len(calls), 2)
+        self.assertNotIn(hidden, response.text)
+
     def test_part_review_preserves_original_project_and_pending_authority(self):
         rows = [
             {"id": "pending", "applicable_project_ids": [self.a], "knowledge_version_id": None},
@@ -400,6 +457,40 @@ class Step2ATests(unittest.TestCase):
         result = self.ask(question="甲项目平台迁移的容量对照值和执行批次分别是什么？")
         self.assertEqual(result["answer"], "自有容量80台，对照集群110台。\n\n本周起分两批执行。")
         self.assertEqual({row["source_id"] for row in result["citations"]}, {primary, policy})
+
+    def test_verifier_downgrades_a_missing_required_value_without_repeating_the_search(self):
+        source = self.source(self.a, "设备试运行先由安全员登记；新预算额度尚无记录。")
+        self.source(self.b, "乙项目的设备试运行预算为100万元。")
+        self.drain()
+        original = self.model.complete
+        requested = "新预算额度是多少"
+        reviews = []
+
+        def complete(task, data):
+            if task == "respond":
+                chunks = [row["id"] for row in data["evidence"] if row["source_id"] == source]
+                self.assertEqual(len(data["evidence"]), 1)
+                return {"status": "answered", "answer_parts": [
+                    {"text": "先由安全员登记。", "citation_ids": chunks},
+                ]}
+            if task == "review_answer_citations":
+                reviews.append(task)
+                return {"parts": [], "requirements": [
+                    {"question_span": requested, "verdict": "missing", "citation_ids": []},
+                    {"question_span": "没有问过的问题", "verdict": "missing", "citation_ids": []},
+                ], "followup_query": "设备试运行新版预算额度是多少？"}
+            return original(task, data)
+
+        self.model.complete = complete
+        result = self.ask(question=f"甲项目设备试运行由谁登记，{requested}？")
+        self.assertEqual(result["status"], "insufficient_evidence")
+        self.assertIn("先由安全员登记", result["answer"])
+        run = self.qa.run(self.admin, result["run_id"])
+        self.assertEqual(run["unanswered_question_parts"], [requested])
+        self.assertNotIn("retry_from_status", run)
+        self.assertEqual(len(reviews), 1)
+        queries = {row["query"] for row in run["retrieval"] if row.get("stage") == "retrieve"}
+        self.assertEqual(len(queries), 1)
     def test_inherited_shared_and_unprobed_ids_cannot_establish_a_direct_project_match(self):
         self.store.queue_import(self.admin, "shared", "safety.txt", "公司每周统一做设备巡检。",
                                 [], "project", "test", applies_to=[self.a, "shared"])
@@ -918,6 +1009,51 @@ class Step2ATests(unittest.TestCase):
         self.assertEqual(self.ask(question="甲项目设备领用有争议的切换时间确认了吗？")["status"],
                          "pending_confirmation")
 
+    def test_timeline_keeps_the_on_topic_proposal_and_later_decision_without_a_matter(self):
+        proposal = "设备年检原提议交给仓管组办理。"
+        decision = "设备年检确定交由安全组办理。"
+        distraction = "另有提议把库存登记更换成纸质表。"
+        self.model.project = self.a
+        self.model.kinds = {proposal: "proposal", decision: "decision", distraction: "proposal"}
+        self.model.intent = "discussion"
+        now = datetime.now(timezone.utc)
+        for key, text, kind, at in (("old", proposal, "meeting", now - timedelta(milliseconds=3)),
+                                     ("new", decision, "chat", now - timedelta(milliseconds=2)),
+                                     ("noise", distraction, "chat", now - timedelta(milliseconds=1))):
+            key_name = "minutes" if kind == "meeting" else "messages"
+            response = self.client.post("/api/v1/containers", headers=self.headers, json={
+                "kind": kind, "filename": key + ".json", "project_ids": [self.a],
+                "content": json.dumps({key_name: [{"id": key, "text": text}]}),
+                "record_provenance": {key: {"author_id": self.admin["id"], "occurred_at": at.isoformat()}},
+            })
+            self.assertEqual(response.status_code, 202, response.text)
+        self.drain()
+        original = self.model.complete
+
+        def complete(task, data):
+            if task == "assess_changes":
+                self.assertFalse(any(row.get("matter_id") for row in data["evidence"]))
+                entries = {text: next(row["id"] for row in data["evidence"] if text in row["text"])
+                           for text in (proposal, decision)}
+                return {"relevant_pending_ids": [entries[proposal]], "blocking_pending_ids": [],
+                        "resolutions": [{"pending_id": entries[proposal], "resolver_id": entries[decision]}]}
+            if task == "respond":
+                rows = data["evidence"]
+                self.assertEqual(len(rows), 2)
+                self.assertIn(proposal, rows[0]["text"])
+                self.assertEqual(rows[0]["event_state"], "superseded")
+                self.assertIn(decision, rows[1]["text"])
+                self.assertEqual(rows[1]["source_kind"], "chat")
+                self.assertTrue(rows[1]["change_evidence"]["owner_verified"])
+                return {"status": "answered", "answer": "会上提出由仓管办理；会后负责人改为安全组。",
+                        "citation_ids": [row["id"] for row in rows]}
+            return original(task, data)
+
+        self.model.complete = complete
+        response = self.ask(question="甲项目设备年检会上怎么提的，会后又怎么定的？")
+        self.assertEqual(response["status"], "answered")
+        self.assertEqual(len(response["citations"]), 2)
+
     def test_empty_locked_scope_cannot_become_answered(self):
         original = self.model.complete
 
@@ -1006,6 +1142,25 @@ class Step2ATests(unittest.TestCase):
         self.client.put(audience, json={**roster, "complete": False}, headers=self.headers)
         self.assertEqual(self.ask(container_id=room)["status"], "private_delivery")
         self.assertEqual(self.client.get(history, headers=self.auth(self.member)).status_code, 404)
+
+        self.assertEqual(self.client.put(audience, json=roster, headers=self.headers).status_code, 200)
+        original = self.model.complete
+        respond_calls = []
+
+        def complete(task, data):
+            if task == "respond":
+                respond_calls.append(task)
+                self.assertIn(restricted, {row["source_id"] for row in data["evidence"]})
+                return {"status": "answered", "answer": ""}
+            return original(task, data)
+
+        self.model.complete = complete
+        failure = self.client.post("/api/v1/qa/ask", headers=self.headers,
+                                   json={"container_id": room, "question": "审批口径？"})
+        self.assertEqual(failure.status_code, 502)
+        self.assertEqual(failure.json()["code"], "invalid_model_output")
+        self.assertEqual(set(failure.json()), {"code", "request_id"})
+        self.assertEqual(respond_calls, ["respond", "respond"])
 
     def test_chat_batches_overlap_without_reordering_segments(self):
         rows = [{"id": str(i), "text": f"记录第{i}条。"} for i in range(30)]
