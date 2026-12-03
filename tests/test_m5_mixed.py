@@ -13,6 +13,7 @@ from unittest.mock import Mock, patch
 
 from evaluation.m5_mixed.__main__ import main, run_replay
 from evaluation.m5_mixed.contract import freeze_bundle, load_dataset
+from evaluation.m5_mixed.current import CurrentReplay
 from evaluation.m5_mixed.replay import evaluate_baseline, frozen_process, runtime_view
 from evaluation.m5_mixed.scoring import score_qa, score_write, select_checkpoints, semantic_pass
 from harness.backend.store import StoreError
@@ -149,6 +150,19 @@ class ReplayTests(unittest.TestCase):
         plan = json.loads(output.getvalue())
         self.assertEqual(plan["chain_ids"], ["one", "two"])
         self.assertEqual(plan["checkpoint_ids"], ["one-earlier", "two-first", "one-later"])
+
+    def test_chains_share_only_the_reranker(self):
+        first, second = [SimpleNamespace(qa=SimpleNamespace(retriever=SimpleNamespace(reranker=object())),
+                                         evaluate=Mock(), store=object()) for _ in range(2)]
+        with (contextlib.ExitStack() as stack,
+              patch("evaluation.m5_mixed.current.ChainReplay", side_effect=[first, second])):
+            replay = CurrentReplay(stack, self.runtime, self.dataset / "dev", Model(), Embedder())
+            replay.evaluate({"id": "one", "kind": "qa", "chain_id": "one"})
+            replay.evaluate({"id": "two", "kind": "qa", "chain_id": "two"})
+        self.assertIs(first.qa.retriever.reranker, second.qa.retriever.reranker)
+        self.assertIsNot(first.store, second.store)
+        first.evaluate.assert_called_once()
+        second.evaluate.assert_called_once()
 
     def test_chain_errors_do_not_start_the_model_or_open_holdout(self):
         args = ["--dataset", str(self.dataset), "--all", "--plan"]

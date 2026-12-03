@@ -17,6 +17,7 @@ from harness.ingestion.classifier import classify, split_units
 from harness.ingestion.service import MixedIngestion
 from harness.qa.providers import ModelRequestError
 from harness.qa.service import AnswerService, Draft, Resolution
+from harness.qa.timeline import build_timeline
 
 
 class Embeddings:
@@ -395,8 +396,9 @@ class Step2ATests(unittest.TestCase):
         self.model.complete = complete
         headers = self.auth(self.member)
         result = self.ask(headers=headers, question="甲项目设备怎么归还？", evidence_mode="records", include_steps=True)
-        self.assertEqual(responses, [{public}, {public}])
+        self.assertEqual(responses, [{public}])
         runs = self.qa.run(self.member, result["run_id"])
+        self.assertEqual(runs["supplemental_outcome"], "unchanged_context")
         self.assertEqual(set(runs["selected_projects"]), {self.a, "shared"})
         self.assertEqual([step["stage"] for step in result["processing_steps"]].count("supplemental_retrieval"), 1)
         candidate_sources = {ref.rsplit(":", 1)[0] for trace in runs["retrieval"]
@@ -1013,6 +1015,67 @@ class Step2ATests(unittest.TestCase):
         self.assertEqual(len(reviews), 1)
         queries = {row["query"] for row in run["retrieval"] if row.get("stage") == "retrieve"}
         self.assertEqual(len(queries), 1)
+
+    def test_records_review_can_add_a_cited_fact_and_keep_dates_after_rewriting(self):
+        first = self.source(self.a, "2024年1月2日，设备领取开启电子登记。")
+        second = self.source(self.a, "2024年2月3日，部署了设备归还提醒。")
+        self.source(self.b, "2023年1月2日，乙项目关闭了归还提醒。")
+        self.drain()
+        original = self.model.complete
+        question = "甲项目何时开启领取电子登记，何时部署归还提醒？"
+
+        def complete(task, data):
+            if task == "respond":
+                return {"status": "answered", "answer_parts": [
+                    {"text": "领取开启电子登记。", "citation_ids": [f"{first}:1"]},
+                ]}
+            if task == "review_answer_citations":
+                self.assertTrue(data["include_timeline"])
+                return {"parts": [{"part_index": 0, "text": "设备领取开启电子登记。",
+                                   "time_quote": "2024年1月2日", "citation_ids": [f"{first}:1"]}],
+                        "additions": [
+                            {"question_span": "何时部署归还提醒", "text": "部署了设备归还提醒。",
+                             "time_quote": "2024年2月3日", "citation_ids": [f"{second}:1"]},
+                            {"question_span": "何时部署归还提醒", "text": "这样处理另外一项。",
+                             "citation_ids": ["unseen:1"]},
+                            {"question_span": "何时开启领取电子登记", "text": "领取电子登记已启用。",
+                             "citation_ids": [f"{first}:1"]},
+                            {"question_span": "联系电话", "text": "一个无关事实。",
+                             "citation_ids": [f"{first}:1"]},
+                        ]}
+            return original(task, data)
+
+        self.model.complete = complete
+        result = self.ask(question=question, scope_project_ids=[self.a], evidence_mode="records", include_timeline=True)
+        self.assertEqual(result["answer"], "设备领取开启电子登记。\n\n部署了设备归还提醒。")
+        self.assertEqual(result["timeline"], [
+            {"time": "2024-01-02", "time_source": "source_text", "fact": "设备领取开启电子登记。",
+             "citation_ids": [f"{first}:1"]},
+            {"time": "2024-02-03", "time_source": "source_text", "fact": "部署了设备归还提醒。",
+             "citation_ids": [f"{second}:1"]},
+        ])
+
+    def test_records_review_corrects_the_supported_part_of_an_insufficient_answer(self):
+        source = self.source(self.a, "设备归还后由值班主管签字。")
+        self.drain()
+        original = self.model.complete
+
+        def complete(task, data):
+            if task == "respond":
+                return {"status": "insufficient_evidence", "answer_parts": [
+                    {"text": "归还后需要签字。", "citation_ids": [f"{source}:1"]},
+                    {"text": "尚未找到罚款金额。", "citation_ids": []},
+                ]}
+            if task == "review_answer_citations":
+                return {"parts": [{"part_index": 0, "text": "归还后由值班主管签字。",
+                                   "citation_ids": [f"{source}:1"]}]}
+            return original(task, data)
+
+        self.model.complete = complete
+        result = self.ask(question="甲项目设备归还谁签字，逾期罚款是多少？",
+                          scope_project_ids=[self.a], evidence_mode="records")
+        self.assertEqual(result["status"], "insufficient_evidence")
+        self.assertEqual(result["answer"], "归还后由值班主管签字。\n\n尚未找到罚款金额。")
     def test_inherited_shared_and_unprobed_ids_cannot_establish_a_direct_project_match(self):
         self.store.queue_import(self.admin, "shared", "safety.txt", "公司每周统一做设备巡检。",
                                 [], "project", "test", applies_to=[self.a, "shared"])
@@ -1459,6 +1522,108 @@ class Step2ATests(unittest.TestCase):
         self.assertEqual(sum(task == "select_projects" for task, _ in self.model.calls), 1)
         self.assertTrue(all(row["project_ids"] == [self.a] for row in record["retrieval"] if row["stage"] == "retrieve"))
 
+    def test_records_missing_requirements_can_trigger_one_same_scope_supplement(self):
+        first = self.source(self.a, "甲项目设备归还要填写交接单。")
+        extra = self.source(self.a, "甲项目设备归还后由值班主管签字。")
+        self.source(self.b, "乙项目设备归还后由财务负责人签字。")
+        self.drain()
+        question = "甲项目设备归还要填什么单，归还后由谁签字？"
+        missing = "归还后由谁签字"
+        complete = self.model.complete
+        search = self.qa.retriever.search
+
+        def lookup(actor, projects, query, **kwargs):
+            evidence, trace = search(actor, projects, query, **kwargs)
+            if query == question:
+                evidence = [item for item in evidence if item["source_id"] != extra]
+            return evidence, trace
+
+        def model(task, data):
+            if task == "respond":
+                self.model.calls.append((task, data))
+                sources = {row["source_id"]: row for row in data["evidence"]}
+                parts = [{"text": sources[source]["text"], "citation_ids": [sources[source]["id"]]}
+                         for source in (first, extra) if source in sources]
+                return {"status": "answered", "answer_parts": parts}
+            if task == "review_answer_citations":
+                self.model.calls.append((task, data))
+                return {"parts": [], "requirements": [
+                    {"question_span": missing, "verdict": "missing", "citation_ids": []},
+                ] if len(data["parts"]) == 1 else []}
+            return complete(task, data)
+
+        with (patch.object(self.model, "complete", side_effect=model),
+              patch.object(self.qa.retriever, "search", side_effect=lookup) as searches):
+            result = self.ask(question=question, evidence_mode="records", include_steps=True)
+
+        self.assertEqual(result["status"], "answered")
+        self.assertEqual({item["source_id"] for item in result["citations"]}, {first, extra})
+        self.assertEqual([task for task, _ in self.model.calls][-4:],
+                         ["respond", "review_answer_citations", "respond", "review_answer_citations"])
+        self.assertTrue([data for task, data in self.model.calls if task == "respond"][-1]["supplemental_search_used"])
+        self.assertEqual([call.args[1:3] for call in searches.call_args_list],
+                         [([self.a], question), ([self.a], missing)])
+        self.assertEqual(searches.call_args_list[0].kwargs["snapshot"], searches.call_args_list[1].kwargs["snapshot"])
+        run = self.qa.run(self.admin, result["run_id"])
+        self.assertEqual(run["retry_from_status"], "insufficient_evidence")
+        self.assertEqual(run["retry_trigger"], "citation_verification")
+        self.assertEqual(run["supplemental_outcome"], "context_updated")
+        self.assertNotIn("unanswered_question_parts", run)
+
+    def test_records_supplement_keeps_verified_partial_answer_when_context_unchanged(self):
+        first = self.source(self.a, "甲项目设备归还要填写交接单。")
+        self.drain()
+        complete = self.model.complete
+        missing = "谁负责签字"
+
+        def model(task, data):
+            if task == "respond":
+                self.model.calls.append((task, data))
+                evidence = data["evidence"][0]
+                return {"status": "answered", "answer_parts": [
+                    {"text": evidence["text"], "citation_ids": [evidence["id"]]},
+                ]}
+            if task == "review_answer_citations":
+                self.model.calls.append((task, data))
+                return {"parts": [], "requirements": [
+                    {"question_span": missing, "verdict": "missing", "citation_ids": []},
+                ]}
+            return complete(task, data)
+
+        with patch.object(self.model, "complete", side_effect=model):
+            result = self.ask(question=f"甲项目设备归还要填什么单，{missing}？", evidence_mode="records", include_steps=True)
+        self.assertEqual(result["status"], "insufficient_evidence")
+        self.assertIn(missing, result["answer"])
+        self.assertEqual({row["source_id"] for row in result["citations"]}, {first})
+        self.assertEqual([task for task, _ in self.model.calls][-2:], ["respond", "review_answer_citations"])
+        run = self.qa.run(self.admin, result["run_id"])
+        self.assertEqual(run["retry_trigger"], "citation_verification")
+        self.assertEqual(run["supplemental_outcome"], "unchanged_context")
+        self.assertEqual(run["unanswered_question_parts"], [missing])
+        self.assertIn({"stage": "answer_generation", "status": "skipped"}, result["processing_steps"])
+
+    def test_records_complete_answer_has_no_supplement_or_extra_verification(self):
+        first = self.source(self.a, "甲项目使用交接单。")
+        self.drain()
+        complete = self.model.complete
+
+        def model(task, data):
+            if task == "review_answer_citations":
+                self.model.calls.append((task, data))
+                return {"parts": [], "requirements": []}
+            result = complete(task, data)
+            if task == "respond":
+                result["answer_parts"] = [{"text": result["answer"], "citation_ids": result["citation_ids"]}]
+                result["followup_query"] = "  甲项目使用什么？ ! "
+            return result
+
+        with patch.object(self.model, "complete", side_effect=model):
+            result = self.ask(question="甲项目使用什么？", evidence_mode="records", include_steps=True)
+        self.assertEqual(result["status"], "answered")
+        self.assertEqual({row["source_id"] for row in result["citations"]}, {first})
+        self.assertEqual([task for task, _ in self.model.calls][-2:], ["respond", "review_answer_citations"])
+        self.assertEqual([step["stage"] for step in result["processing_steps"]].count("supplemental_retrieval"), 0)
+
     def test_unrelated_pending_does_not_prevent_insufficient_evidence_for_missing_number(self):
         self.source(self.a, "加急申请需交会签表，批准上限尚无明确数值。")
         self.model.project = self.a
@@ -1635,6 +1800,59 @@ class Step2ATests(unittest.TestCase):
                                      json={**body, "scope_project_ids": [self.b]})
         self.assertEqual(forbidden.status_code, 404)
 
+    def test_personal_records_separates_current_facts_from_proposals_and_can_show_history(self):
+        baseline = "设备领用目前由当班主管登记。"
+        proposal = "有人建议设备领用改为线上签批，切换时间还没定。"
+        self.source(self.a, baseline)
+        self.model.project = self.a
+        self.model.kinds = {proposal: "proposal"}
+        container = self.client.post("/api/v1/containers", headers=self.headers, json={
+            "kind": "chat", "filename": "讨论.json", "project_ids": [self.a],
+            "reader_ids": [self.member["id"]],
+            "content": json.dumps({"messages": [{"id": "proposal", "text": proposal}]}),
+        })
+        self.assertEqual(container.status_code, 202, container.text)
+        self.drain()
+
+        headers = self.auth(self.member)
+        response = self.ask(headers=headers, question="甲项目设备领用现在由谁登记？",
+                            evidence_mode="records", include_steps=True)
+        self.assertEqual(response["status"], "answered")
+        evidence = self.model.calls[-1][1]["evidence"]
+        self.assertTrue(any(baseline in row["text"] for row in evidence))
+        self.assertFalse(any(proposal in row["text"] for row in evidence))
+        self.assertIn("change_assessment", [step["stage"] for step in response["processing_steps"]])
+        self.assertNotIn("assess_changes", [task for task, _ in self.model.calls])
+
+        self.model.intent = "discussion"
+        self.model.calls.clear()
+        self.ask(headers=headers, question="甲项目设备领用在讨论中有哪些提议？", evidence_mode="records")
+        evidence = self.model.calls[-1][1]["evidence"]
+        self.assertTrue(any(proposal in row["text"] and row["change_evidence"]["kind"] == "proposal"
+                            for row in evidence))
+        self.assertNotIn("assess_changes", [task for task, _ in self.model.calls])
+
+    def test_personal_records_assesses_relevant_unresolved_conflicts(self):
+        self.source(self.a, "设备领用先由库管登记。")
+        dispute = "设备领用由库管还是安全组登记，会议和群里的口径对不上，仍待确认。"
+        self.model.project = self.a
+        self.model.kinds = {dispute: "suspected_rule_change"}
+        self.model.intent = "conflict"
+        container = self.client.post("/api/v1/containers", headers=self.headers, json={
+            "kind": "chat", "filename": "核对.json", "project_ids": [self.a],
+            "reader_ids": [self.member["id"]],
+            "content": json.dumps({"messages": [{"id": "dispute", "text": dispute}]}),
+        })
+        self.assertEqual(container.status_code, 202, container.text)
+        self.drain()
+        response = self.ask(headers=self.auth(self.member), question="甲项目设备领用登记的冲突解决了吗？",
+                            evidence_mode="records", include_steps=True)
+        self.assertEqual(response["status"], "pending_confirmation")
+        calls = [data for task, data in self.model.calls if task == "assess_changes"]
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(calls[0]["records_only"])
+        self.assertTrue(self.model.calls[-1][1]["pending_ids"])
+
     def test_requested_timeline_uses_cited_record_time_and_verbatim_dates(self):
         documented = "2024年1月2日，设备领用开始使用电子登记表。"
         stated = "会后会上线独立的设备领用查询入口。"
@@ -1692,6 +1910,20 @@ class Step2ATests(unittest.TestCase):
         run = self.qa.run(self.member, response["run_id"])
         self.assertEqual(response["timeline"], run["timeline"])
         self.assertTrue(all("time_quote" not in part for part in run["answer_parts"]))
+
+    def test_timeline_recovers_one_explicit_date_from_revised_fact_and_cited_text(self):
+        draft = Draft.model_validate({"status": "answered", "answer_parts": [
+            {"text": "按规划，2025年6月1日启动。", "citation_ids": ["plan:1"]},
+            {"text": "先在2025年6月1日准备，再在2025年6月2日启动。", "citation_ids": ["plan:1"]},
+            {"text": "按规划，2024年6月1日启动。", "citation_ids": ["plan:1"]},
+            {"text": "按规划，2025-06-03T09:30:00+08:00开始确认。", "citation_ids": ["plan:1"]},
+        ]})
+        timeline = build_timeline(draft, {"plan:1": {
+            "text": "2025年6月1日准备，2025年6月2日启动，2025-06-03T09:30:00+08:00开始确认。",
+        }})
+        self.assertEqual([(item["time"], item["time_source"]) for item in timeline],
+                         [("2025-06-01", "source_text"), ("2025-06-03T01:30:00+00:00", "source_text"),
+                          (None, None), (None, None)])
 
     def test_empty_locked_scope_cannot_become_answered(self):
         original = self.model.complete

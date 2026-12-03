@@ -186,23 +186,25 @@ class CitationVerification(BaseModel):
     citation_ids: IdentifierList
 
 
+def _normalize_time_quote(value):
+    if not isinstance(value, str):
+        return None
+    quote = value.strip()
+    return quote if 0 < len(quote) <= 48 else None
+
+
+TimeQuote = Annotated[str | None, BeforeValidator(_normalize_time_quote)]
+
+
 class AnswerPart(BaseModel):
     text: str = Field(min_length=1)
     citation_ids: IdentifierList = Field(default_factory=list)
-    time_quote: str | None = Field(default=None, max_length=48)
+    time_quote: TimeQuote = None
 
     @field_validator("text", mode="before")
     @classmethod
     def _strip_text(cls, value):
         return value.strip() if isinstance(value, str) else value
-
-    @field_validator("time_quote", mode="before")
-    @classmethod
-    def _normalize_time_quote(cls, value):
-        if not isinstance(value, str):
-            return None
-        quote = value.strip()
-        return quote if 0 < len(quote) <= 48 else None
 
 
 class ReviewedPart(BaseModel):
@@ -210,6 +212,11 @@ class ReviewedPart(BaseModel):
     citation_ids: IdentifierList = Field(default_factory=list)
     text: QueryText = ""
     omit: bool = False
+    time_quote: TimeQuote = None
+
+
+class ReviewedAddition(AnswerPart):
+    question_span: str = Field(min_length=1, max_length=200)
 
 
 class ReviewedRequirement(BaseModel):
@@ -221,6 +228,7 @@ class ReviewedRequirement(BaseModel):
 class CitationReview(BaseModel):
     parts: list[ReviewedPart]
     requirements: list[ReviewedRequirement] = Field(default_factory=list, max_length=20)
+    additions: list[ReviewedAddition] = Field(default_factory=list, max_length=8)
 
 
 class RequestClassification(BaseModel):
@@ -267,6 +275,9 @@ class Turn(TypedDict, total=False):
     draft: Draft
     retried: bool
     retry_from_status: str
+    retry_trigger: Literal["answer", "citation_verification"]
+    retry_context: tuple[dict, list, str | None, frozenset[str]]
+    supplemental_outcome: Literal["unchanged_context", "context_updated"]
     snapshot: tuple[int, float]
     requested_time: bool
     now: float
@@ -336,16 +347,15 @@ class AnswerService:
                 {"end": END, "respond": "respond", "route": "route", "retrieve": "retrieve"},
             )
             graph.add_conditional_edges(
-                "retrieve",
-                lambda state: "review_changes"
-                if state["search_first"] and state["evidence_mode"] == "governed" else "respond",
+                "retrieve", self._after_retrieval,
                 {"review_changes": "review_changes", "respond": "respond"},
             )
             graph.add_conditional_edges("review_changes", lambda state: "end" if state.get("failure") else "respond",
                                         {"end": END, "respond": "respond"})
             graph.add_conditional_edges("respond", self._after_response,
                                         {"retry": "prepare_retry", "end": "verify_citations"})
-            graph.add_edge("verify_citations", END)
+            graph.add_conditional_edges("verify_citations", self._after_verification,
+                                        {"retry": "prepare_retry", "end": END})
             graph.add_edge("prepare_retry", "retrieve")
             self._graph = graph.compile()
         return self._graph
@@ -373,6 +383,8 @@ class AnswerService:
                 step["status"] = "unavailable"
             elif stage == "citation_verification" and state["model_metrics"]["calls"] == calls_before:
                 step["status"] = "skipped"
+            elif stage == "answer_generation" and update.get("supplemental_outcome") == "unchanged_context":
+                step["status"] = "skipped"
             elif stage == "request_classification":
                 step["request_type"] = update["request_type"]
                 if "work_reason" in update:
@@ -392,6 +404,8 @@ class AnswerService:
                 step["evidence_count"] = len(update["evidence"])
                 if state["retried"]:
                     step["stage"] = "supplemental_retrieval"
+                    if state.get("retry_trigger"):
+                        step["retry_trigger"] = state["retry_trigger"]
             if update.get("scope_issue"):
                 step["needs_clarification"] = True
             if stage == "request_classification" and state.get("intake_message_count"):
@@ -975,7 +989,41 @@ class AnswerService:
             return unresolved
         return {"projects": locked, "history": self._scope_history(state, locked), "retrieval": records}
 
+    @staticmethod
+    def _after_retrieval(state):
+        if not state["search_first"]:
+            return "respond"
+        if state["evidence_mode"] == "governed" or (
+            state.get("role_ceiling") is not None
+            and any(row.get("change_evidence", {}).get("kind") in PENDING_KINDS for row in state["evidence"])
+        ):
+            return "review_changes"
+        return "respond"
+
+    @staticmethod
+    def _asks_for_record_history(state):
+        return state["intent"] == "discussion" or state.get("time_focus") in {"record", "comparison"}
+
+    def _review_record_evidence(self, state):
+        evidence = state["evidence"]
+        if self._asks_for_record_history(state):
+            _, superseded = self._resolve_changes(evidence, {row["id"]: row for row in evidence}, [])
+            selected = [{**row, "event_state": "superseded"} if row["source_id"] in superseded else row
+                        for row in evidence]
+            selected.sort(key=lambda row: row.get(
+                "record_occurred_at", row.get("change_evidence", {}).get("occurred_at", float("inf")),
+            ))
+            return {"evidence": selected, "pending_ids": [], "required_status": None}
+
+        selected = [row for row in evidence if row.get("change_evidence", {}).get("kind") not in PENDING_KINDS]
+        excluded = {row["source_id"] for row in evidence} - {row["source_id"] for row in selected}
+        history = self._scope_history(state, state["projects"], exclude=excluded) if state["history"] else []
+        return {"evidence": selected, "history": history, "pending_ids": [], "required_status": None}
+
     def _review_changes(self, state):
+        records_only = state["evidence_mode"] == "records"
+        if records_only and (state["intent"] != "conflict" or self._asks_for_record_history(state)):
+            return self._review_record_evidence(state)
         evidence = {item["id"]: item for item in state["evidence"]}
         timeline = state["intent"] == "discussion"
         selected, superseded = self._resolve_changes(evidence.values(), evidence, [])
@@ -994,7 +1042,7 @@ class AnswerService:
             try:
                 raw = self._complete(state, "assess_changes", {
                     "question": state["question"], "intent": state["intent"], "pending_ids": sorted(pending),
-                    "evidence": selected,
+                    "evidence": selected, **({"records_only": True} if records_only else {}),
                 })
                 assessed = ChangeAssessment.model_validate(raw)
                 resolved_selection, resolved = self._resolve_changes(
@@ -1012,6 +1060,8 @@ class AnswerService:
                     relevant = blocking
             except (ValidationError, ModelRequestError):
                 logger.warning("change_assessment_unavailable")
+                if records_only:
+                    return {"evidence": selected, "pending_ids": [], "required_status": None}
         selected = [item for item in selected if (timeline or item["source_id"] not in superseded)
                     and (item["id"] not in pending or item["id"] in relevant)]
         if timeline:
@@ -1067,7 +1117,18 @@ class AnswerService:
             rows.append(row)
         return rows
 
+    @staticmethod
+    def _retry_context(state):
+        return ({row["id"]: row for row in state["evidence"]}, state["history"],
+                state.get("required_status"), frozenset(state.get("pending_ids", ())))
+
     def _respond(self, state):
+        retry_context = state.get("retry_context")
+        supplemental = {}
+        if retry_context is not None:
+            if retry_context == self._retry_context(state):
+                return {"supplemental_outcome": "unchanged_context"}
+            supplemental = {"supplemental_outcome": "context_updated", "unanswered_question_parts": []}
         mode = state["mode"]
         issue = state["scope_issue"]
         candidates = set(issue["candidate_project_ids"]) if issue else set()
@@ -1114,6 +1175,8 @@ class AnswerService:
                                pending_ids=state.get("pending_ids", []))
                 if records_only:
                     payload["records_only"] = True
+                    if state["retried"]:
+                        payload["supplemental_search_used"] = True
                 if state.get("time_focus"):
                     payload["time_focus"] = state["time_focus"]
                 if state.get("question_parts"):
@@ -1136,7 +1199,8 @@ class AnswerService:
                     raise StoreError(404, "not_found")
             try:
                 draft = self._response_draft(state, task, payload, required, known)
-                return {"draft": draft, "history": history, **({"response_repair": repair} if repair else {})}
+                return {**supplemental, "draft": draft, "history": history,
+                        **({"response_repair": repair} if repair else {})}
             except RunFailure as error:
                 if issue and issue["reason"] == "evidence_conflict":
                     names = "、".join(project["name"] for project in payload["candidate_projects"])
@@ -1151,7 +1215,8 @@ class AnswerService:
                         repair = error.detail
                         payload = {**payload, "repair_reason": repair}
                         continue
-                return {"failure": error, "history": history, **({"response_repair": repair} if repair else {})}
+                return {**supplemental, "failure": error, "history": history,
+                        **({"response_repair": repair} if repair else {})}
 
     def _response_draft(self, state, task, payload, required, known):
         mode = state["mode"]
@@ -1199,8 +1264,13 @@ class AnswerService:
     def _verify_citations(self, state):
         if state.get("failure") or not state["search_first"]:
             return {}
+        if (state.get("supplemental_outcome") == "unchanged_context"
+                and state.get("retry_trigger") == "citation_verification"):
+            return {}
         draft = state["draft"]
-        if draft.answer_parts and draft.status in {"answered", "pending_confirmation"}:
+        records_only = state.get("evidence_mode") == "records"
+        if draft.answer_parts and (draft.status in {"answered", "pending_confirmation"}
+                                   or (records_only and draft.status == "insufficient_evidence" and draft.citation_ids)):
             return self._review_answer_citations(state, draft)
         if (state.get("evidence_mode") == "records" or draft.status != "answered"
                 or state["intent"] not in {"current", "formal_rule"}):
@@ -1249,6 +1319,8 @@ class AnswerService:
 
     def _review_answer_citations(self, state, draft):
         evidence = {row["id"]: row for row in state["evidence"]}
+        records_only = state.get("evidence_mode") == "records"
+        include_timeline = state.get("include_timeline", False)
         applicability = {chunk: set(row["applicable_project_ids"]) for chunk, row in evidence.items()}
         part_projects = [set().union(*(applicability[chunk] for chunk in part.citation_ids))
                          for part in draft.answer_parts]
@@ -1265,7 +1337,9 @@ class AnswerService:
                 "knowledge_at_cst": _cst_time(state["snapshot"][1]),
                 "parts": [part.model_dump(exclude={"time_quote"}) for part in draft.answer_parts],
                 "evidence": self._response_evidence(state, evidence.values()),
-                **({"records_only": True} if state.get("evidence_mode") == "records" else {}),
+                **({"question_parts": state["question_parts"]} if state.get("question_parts") else {}),
+                **({"records_only": True} if records_only else {}),
+                **({"include_timeline": True} if include_timeline else {}),
             }))
         except ValidationError:
             logger.warning("invalid answer citation review result")
@@ -1276,9 +1350,8 @@ class AnswerService:
             logger.warning("answer citation review unavailable code=%s", error.code)
             return {"verification_unavailable": True}
 
-        protected = set()
-        if state.get("evidence_mode") != "records":
-            protected.update(state.get("pending_ids", []))
+        protected = set(state.get("pending_ids", []))
+        if not records_only:
             for chunk, row in evidence.items():
                 change = row.get("change_evidence", {})
                 if (row["knowledge_version_id"] or
@@ -1303,8 +1376,11 @@ class AnswerService:
             if covered != part_projects[index] or not (original & protected) <= proposed:
                 continue
             text = review.text.strip() or parts[index].text
+            time_quote = parts[index].time_quote if text == parts[index].text else None
+            if include_timeline and review.time_quote:
+                time_quote = review.time_quote
             parts[index] = parts[index].model_copy(update={
-                "text": text, "time_quote": parts[index].time_quote if text == parts[index].text else None,
+                "text": text, "time_quote": time_quote,
                 "citation_ids": list(dict.fromkeys(review.citation_ids)),
             })
         remaining = [part for index, part in enumerate(parts) if index not in omitted]
@@ -1312,8 +1388,10 @@ class AnswerService:
                               for project in projects}
         if remaining and remaining_projects == set().union(*part_projects):
             parts = remaining
-        verified = draft.with_parts(parts)
         question = " ".join(state["question"].split())
+        if records_only and result.additions:
+            parts = self._add_reviewed_facts(parts, result.additions, question, applicability, state["projects"])
+        verified = draft.with_parts(parts)
         missing = list(dict.fromkeys(
             " ".join(item.question_span.split()) for item in result.requirements
             if item.verdict == "missing" and not item.citation_ids
@@ -1328,25 +1406,62 @@ class AnswerService:
         return {"draft": verified, "unanswered_question_parts": missing}
 
     @staticmethod
-    def _after_response(state):
-        if state.get("failure"):
-            return "end"
-        draft = state["draft"]
-        query = draft.followup_query.strip()
-        key = _query_key(query[:MAX_MODEL_QUERY_LENGTH])
-        previous = _query_key(state["query"])
-        if (not state["retried"] and not state.get("response_repair") and not state["scope_issue"]
-                and draft.status in {"insufficient_evidence", "answered"}
-                and (not state["search_first"] or state["projects"])
-                and key and previous not in (key, _query_key(query))):
+    def _add_reviewed_facts(parts, additions, question, applicability, projects):
+        seen = {" ".join(part.text.split()) for part in parts}
+        cited = {chunk for part in parts for chunk in part.citation_ids}
+        projects = set(projects)
+        parts = list(parts)
+        for addition in additions:
+            span = " ".join(addition.question_span.split())
+            text = " ".join(addition.text.split())
+            ids = list(dict.fromkeys(addition.citation_ids))
+            if (not _query_key(span) or span not in question or text in seen or not (set(ids) - cited)
+                    or any(not applicability.get(chunk, set()) & projects for chunk in ids)):
+                continue
+            parts.append(AnswerPart(text=addition.text, citation_ids=ids, time_quote=addition.time_quote))
+            seen.add(text)
+            cited.update(ids)
+        return parts
+
+    @staticmethod
+    def _retry_query(state, candidates):
+        def key(text):
+            return _query_key(" ".join(text.casefold().split()))
+
+        previous = {key(state["query"])}
+        if state["search_first"] and state["evidence_mode"] == "records":
+            previous.add(key(state["question"]))
+        for candidate in candidates:
+            query = candidate.strip()[:MAX_MODEL_QUERY_LENGTH].rstrip()
+            if (normalized := key(query)) and normalized not in previous and key(candidate) not in previous:
+                return query
+        return ""
+
+    @staticmethod
+    def _can_retry(state):
+        return (not state.get("failure") and not state["retried"] and not state.get("response_repair")
+                and not state["scope_issue"] and state["draft"].status in {"insufficient_evidence", "answered"}
+                and (not state["search_first"] or state["projects"]))
+
+    def _after_response(self, state):
+        if self._can_retry(state) and self._retry_query(state, [state["draft"].followup_query]):
             return "retry"
         return "end"
 
-    @staticmethod
-    def _prepare_retry(state):
-        draft = state["draft"]
-        return {"query": draft.followup_query.strip()[:MAX_MODEL_QUERY_LENGTH],
-                "retried": True, "retry_from_status": draft.status}
+    def _after_verification(self, state):
+        if (state["search_first"] and state["evidence_mode"] == "records" and self._can_retry(state)
+                and self._retry_query(state, state.get("unanswered_question_parts", []))):
+            return "retry"
+        return "end"
+
+    def _prepare_retry(self, state):
+        missing = self._retry_query(state, state.get("unanswered_question_parts", []))
+        update = {"query": missing or self._retry_query(state, [state["draft"].followup_query]),
+                  "retried": True, "retry_from_status": state["draft"].status}
+        if state["search_first"] and state["evidence_mode"] == "records":
+            update.update(retry_trigger="citation_verification" if missing else "answer",
+                          retry_context=self._retry_context(state))
+        return update
 
     def answer(self, actor, question, scope, *, conversation_id=None, mode="harness", request_id=None,
                knowledge_at=None, snapshot_revision=None, search_first=False,
@@ -1490,6 +1605,9 @@ class AnswerService:
         }
         if state["retried"]:
             record["retry_from_status"] = state["retry_from_status"]
+        for field in ("retry_trigger", "supplemental_outcome"):
+            if field in state:
+                record[field] = state[field]
         if state.get("response_repair"):
             record["response_repair"] = state["response_repair"]
         if state.get("unanswered_question_parts"):

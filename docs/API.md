@@ -172,7 +172,7 @@ Worker 在 SQLite 事务内重新校验发起人与收件人的权限，再更�
 
 ## 8. 免勾选问答与群回复
 
-`POST /api/v1/qa/ask` 可使用 `evidence_mode: "records"` 检索当前身份可见的文档、会议与群聊记录。该模式跳过规则变更裁决，引用中的提议、决定及其时间均作为原文记录呈现。问答仍沿用项目授权、原文可见范围和索引快照。普通资料用默认的 `governed: false` 导入。旧的受治理资料仍按现有版本规则读取。
+`POST /api/v1/qa/ask` 可使用 `evidence_mode: "records"` 检索当前身份可见的文档、会议与群聊记录。引用中的提议、决定及其时间均作为原文记录呈现。规则效力以正式发布记录为准。问答沿用项目授权、原文可见范围和索引快照。普通资料用默认的 `governed: false` 导入。旧的受治理资料按对应版本读取。
 
 个人问答使用 `records` 且省略范围时，先判断本轮是否需要团队资料或工作操作。需要团队证据、请求操作团队资源、或明确承接已有工作问题时，才进入权限和项目流程。可直接回应的消息返回 `status: "conversational"`。意图不足以决定是否动用团队范围时，返回 `status: "clarify"` 和 `scope_issue.reason: "work_scope_unresolved"`。两类都返回简短 `answer`、空项目范围和空引用，若请求时间线也返回空数组。分类读取本轮文字、本人上一轮的状态和同会话最多四轮历史，每条历史最多 512 字符。历史只包含本人输入及没有项目和证据引用的轻量回复或工作范围追问。显式范围、群问答和 `governed` 模式沿用原有入口。
 
@@ -183,6 +183,8 @@ Worker 在 SQLite 事务内重新校验发起人与收件人的权限，再更�
 同会话的项目澄清可用项目名或已登记简称续答。后端按当前授权核对选择，将原问题、项目和已指定的查询时点带入检索。缺少可核对的项目时，返回 `clarify` 和 `scope_issue.reason: "scope_unresolved"`。一般工作续问可借助已授权的历史问题生成完整检索问句，新话题保留原句。运行记录保留用户原始输入，并按需附 `resolved_question` 和 `continued_from_run_id`。
 
 个人无范围 `records` 问答把记录日期、单一适用时点和跨时点对比分开处理。记录日期和对比条件随完整问句进入检索。自然语言指定单一适用时点时，模型需从问句原文标明时间依据。无法核对时返回 `time_unresolved`。请求显式传入的 `knowledge_at` 保持优先。识别出的子问仅从原文提取，辅助组织回答。
+
+个人无范围 `records` 在取证后按意图区分已知记录和未确认变更。查询当前做法时，先过滤未确认的提议和待核对记录。查询讨论、记录日期或跨时点对比时，保留原始记录并按可用时间排序。用户明确询问冲突且证据含待确认事项时，核对同一项目、同一事项和适用范围，仍存在的冲突可返回 `pending_confirmation`。
 
 在个人问答请求中设置 `include_steps: true` 可获得 `processing_steps`。发给 Chat 的是实际完成的工作流节点及结果摘要。示例请求如下。
 
@@ -197,12 +199,12 @@ Worker 在 SQLite 事务内重新校验发起人与收件人的权限，再更�
 | `query_contextualization` | 续接澄清或补全检索问句 | `query_rewritten`，成功续接项目澄清时带 `resumed_clarification` |
 | `intent_recognition` | 理解问题 | `intent`、`needs_clarification`。个人无范围 `records` 另有 `time_focus` 和 `question_part_count` |
 | `context_selection` | 确定项目范围 | `project_count`、`needs_clarification` |
-| `evidence_retrieval` / `supplemental_retrieval` | 检索资料 / 补充检索 | `evidence_count` |
+| `evidence_retrieval` / `supplemental_retrieval` | 检索资料 / 补充检索 | `evidence_count`，`records` 补搜另有 `retry_trigger`，取值 `answer` 或 `citation_verification` |
 | `answer_generation` | 整理回答 | — |
 | `citation_verification` | 核对引用 | — |
-| `change_assessment` | 按规则核对变更 | — |
+| `change_assessment` | 核对证据关系和变更 | — |
 
-每步的 `status` 为 `completed`、`skipped`、`failed` 或 `unavailable`。`skipped` 表示未调用额外的引用复核，回答的引用 ID 仍经服务端校验。未经过的节点不出现在列表中。步骤和答案一同返回，亦可由提问者通过 `GET /api/v1/runs/{run_id}` 回看。群公开响应沿用原有字段，步骤只在提问者的运行记录中可见。
+每步的 `status` 为 `completed`、`skipped`、`failed` 或 `unavailable`。`skipped` 用于未调用模型的回答生成或引用复核节点，回答的引用 ID 仍经服务端校验。未经过的节点不出现在列表中。步骤和答案一同返回，亦可由提问者通过 `GET /api/v1/runs/{run_id}` 回看。群公开响应沿用原有字段，步骤只在提问者的运行记录中可见。
 
 运行记录的正式检索轨迹包含 `lexical_ids`、`vector_ids`、融合后的 `shortlist_ids`、重排前后的 `pre_rerank_top_ids` 和 `post_rerank_top_ids`，以及经选证后返回的 `evidence_ids`。新字段只记录片段 ID，沿用运行记录的权限校验。项目探测轨迹仍可通过 `stage: "probe"` 识别。
 
@@ -220,7 +222,9 @@ Worker 在 SQLite 事务内重新校验发起人与收件人的权限，再更�
 }
 ```
 
-`source_text` 表示引用原文写出了具体日期或带时区的时刻，服务端核对原文后保留日期精度。`record_metadata` 表示所引用的记录有一致的原始时间，含义是记录出现的时间。事件是否发生或变更是否生效，以事实和原文表述为准。无法定位日期时，前端可把对应条目标为「时间未注明」。澄清或无可引用事实时返回空数组。群公开响应不携带时间线，可从提问者有权读取的定向问答记录查看。
+`source_text` 表示引用原文写出了具体日期或带时区的时刻，服务端核对原文后保留日期精度。若事实没有提供可核验的时间引文，但它包含唯一一个完整日期且引用原文有相同表述，也会采用该日期。`record_metadata` 表示所引用的记录有一致的原始时间，含义是记录出现的时间。事件是否发生或变更是否生效，以事实和原文表述为准。无法定位日期时，前端可把对应条目标为「时间未注明」。澄清或无可引用事实时返回空数组。群公开响应不携带时间线，可从提问者有权读取的定向问答记录查看。
+
+回答复核可根据本轮可见证据补齐用户明确问到的独立事实。新增段落须引用至少一条尚未使用的证据，同出处的缺漏可通过修订已有段落补齐。已有事实与资料缺口可同轮返回，复核也会校对其中已有引用的事实。若请求了时间线，复核补充或修订的事实同样经过原文日期和引用 ID 校验，时间线与最终正文使用同一组引用。
 
 `POST /api/v1/qa/ask` 接受 `question`，可传 `scope_project_ids`、`knowledge_at` 和 `conversation_id`。省略范围时使用登录者有权访问的项目和团队共享。显式传入的范围会先校验权限。原 `scope` 格式也可用于这个入口，和 `scope_project_ids` 二选一。原 `POST /api/v1/answers` 继续要求显式范围。
 
@@ -233,6 +237,8 @@ Worker 在 SQLite 事务内重新校验发起人与收件人的权限，再更�
 同一具体对象的字面名称在两份授权来源中一致，且探测范围内仅对应一个项目时，可以直接锁定项目。常规现行流程问答会从生成上下文中排除未经确认的普通提议，相关且尚未裁决的冲突继续按待确认处理。回答引用已核验的 Owner 决定时，服务端可补充支持现有答复的同项目原始条文，或同一原始资料中在决定之后记录的办理说明。
 
 在 `/qa/ask` 带协同群的 `container_id` 启用群回复。范围受群绑定限制。可信管理员用 `PUT /api/v1/containers/{id}/audience` 登记 `member_ids` 和 `complete`。名单维护方须在成员变动或同步失效时更新状态。服务端出站前重读名单，对所有引用及生成上下文逐一检查群全员当前权限。可公开时返回 `status`、`answer` 和 `citations`。任一成员不可见或名单不完整时返回 `private_delivery`、固定提示和空引用，定向结果由 Worker 投递到原提问者的站内收件箱。
+
+`records` 问答可由首次回答请求补搜，也可由引用复核指出仍缺证的原文子问后触发。最多补搜一次，沿用本轮锁定项目、当前权限和知识快照。补搜经证据关系判断后若回答上下文相同，沿用原答复；有变化则重新作答。运行记录的 `supplemental_outcome` 对应 `unchanged_context` 或 `context_updated`。
 
 免勾选问答遇到无效模型输出时，尝试用同一批经重新鉴权的证据修复一次，修复与定向补搜共享一次重试预算。仍无法作答时，站内请求返回 HTTP 502、`code: "invalid_model_output"`、`message`、`run_id` 和 `evidence`。出处只含当前身份可见的元数据。群请求的错误响应只返回错误码和请求 ID。
 

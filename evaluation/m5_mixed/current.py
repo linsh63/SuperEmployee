@@ -85,8 +85,13 @@ class CurrentReplay:
         key = checkpoint["chain_id"]
         if key not in self.chains:
             root = Path(self.stack.enter_context(TemporaryDirectory(prefix="team-pulse-m5-current-")))
-            self.chains[key] = ChainReplay(self.stack, root, self.runtime, key, self.split_root,
-                                           self.provider, self.embedder, self.group_runs, self.evidence_mode)
+            chain = ChainReplay(self.stack, root, self.runtime, key, self.split_root,
+                                self.provider, self.embedder, self.group_runs, self.evidence_mode)
+            if self.chains:
+                # Share model weights across isolated SQLite workspaces.
+                first = next(iter(self.chains.values()))
+                chain.qa.retriever.reranker = first.qa.retriever.reranker
+            self.chains[key] = chain
         return self.chains[key].evaluate(checkpoint)
 
 
@@ -406,8 +411,8 @@ class ChainReplay:
             record = _http(self.client.get(f"/api/v1/runs/{run_id}", headers=self._headers(actor_key)), 200)
             answer = {key: record[key] for key in ("status", "answer", "citations", "scope_issue")}
             answer_parts = record.get("answer_parts", [])
-            diagnostics = {key: record[key] for key in ("response_repair", "unanswered_question_parts", "timings_ms")
-                           if key in record}
+            diagnostics = {key: record[key] for key in ("response_repair", "unanswered_question_parts", "timings_ms",
+                                                         "retry_trigger", "supplemental_outcome") if key in record}
         else:
             answer = body
         searches = [trace for trace in self.searches if trace.get("stage") != "probe"]
@@ -435,6 +440,8 @@ class ChainReplay:
             "latency_ms": latency,
             **diagnostics,
         }
+        if result["reranked"] and (device := getattr(self.qa.retriever.reranker, "device", None)):
+            result["reranker_device"] = device
         if answer_parts:
             result["answer_parts"] = [
                 {**part, "record_ids": _anchors(self.chunk_anchors, part["citation_ids"])} for part in answer_parts
