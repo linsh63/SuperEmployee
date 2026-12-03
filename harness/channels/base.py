@@ -7,12 +7,12 @@ from hashlib import sha256
 import json
 from typing import Annotated, Any, Literal
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 
 Provider = Literal["feishu", "wecom", "qq", "tencent_meeting"]
 EventKind = Literal[
-    "group_message", "bot_added", "card_action", "meeting_ended",
+    "group_message", "bot_added", "member_joined", "card_action", "meeting_ended",
     "recording_completed", "transcript_ready", "minutes_ready", "minutes_failed",
 ]
 Identifier = Annotated[str, Field(min_length=1, max_length=256)]
@@ -35,6 +35,16 @@ class ExternalActor(_Contract):
     id: Identifier
     namespace: Identifier
     tenant_id: Identifier | None = None
+
+
+class MessageMention(_Contract):
+    key: Identifier
+    actor: ExternalActor
+
+
+class GroupFile(_Contract):
+    key: Identifier
+    name: Identifier
 
 
 class CardAction(_Contract):
@@ -64,6 +74,8 @@ class InboundEvent(_Contract):
     message_id: Identifier | None = None
     occurred_at: AwareDatetime | None = None
     text: str | None = Field(default=None, max_length=16_000)
+    mentions: tuple[MessageMention, ...] = ()
+    file: GroupFile | None = None
     reply_handle: Identifier | None = None
     action: CardAction | None = None
     artifacts: tuple[ArtifactRef, ...] = ()
@@ -95,12 +107,21 @@ class OutboundMessage(_Contract):
     conversation_id: Identifier
     delivery_id: Identifier
     destination_kind: Literal["group"] = "group"
-    text: Annotated[str, Field(min_length=1, max_length=16_000)]
+    text: Annotated[str, Field(min_length=1, max_length=16_000)] | None = None
+    file_key: Identifier | None = None
     thread_id: Identifier | None = None
     reply_to: Identifier | None = None
     reply_handle: Identifier | None = None
     reply_sequence: Annotated[int, Field(ge=1)] | None = None
     card: dict[str, Any] | None = None
+
+    @model_validator(mode="after")
+    def _message_content(self):
+        if self.file_key is None and self.text is None:
+            raise ValueError("text is required for a non-file message")
+        if self.file_key is not None and (self.text is not None or self.card is not None):
+            raise ValueError("file messages carry only a file reference")
+        return self
 
 
 class OutboundReceipt(_Contract):
@@ -209,6 +230,8 @@ class ChannelAdapter(ABC):
     def _check_destination(self, message: OutboundMessage) -> None:
         if (message.workspace_id, message.application_id) != (self.workspace_id, self.application_id):
             raise ChannelInputError("outbound destination belongs to a different channel binding")
+        if message.file_key is not None and self.provider != "feishu":
+            raise ChannelCapabilityError("file delivery unavailable for this provider")
 
     def build_outbound(self, message: OutboundMessage) -> WireRequest:
         raise ChannelCapabilityError("outbound group messages unsupported")

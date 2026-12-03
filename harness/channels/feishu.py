@@ -5,7 +5,7 @@ from urllib.parse import quote
 
 from .base import (
     AudienceSnapshot, CardAction, ChannelAdapter, ChannelCapabilityError, ChannelInputError,
-    ExternalActor, WireRequest, as_object, epoch, identifier, optional_identifier,
+    ExternalActor, GroupFile, MessageMention, WireRequest, as_object, digest, epoch, identifier, optional_identifier,
 )
 
 
@@ -28,6 +28,8 @@ class FeishuAdapter(ChannelAdapter):
         if (header.get("tenant_key"), header.get("app_id")) != (self.workspace_id, self.application_id):
             raise ChannelInputError("Feishu event belongs to a different channel binding")
         kind = header.get("event_type")
+        if kind == "im.chat.member.user.added_v1":
+            return self._joined_members(header, as_object(payload.get("event")))
         if kind not in ("im.message.receive_v1", "im.chat.member.bot.added_v1", "card.action.trigger"):
             return ()
         event = as_object(payload.get("event"))
@@ -43,20 +45,54 @@ class FeishuAdapter(ChannelAdapter):
             fields = self._card(event)
         if fields is None:
             return ()
+        message = event.get("message") if kind == "im.message.receive_v1" else None
+        occurred_at = message.get("create_time") if message else None
         return (self._event(event_id=identifier(header.get("event_id")),
-                            occurred_at=epoch(header.get("create_time"), milliseconds=True), **fields),)
+                            occurred_at=epoch(occurred_at or header.get("create_time"),
+                                              milliseconds=True), **fields),)
+
+    def _joined_members(self, header, event):
+        if event.get("external") is True:
+            return ()
+        users = event.get("users")
+        if not isinstance(users, list):
+            raise ChannelInputError("invalid Feishu joined members")
+        chat_id = identifier(event.get("chat_id"))
+        source_event_id = identifier(header.get("event_id"))
+        occurred_at = epoch(header.get("create_time"), milliseconds=True)
+        joined = []
+        for value in users:
+            user = as_object(value)
+            actor = self._actor(as_object(user.get("user_id")), user.get("tenant_key"))
+            joined.append(self._event(
+                kind="member_joined", conversation_id=chat_id, actor=actor, occurred_at=occurred_at,
+                source_event_id=source_event_id,
+                event_id=digest((source_event_id, actor.namespace, actor.tenant_id, actor.id)),
+            ))
+        return tuple(joined)
 
     def _group_message(self, event):
         message = as_object(event.get("message"))
-        if message.get("chat_type") != "group" or message.get("message_type") != "text":
+        message_type = message.get("message_type")
+        if message.get("chat_type") != "group" or message_type not in {"text", "file"}:
+            return None
+        sender = as_object(event.get("sender"))
+        if sender.get("sender_type", "user") != "user":
             return None
         encoded = message.get("content")
         if not isinstance(encoded, str):
             raise ChannelInputError("invalid Feishu message content")
-        text = as_object(json.loads(encoded)).get("text")
-        if not isinstance(text, str) or not text.strip():
+        content = as_object(json.loads(encoded))
+        text = content.get("text") if message_type == "text" else None
+        if message_type == "text" and (not isinstance(text, str) or not text.strip()):
             raise ChannelInputError("missing Feishu message text")
-        sender = as_object(event.get("sender"))
+        file = (GroupFile(key=identifier(content.get("file_key")), name=identifier(content.get("file_name")))
+                if message_type == "file" else None)
+        mentions = []
+        for value in message.get("mentions") or []:
+            value = as_object(value)
+            mentions.append(MessageMention(key=identifier(value.get("key")),
+                                           actor=self._actor(as_object(value.get("id")), sender.get("tenant_key"))))
         return {
             "kind": "group_message",
             "conversation_id": identifier(message.get("chat_id")),
@@ -64,6 +100,8 @@ class FeishuAdapter(ChannelAdapter):
             "message_id": identifier(message.get("message_id")),
             "actor": self._actor(as_object(sender.get("sender_id")), sender.get("tenant_key")),
             "text": text,
+            "mentions": tuple(mentions),
+            "file": file,
         }
 
     def _card(self, event):
@@ -89,9 +127,14 @@ class FeishuAdapter(ChannelAdapter):
             raise ChannelCapabilityError("unsupported Feishu reply coordinates")
         if message.thread_id and not message.reply_to:
             raise ChannelCapabilityError("Feishu thread reply requires an original message")
-        content = {"text": message.text} if message.card is None else message.card
+        if message.file_key:
+            msg_type, content = "file", {"file_key": message.file_key}
+        elif message.card is not None:
+            msg_type, content = "interactive", message.card
+        else:
+            msg_type, content = "text", {"text": message.text}
         body = {
-            "msg_type": "text" if message.card is None else "interactive",
+            "msg_type": msg_type,
             "content": json.dumps(content, ensure_ascii=False),
             "uuid": message.delivery_id,
         }

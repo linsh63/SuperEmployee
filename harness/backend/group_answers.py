@@ -50,7 +50,7 @@ class GroupAnswers:
             raise StoreError(404, "not_found")
         return members, bool(room["complete"])
 
-    def post_message(self, actor, room_id, event_id, text, request_id):
+    def post_message(self, actor, room_id, event_id, text, request_id, *, occurred_at=None):
         text = text.strip()
         if not text or "\x00" in text:
             raise StoreError(422, "invalid_container_content")
@@ -83,9 +83,10 @@ class GroupAnswers:
                 raise StoreError(404, "not_found")
             fingerprint = sha256(json.dumps([room_id, event_id, digest]).encode()).hexdigest()
             now = self.mixed.knowledge_clock().timestamp() if self.mixed.knowledge_clock else time()
+            recorded_at = now if occurred_at is None else min(now, occurred_at)
             container = self.mixed._enqueue(connection, actor, "群消息.json", "chat", self.store.blobs.put(raw),
                                             fingerprint, sorted(bound), members, bound,
-                                            {event_id: (actor["id"], now)}, request_id)
+                                            {event_id: (actor["id"], recorded_at)}, request_id)
             connection.execute("INSERT INTO room_messages VALUES (?, ?, ?, ?)",
                                (room_id, actor["id"], event_id, container))
         return {"id": container, "event_id": event_id, "status": "queued"}

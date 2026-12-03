@@ -123,14 +123,27 @@ CONTAINER_READER_ACCESS = """NOT EXISTS (
         SELECT 1 FROM group_audiences AS r JOIN json_each(r.members) AS member
         WHERE r.container_id = m.room_id AND r.complete = 1 AND member.value = a.user_id
     )
+) AND NOT EXISTS (
+    SELECT 1 FROM feishu_files AS f WHERE f.container_id = a.container_id AND NOT EXISTS (
+        SELECT 1 FROM group_audiences AS r JOIN json_each(r.members) AS member
+        WHERE r.container_id = f.room_id AND r.complete = 1 AND member.value = a.user_id
+    )
 )"""
 
 # The caller's SQL must use s as the alias of sources. Ordinary sources keep
 # their original authorization; projected ones also need a current origin grant.
-PROJECTION_ACCESS = f"""NOT EXISTS (
-    SELECT 1 FROM source_projections AS p
-    JOIN segments AS g ON g.id = p.segment_id
-    WHERE p.source_id = s.id AND (p.retired = 1 OR NOT EXISTS (
-        SELECT 1 FROM container_readers AS a WHERE a.container_id = g.container_id AND a.user_id = ? AND {CONTAINER_READER_ACCESS}
-    ))
+PROJECTION_ACCESS = f"""EXISTS (
+    SELECT 1 FROM (SELECT ? AS user_id) AS viewer WHERE NOT EXISTS (
+        SELECT 1 FROM source_projections AS p
+        JOIN segments AS g ON g.id = p.segment_id
+        WHERE p.source_id = s.id AND (p.retired = 1 OR NOT EXISTS (
+            SELECT 1 FROM container_readers AS a
+            WHERE a.container_id = g.container_id AND a.user_id = viewer.user_id AND {CONTAINER_READER_ACCESS}
+        ))
+    ) AND NOT EXISTS (
+        SELECT 1 FROM room_source_grants AS g WHERE g.source_id = s.id AND NOT EXISTS (
+            SELECT 1 FROM group_audiences AS r JOIN json_each(r.members) AS member
+            WHERE r.container_id = g.room_id AND r.complete = 1 AND member.value = viewer.user_id
+        )
+    )
 )"""

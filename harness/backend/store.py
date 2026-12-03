@@ -210,7 +210,7 @@ class BackendStore:
             raise StoreError(403, "project_management_required")
 
     def queue_import(self, actor, project, name, content, attachments, visibility, request_id, *,
-                     applies_to=(), governed=False):
+                     applies_to=(), governed=False, room_id=None):
         with self.database.connect() as connection:
             self._require_import(connection, actor, project, visibility)
 
@@ -238,10 +238,18 @@ class BackendStore:
             fingerprint_fields.append(applicability)
         if governed:
             fingerprint_fields.append("governed")
+        if room_id:
+            fingerprint_fields.append({"room_id": room_id})
         fingerprint = sha256(json.dumps(fingerprint_fields, sort_keys=True).encode()).hexdigest()
 
         with self.database.connect(write=True) as connection:
             self._require_import(connection, actor, project, visibility)
+            if room_id and not connection.execute("""
+                SELECT 1 FROM feishu_rooms f JOIN group_audiences a ON a.container_id = f.room_id
+                JOIN json_each(a.members) m
+                WHERE f.room_id = ? AND f.primary_project_id = ? AND a.complete = 1 AND m.value = ?
+            """, (room_id, project, actor["id"])).fetchone():
+                raise StoreError(404, "not_found")
             previous = connection.execute("""
                 SELECT sources.id, sources.status, jobs.id AS job_id, jobs.error FROM sources
                 JOIN jobs ON jobs.source_id = sources.id
@@ -261,6 +269,8 @@ class BackendStore:
             """, (source_id, project, name, digest, fingerprint, visibility, actor["id"]))
             if governed:
                 connection.execute("INSERT INTO governed_sources VALUES (?)", (source_id,))
+            if room_id:
+                connection.execute("INSERT INTO room_source_grants VALUES (?, ?)", (source_id, room_id))
             connection.executemany("INSERT INTO attachments VALUES (?, ?, ?, ?)", [
                 (identifier(), source_id, key, file_digest) for key, file_digest in attachment_digests.items()
             ])

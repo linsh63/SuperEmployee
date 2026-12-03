@@ -1,0 +1,131 @@
+"""Run one explicitly configured Feishu test tenant against a Harness workspace."""
+
+from argparse import ArgumentParser
+import json
+import logging
+import os
+from pathlib import Path
+from threading import Event, Thread
+
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+from harness.backend import create_app
+from harness.backend.__main__ import BackgroundWorker
+from harness.backend.feishu import FeishuWorker
+from harness.backend.store import StoreError
+from harness.qa.providers import configured_model
+
+from .base import ChannelInputError, Identifier
+from .feishu import FeishuAdapter
+from .feishu_sdk import FeishuSDK
+
+
+logger = logging.getLogger(__name__)
+
+
+class Room(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    chat_id: Identifier
+    name: Identifier
+    project_ids: list[Identifier] = Field(min_length=1, max_length=10)
+
+
+class Settings(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    tenant_key: Identifier
+    bot_open_id: Identifier
+    operator_email: Identifier
+    members: dict[Identifier, Identifier] = Field(min_length=1, max_length=100)
+    rooms: list[Room] = Field(min_length=1, max_length=20)
+
+
+def _identity(store, config):
+    with store.database.connect() as conn:
+        ids = {}
+        for email in [config.operator_email, *config.members.values()]:
+            account = conn.execute("SELECT id FROM users WHERE email = ?", (email.lower(),)).fetchone()
+            if account is None:
+                raise StoreError(404, "feishu_mapping_account_missing")
+            ids[email] = account["id"]
+    if len({ids[email] for email in config.members.values()}) != len(config.members):
+        raise StoreError(422, "duplicate_feishu_identity_mapping")
+    return ids[config.operator_email], {open_id: ids[email] for open_id, email in config.members.items()}
+
+
+def main():
+    parser = ArgumentParser(description=__doc__)
+    parser.add_argument("--data-dir", type=Path, required=True, help="existing isolated demo workspace")
+    parser.add_argument("--config", type=Path, required=True, help="local group, project and identity mapping")
+    parser.add_argument("--ws-proxy", action="store_true", help="use the terminal HTTPS proxy for WebSocket traffic")
+    args = parser.parse_args()
+    if not (args.data_dir / "harness.sqlite3").is_file():
+        parser.error("initialize the demo workspace first")
+    try:
+        config = Settings.model_validate_json(args.config.read_bytes())
+    except (OSError, ValidationError):
+        parser.error("invalid Feishu configuration")
+    app_id, secret = os.environ.get("FEISHU_APP_ID"), os.environ.get("FEISHU_APP_SECRET")
+    model = configured_model()
+    if not app_id or not secret or model is None:
+        parser.error("configure the Feishu test application and DeepSeek in this terminal")
+    proxy = (os.environ.get("https_proxy") or os.environ.get("HTTPS_PROXY")) if args.ws_proxy else None
+    if args.ws_proxy and not proxy:
+        parser.error("--ws-proxy requires an HTTPS proxy")
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
+    try:
+        sdk = FeishuSDK(app_id, secret, proxy=proxy)
+    except ImportError:
+        parser.error("the official Feishu Python SDK is required")
+    app = create_app(args.data_dir, qa_model=model)
+    adapter = FeishuAdapter(workspace_id=config.tenant_key, application_id=app_id, transport=sdk,
+                            verify_ingress=lambda _body, _headers: True)
+    try:
+        operator, members = _identity(app.state.store, config)
+        worker = FeishuWorker(app=app, adapter=adapter, operator_id=operator, members=members,
+                              bot_open_id=config.bot_open_id, resources=sdk)
+        rooms = {}
+        for room in config.rooms:
+            rooms[room.chat_id] = worker.bind_room(room.chat_id, room.name, room.project_ids)
+            logger.info("feishu_group_bound project_count=%s", len(room.project_ids))
+    except StoreError as error:
+        parser.error(error.code)
+    background = BackgroundWorker(app.state.store, app.state.qa)
+    stop = Event()
+
+    def work():
+        while not stop.is_set():
+            try:
+                work_done = worker.process_next()
+                indexed = background.process_next()
+            except Exception as error:
+                logger.error("feishu_worker_cycle_failed type=%s", type(error).__name__)
+                stop.wait(2)
+            else:
+                if not (work_done or indexed):
+                    stop.wait(0.35)
+
+    def receive(payload):
+        event_data = payload.get("event") or {}
+        chat_id = (event_data.get("message") or {}).get("chat_id") or event_data.get("chat_id")
+        if chat_id not in rooms:
+            return
+        try:
+            for event in adapter.parse_inbound(json.dumps(payload, ensure_ascii=False).encode()):
+                if worker.accept(event):
+                    logger.info("feishu_event_queued kind=%s", "attachment" if event.file else event.kind)
+        except ChannelInputError:
+            logger.warning("invalid_feishu_callback")
+
+    processor = Thread(target=work, name="feishu-worker", daemon=True)
+    processor.start()
+    try:
+        sdk.listen(receive, member_events=True)
+    finally:
+        stop.set()
+        processor.join(timeout=2)
+        if not processor.is_alive():
+            model.close()
+
+
+if __name__ == "__main__":
+    main()

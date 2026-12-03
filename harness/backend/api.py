@@ -215,6 +215,7 @@ def create_app(data_dir: Path, *, rate_limit=60, qa_model=None, embedder=None, k
     app.state.inbox = inbox
     app.state.mixed = mixed
     app.state.matters = matters
+    app.state.group_answers = group_answers
     api = APIRouter(prefix="/api/v1")
 
     @app.middleware("http")

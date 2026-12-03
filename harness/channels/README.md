@@ -12,3 +12,48 @@
 入站接纳、平台接受发送和业务授权是三种独立结果。处理方提交收件事务后才能创建 `InboundAck`。适配器解析到卡片动作时只产生外部身份下的动作声明。飞书群成员返回未知、分页不完整或受平台安全策略裁剪时，`complete` 为假。平台返回畸形回执或网络失败时，`OutboundReceipt` 返回未知，业务层据此决定恢复。适配层契约测试使用注入传输。真实租户的事件覆盖、验签、平台配额和发送能力须另行联调。
 
 参考 [软件接入调研](../../../compose_ref/harness/integrations/CHANNEL-INTEGRATIONS.md) 与 [渠道实现选读](../../../compose_ref/harness/integrations/PERSONAL-AGENT-INTEGRATION-PATTERNS.md)。
+
+## 飞书测试版收发验证
+
+`python -m evaluation.feishu_smoke` 通过官方 Python SDK 建立长连接。已在本机参考 SDK `2bff3fb`（MIT）上核对事件结构。测试版凭据由终端中的 `FEISHU_APP_ID` 和 `FEISHU_APP_SECRET` 提供。默认只记录群聊坐标，消息正文无需落盘。出现 `Feishu long connection connected` 后，在测试应用的「事件与回调」选择长连接并保存，再订阅接收消息 `im.message.receive_v1`。
+
+在测试群发 `@SuperEmployee ping`，日志给出 `chat_id` 和被提及的 `open_id`。要验证回复，可重启监听并加 `--reply-chat <chat_id> --bot-open-id <open_id>`。只有指定群内、明确提及该 Bot 的 `ping` 会触发固定回复。业务入库和问答接入另行验收。 [官方 Python SDK 长连接](https://open.feishu.cn/document/server-side-sdk/python--sdk/handle-events)
+
+启动长连接超过 25 秒会退出并报告超时。若服务器直连 WebSocket 不稳定，先配置终端的 HTTPS 代理，再加 `--ws-proxy` 启动。连接日志保留结果，过滤 SDK 打印的带临时凭据的 WebSocket URL。
+
+## 飞书项目群联调
+
+准备已导入历史群聊、文档和纪要的隔离 Harness 工作区。使用测试版自建应用及其凭据，本地配置已核验的飞书身份和站内账号。以下是配置形状。
+
+```json
+{
+  "tenant_key": "<测试企业标识>",
+  "bot_open_id": "<机器人 open_id>",
+  "operator_email": "importer@example.com",
+  "members": {
+    "<测试成员 open_id>": "user-3@example.com"
+  },
+  "rooms": [{
+    "chat_id": "<测试群标识>",
+    "name": "618 专项测试群",
+    "project_ids": ["<后端项目 ID>"]
+  }]
+}
+```
+
+配置文件放在本地工作区，凭据通过终端环境提供。使用已安装的官方 Python SDK 和 Harness Python 环境启动。
+
+```bash
+python -B -m harness.channels.feishu_live \
+  --data-dir .local/feishu-test/workspace \
+  --config .local/feishu-test/config.json \
+  --ws-proxy
+```
+
+Worker 按绑定群接收 `im.message.receive_v1`。普通文本追加到群记录，通过写侧异步切分和索引。首个附件闭环验收 UTF-8 Markdown 或纯文本。专属群按绑定归档，协作群仅在配置的项目范围内做归属和分段。成员提到 Bot 才触发回答。收到文件尚未完成索引时，明确索要该文件可获得处理状态。单项目原文件回传前会重新核对群成员和读取权。
+
+测试版需要普通群消息、群成员查看、消息读取、资源上传和机器人发消息权限。测试应用下载消息附件时，飞书返回的可满足权限包括 `im:message.history:readonly`。运行期间可查看 `feishu_events`、`feishu_files` 和 `feishu_deliveries` 的处理状态，回复发出后保留飞书消息回执。配置使用预先绑定的演示身份。 [消息权限](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/im-v1/guide/faq) · [群成员接口](https://open.feishu.cn/document/server-docs/group/chat-member/get)
+
+### 项目主群进群授权
+
+进群事件 `im.chat.member.user.added_v1` 会走同一条持久化事件队列。Worker 核对主群绑定、站内身份映射和完整群成员名单，给事件里的已入团队成员补上对应项目的 `member` 权限。Demo 预先用显式 `shared` 成员关系表示已加入团队。重复事件去重，已有项目角色继续按数据库读取。当前演练用模拟回调和群名单，通过实际资料列表、原文和问答接口验收。真实回调需在飞书测试版订阅用户进群事件。 [飞书进群事件示例](https://open.feishu.cn/community/articles/7309039319054106652) · [群成员接口](https://open.feishu.cn/document/server-docs/group/chat-member/get)

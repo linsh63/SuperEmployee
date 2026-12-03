@@ -12,6 +12,7 @@ from harness.channels import (
     TencentMeetingAdapter,
     WeComAdapter,
 )
+from evaluation.feishu_smoke import FeishuSmoke
 
 
 def wire(payload):
@@ -83,6 +84,29 @@ class ChannelTests(unittest.TestCase):
         payload["header"]["tenant_key"] = "other-tenant"
         with self.assertRaises(ChannelInputError):
             parse(adapter, payload)
+
+    def test_feishu_smoke_reply_requires_the_test_group_and_its_bot_mention(self):
+        transport = FakeTransport({"code": 0, "data": {"message_id": "om_result"}})
+        smoke = FeishuSmoke("bot", reply_chat="group", bot_open_id="ou_bot",
+                            transport=transport, submit=lambda action, *args: action(*args))
+        payload = self.feishu("im.message.receive_v1", {
+            "sender": {"sender_type": "user", "sender_id": {"open_id": "ou_user"}},
+            "message": {
+                "chat_id": "group", "chat_type": "group", "message_type": "text",
+                "message_id": "om_msg", "content": '{"text":"@_user_1 ping"}',
+                "mentions": [{"key": "@_user_1", "id": {"open_id": "ou_bot"}}],
+            },
+        })
+        for key, value in (("chat_type", "p2p"), ("chat_id", "other_group"),
+                           ("mentions", [{"key": "@_user_1", "id": {"open_id": "ou_other"}}])):
+            changed = {**payload, "event": {**payload["event"], "message": {**payload["event"]["message"], key: value}}}
+            smoke.handle(changed)
+        self.assertEqual(transport.requests, [])
+        smoke.handle(payload)
+        smoke.handle(payload)
+        sent, = transport.requests
+        self.assertEqual(sent.path, "/open-apis/im/v1/messages/om_msg/reply")
+        self.assertEqual(json.loads(sent.body["content"])["text"], "SuperEmployee 联调成功。")
 
     def test_feishu_bot_join_and_card_receive_no_owner_authority(self):
         join, = parse(self.make(FeishuAdapter), self.feishu("im.chat.member.bot.added_v1", {
