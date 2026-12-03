@@ -172,6 +172,56 @@ Worker 在 SQLite 事务内重新校验发起人与收件人的权限，再更�
 
 ## 8. 免勾选问答与群回复
 
+`POST /api/v1/qa/ask` 可使用 `evidence_mode: "records"` 检索当前身份可见的文档、会议与群聊记录。该模式跳过规则变更裁决，引用中的提议、决定及其时间均作为原文记录呈现。问答仍沿用项目授权、原文可见范围和索引快照。普通资料用默认的 `governed: false` 导入。旧的受治理资料仍按现有版本规则读取。
+
+个人问答使用 `records` 且省略范围时，先判断本轮是否需要团队资料或工作操作。需要团队证据、请求操作团队资源、或明确承接已有工作问题时，才进入权限和项目流程。可直接回应的消息返回 `status: "conversational"`。意图不足以决定是否动用团队范围时，返回 `status: "clarify"` 和 `scope_issue.reason: "work_scope_unresolved"`。两类都返回简短 `answer`、空项目范围和空引用，若请求时间线也返回空数组。分类读取本轮文字、本人上一轮的状态和同会话最多四轮历史，每条历史最多 512 字符。历史只包含本人输入及没有项目和证据引用的轻量回复或工作范围追问。显式范围、群问答和 `governed` 模式沿用原有入口。
+
+工作分流之后，后端固定本轮项目和角色上限。历史读取、项目探测、正式检索、补搜、引用核验和运行记录写入，都按本轮上限与当前权限的交集执行，并复核资料可见性。中途新增的项目权限或角色升级从下一轮生效。本轮所需的权限被撤回时返回 `404 not_found`。
+
+个人无范围 `records` 问答通常先定位项目，再分析具体意图。明确项目名或已登记简称可直接定位。明确点名多个项目的对比可直接限定在这些有权项目。项目未定位时返回 `clarify`，范围已定而证据缺失时返回 `insufficient_evidence`。明确针对团队通用事项时可定位到 `team_shared`。自然语言指定历史查询时点且尚未解析时，沿用先解析时点再探测的路径，让项目探测使用对应的资料快照。
+
+同会话的项目澄清可用项目名或已登记简称续答。后端按当前授权核对选择，将原问题、项目和已指定的查询时点带入检索。缺少可核对的项目时，返回 `clarify` 和 `scope_issue.reason: "scope_unresolved"`。一般工作续问可借助已授权的历史问题生成完整检索问句，新话题保留原句。运行记录保留用户原始输入，并按需附 `resolved_question` 和 `continued_from_run_id`。
+
+个人无范围 `records` 问答把记录日期、单一适用时点和跨时点对比分开处理。记录日期和对比条件随完整问句进入检索。自然语言指定单一适用时点时，模型需从问句原文标明时间依据。无法核对时返回 `time_unresolved`。请求显式传入的 `knowledge_at` 保持优先。识别出的子问仅从原文提取，辅助组织回答。
+
+在个人问答请求中设置 `include_steps: true` 可获得 `processing_steps`。发给 Chat 的是实际完成的工作流节点及结果摘要。示例请求如下。
+
+```json
+{"question":"文档和会后群聊分别记载了什么？","evidence_mode":"records","include_steps":true}
+```
+
+| `stage` | 前端可显示为 | 可能的补充字段 |
+| --- | --- | --- |
+| `request_classification` | 判断工作范围 | `request_type` 为 `work`、`reply` 或 `clarify`。`work` 带 `work_reason`，可为 `team_evidence`、`team_action` 或 `work_followup`。有历史时带 `history_message_count` |
+| `authorization_scope` | 确定本轮授权范围 | `project_count`，包含可访问的团队通用范围 |
+| `query_contextualization` | 续接澄清或补全检索问句 | `query_rewritten`，成功续接项目澄清时带 `resumed_clarification` |
+| `intent_recognition` | 理解问题 | `intent`、`needs_clarification`。个人无范围 `records` 另有 `time_focus` 和 `question_part_count` |
+| `context_selection` | 确定项目范围 | `project_count`、`needs_clarification` |
+| `evidence_retrieval` / `supplemental_retrieval` | 检索资料 / 补充检索 | `evidence_count` |
+| `answer_generation` | 整理回答 | — |
+| `citation_verification` | 核对引用 | — |
+| `change_assessment` | 按规则核对变更 | — |
+
+每步的 `status` 为 `completed`、`skipped`、`failed` 或 `unavailable`。`skipped` 表示未调用额外的引用复核，回答的引用 ID 仍经服务端校验。未经过的节点不出现在列表中。步骤和答案一同返回，亦可由提问者通过 `GET /api/v1/runs/{run_id}` 回看。群公开响应沿用原有字段，步骤只在提问者的运行记录中可见。
+
+运行记录的正式检索轨迹包含 `lexical_ids`、`vector_ids`、融合后的 `shortlist_ids`、重排前后的 `pre_rerank_top_ids` 和 `post_rerank_top_ids`，以及经选证后返回的 `evidence_ids`。新字段只记录片段 ID，沿用运行记录的权限校验。项目探测轨迹仍可通过 `stage: "probe"` 识别。
+
+### Chat 事实时间线
+
+个人问答传入 `include_timeline: true` 后，响应和提问者的运行记录中会带上 `timeline`。每项取自最终回答中带引用的事实，已知时间按从早到晚排列，未知时间排在末尾。答案正文仍在 `answer`，`citation_ids` 关联同一响应的 `citations[].id`。配置示例为 `{"question":"设备领用有哪些变化？","evidence_mode":"records","include_timeline":true}`。
+
+```json
+{
+  "timeline": [
+    {"time":"2024-01-02","time_source":"source_text","fact":"设备领用开始使用电子登记表。","citation_ids":["source-a:1"]},
+    {"time":"2024-01-04T08:30:00+00:00","time_source":"record_metadata","fact":"群消息提到了新的查询入口。","citation_ids":["source-b:1"]},
+    {"time":null,"time_source":null,"fact":"群消息中有人提议增加提醒。","citation_ids":["source-c:1"]}
+  ]
+}
+```
+
+`source_text` 表示引用原文写出了具体日期或带时区的时刻，服务端核对原文后保留日期精度。`record_metadata` 表示所引用的记录有一致的原始时间，含义是记录出现的时间。事件是否发生或变更是否生效，以事实和原文表述为准。无法定位日期时，前端可把对应条目标为「时间未注明」。澄清或无可引用事实时返回空数组。群公开响应不携带时间线，可从提问者有权读取的定向问答记录查看。
+
 `POST /api/v1/qa/ask` 接受 `question`，可传 `scope_project_ids`、`knowledge_at` 和 `conversation_id`。省略范围时使用登录者有权访问的项目和团队共享。显式传入的范围会先校验权限。原 `scope` 格式也可用于这个入口，和 `scope_project_ids` 二选一。原 `POST /api/v1/answers` 继续要求显式范围。
 
 免勾选入口先按授权项目探测少量候选，仅判断项目范围。范围未明确时，路由区分问题指向的业务对象与仅相关的背景，并用所属项目的探测证据支持选择。多个项目都有直接证据且目标无法确定时，返回 `scope_issue.reason=evidence_conflict`，生成澄清时不带证据。锁定单项目、团队共享或明确的比较范围后，按项目分别执行混合检索与重排，保留同项目的事实和已核验结论。普通提问按服务端当前时点检索，显式历史或未来时点用于查询对应版本。正式制度的生效仍以发布记录为准。待确认的同项目、同事项变动若已被同时或更晚的核验拍板或撤销裁决，从回答上下文移除。仅当询问的主题仍待裁决时返回 `pending_confirmation`。核心数值、生效日或细则缺失时返回 `insufficient_evidence`，可同时说明已经核实的背景。变更引用继续遵循项目权限、原始阅读名单和请求时点，附带 `change_evidence` 中的 `kind`、Unix 秒 `occurred_at` 与 `owner_verified`。
@@ -183,6 +233,8 @@ Worker 在 SQLite 事务内重新校验发起人与收件人的权限，再更�
 同一具体对象的字面名称在两份授权来源中一致，且探测范围内仅对应一个项目时，可以直接锁定项目。常规现行流程问答会从生成上下文中排除未经确认的普通提议，相关且尚未裁决的冲突继续按待确认处理。回答引用已核验的 Owner 决定时，服务端可补充支持现有答复的同项目原始条文，或同一原始资料中在决定之后记录的办理说明。
 
 在 `/qa/ask` 带协同群的 `container_id` 启用群回复。范围受群绑定限制。可信管理员用 `PUT /api/v1/containers/{id}/audience` 登记 `member_ids` 和 `complete`。名单维护方须在成员变动或同步失效时更新状态。服务端出站前重读名单，对所有引用及生成上下文逐一检查群全员当前权限。可公开时返回 `status`、`answer` 和 `citations`。任一成员不可见或名单不完整时返回 `private_delivery`、固定提示和空引用，定向结果由 Worker 投递到原提问者的站内收件箱。
+
+免勾选问答遇到无效模型输出时，尝试用同一批经重新鉴权的证据修复一次，修复与定向补搜共享一次重试预算。仍无法作答时，站内请求返回 HTTP 502、`code: "invalid_model_output"`、`message`、`run_id` 和 `evidence`。出处只含当前身份可见的元数据。群请求的错误响应只返回错误码和请求 ID。
 
 ## 9. 站内群消息与持续事项
 

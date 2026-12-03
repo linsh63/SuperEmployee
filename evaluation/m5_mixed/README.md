@@ -43,6 +43,31 @@ unset HARNESS_DISABLE_RERANK
 
 生成默认落到 `.local/synthesis/corp-ops-v4-mixed`，冻结前可用相同命令从同级检查点目录恢复。名义预算为 168 次调用，含独立复核。校正和传输重试可能增加实际调用。重新使用同一评测输出目录可续跑。Holdout 在冻结切分后留作验收，调用形式为 `--split holdout --allow-holdout --all`，输出到独立目录。
 
+## 记录问答的 Dev 与盲测回放
+
+使用已配置的 DeepSeek 与独立裁判，在仓库根目录运行。两组结果各写入一个目录。盲测需要显式传入 `--allow-holdout`，原文与金标从所选分片加载。问答使用与 Chat 对接的 `evidence_mode: "records"`。
+
+```bash
+m5_python=/media/data2/linsih/compose_ref/rag/.m2-venv/bin/python
+export HARNESS_EMBEDDING_CACHE=/media/data2/linsih/compose_ref/rag/m2-runtime/models
+export HARNESS_RERANK_CACHE="$HARNESS_EMBEDDING_CACHE"
+unset HARNESS_DISABLE_RERANK
+
+"$m5_python" -B -m evaluation.m5_mixed \
+  --dataset .local/synthesis/corp-ops-v4-mixed-v2 \
+  --split dev --current-only --all --evidence-mode records --judge \
+  --timeout 60 --judge-timeout 70 --output .local/evaluation/m5-v2-records-dev
+
+"$m5_python" -B -m evaluation.m5_mixed \
+  --dataset .local/synthesis/corp-ops-v4-mixed-v2 \
+  --split holdout --allow-holdout --current-only --all --evidence-mode records --judge \
+  --timeout 60 --judge-timeout 70 --output .local/evaluation/m5-v2-records-holdout
+```
+
+报告中的 `verified_task_pass` 用于历史基准对照。它要求命中指定出处和预期状态，正文也须覆盖金标列出的每项事实。判断 Chat 是否符合事实型助手的目标，还应结合 `judge.faithfulness`、`judge.citation_support_precision` 及少量原文复核，检查关键结论是否有出处、是否直接回答了实际问题。资料相互冲突时，助手应交代来源和时间。缺少证据时，应先提供可核对的部分，再指出具体缺项。是否已执行或生效，以记录能支持的表述为准。选择新改动时使用 Dev，留出结果用于独立验收。
+
+当前 Harness 报告同时按原文记录统计正式检索各阶段的证据覆盖。`initial_recall` 为 FTS 与向量候选的并集，`shortlist` 为融合后交给重排的候选，`pre_rerank_top` 与 `post_rerank_top` 在相同 K 下比较，`selected_evidence` 为检索节点输出，`answer_context` 为实际提交给回答模型的证据。阶段覆盖率取命中比例最高的一组备选证据，完整命中要求该组全部出现。项目探测独立计数。没有正式检索或没有必需证据的题不进入相应分母。报告也保留答复运行的 `timings_ms`。
+
 ## V4 v2 写侧验收
 
 配置 `DEEPSEEK_API_KEY`、`DEEPSEEK_MODEL` 和本地模型缓存后，在仓库根目录运行：

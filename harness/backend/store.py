@@ -127,6 +127,13 @@ class BackendStore:
             roles[SHARED_PROJECT] = "member"
         return roles
 
+    def _effective_project_roles(self, connection, actor, *, role_ceiling=None):
+        if role_ceiling is None:
+            return self._project_roles(connection, actor)
+        current = self._project_roles(connection, self.actor_by_id(connection, actor["id"]))
+        return {project: "owner" if role == role_ceiling[project] == "owner" else "member"
+                for project, role in current.items() if project in role_ceiling}
+
     @staticmethod
     def _can_read(roles, project, visibility):
         return project in roles and (visibility == "project" or roles[project] == "owner")

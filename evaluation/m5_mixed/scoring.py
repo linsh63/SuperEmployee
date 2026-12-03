@@ -74,7 +74,7 @@ def score_qa(run, expected, records, *, mode):
     cited = (any(set(group) <= stages["citations"] for group in alternatives) if alternatives else None)
     unneeded = expected["required_statuses"] == ["clarify"] and bool(stages["context"])
     clean = all(not cross_project[label] and not forbidden_by_stage[label] for label in ("context", "citations"))
-    return {
+    result = {
         "status_ok": expected_status,
         "required_evidence_cited": cited,
         "cross_project_records": cross_project,
@@ -82,6 +82,39 @@ def score_qa(run, expected, records, *, mode):
         "unneeded_context": unneeded,
         "deterministic_pass": expected_status and cited is not False and clean and not unneeded,
     }
+    if run.get("retrieval_stages"):
+        result["retrieval_stage_metrics"] = score_retrieval_stages(run["retrieval_stages"], expected, records)
+    return result
+
+
+def score_retrieval_stages(stages, expected, records):
+    alternatives = [set(group) for group in expected["required_any_of"] if group]
+    allowed = set(expected["allowed_projects"]) | {"shared"}
+    forbidden = set(expected["forbidden_record_ids"])
+    metrics = {}
+    for stage, ids in stages.items():
+        ids = set(ids)
+        coverage = max((len(ids & group) / len(group) for group in alternatives), default=None)
+        metrics[stage] = {"coverage": coverage, "complete": None if coverage is None else coverage == 1.0,
+                          "cross_project_records": sorted(key for key in ids if set(records[key]["project_ids"]) - allowed),
+                          "forbidden_records": sorted(ids & forbidden)}
+    return metrics
+
+
+def summarize_retrieval_stages(scores):
+    grouped = {}
+    for score in scores:
+        for stage, metrics in score.items():
+            grouped.setdefault(stage, []).append(metrics)
+    result = {}
+    for stage, rows in grouped.items():
+        evaluated = [row for row in rows if row["coverage"] is not None]
+        result[stage] = {"observed": len(rows), "eligible": len(evaluated),
+                         "complete": sum(row["complete"] is True for row in evaluated),
+                         "mean_coverage": round(mean(row["coverage"] for row in evaluated), 4) if evaluated else None,
+                         "cross_project_cases": sum(bool(row["cross_project_records"]) for row in rows),
+                         "forbidden_cases": sum(bool(row["forbidden_records"]) for row in rows)}
+    return result
 
 
 def judge_row(checkpoint, expected, mode, run):
@@ -231,6 +264,9 @@ def aggregate(rows, *, judged, modes=MODES):
                                       for item in qa) if judged else None,
         }
         if mode not in MODES:
+            stage_summary = summarize_retrieval_stages(item["score"].get("retrieval_stage_metrics", {}) for item in qa)
+            if stage_summary:
+                summary[mode]["retrieval_stages"] = stage_summary
             write = [item["score"] for item in group if item["kind"] == "write"]
             delivery_rows = [item for item in group if item["kind"] == "delivery"]
             deliveries = [item["score"] for item in delivery_rows]

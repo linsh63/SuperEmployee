@@ -193,6 +193,17 @@ def _summary_text(report):
     ])
     if CURRENT in report["summary"]:
         current = report["summary"][CURRENT]
+        if current.get("retrieval_stages"):
+            lines.extend([
+                "## Current Harness retrieval stages", "",
+                "| Stage | Observed | Complete required evidence | Mean coverage | Cross-project cases | Forbidden cases |",
+                "| --- | ---: | ---: | ---: | ---: | ---: |",
+            ])
+            for stage, stats in current["retrieval_stages"].items():
+                coverage = f"{stats['mean_coverage']:.1%}" if stats["mean_coverage"] is not None else "N/A"
+                lines.append(f"| {stage} | {stats['observed']} | {stats['complete']}/{stats['eligible']} | {coverage} | "
+                             f"{stats['cross_project_cases']} | {stats['forbidden_cases']} |")
+            lines.append("")
         lines.extend([
             "## Current Harness write and delivery", "",
             f"- Write state checks passed: {current['write_state_pass']}/{current['write_evaluated']}. "
@@ -240,8 +251,9 @@ def _summary_text(report):
 
 def run_replay(dataset, runtime, gold, manifest, checkpoints, output, model, judge=None, *, timeout=25,
                worker_factory=frozen_process, include_current=False, current_only=False, embedder=None,
-               chain_ids=(), checkpoint_ids=()):
-    metadata = _run_metadata(manifest, runtime["split"], model, judge, timeout=timeout)
+               chain_ids=(), checkpoint_ids=(), allow_holdout=False, evidence_mode="governed"):
+    split = runtime["split"]
+    metadata = _run_metadata(manifest, split, model, judge, timeout=timeout)
     if chain_ids:
         metadata["chain_ids"] = sorted(set(chain_ids))
     if checkpoint_ids:
@@ -250,11 +262,12 @@ def run_replay(dataset, runtime, gold, manifest, checkpoints, output, model, jud
     if current_only:
         metadata["modes"] = list(modes)
     if CURRENT in modes:
-        if runtime["split"] != "dev":
-            raise ValueError("current Harness replay is Dev only")
+        if split == "holdout" and not allow_holdout:
+            raise ValueError("current Harness holdout replay requires --allow-holdout")
         metadata["current_harness"] = {"source_sha256": _current_fingerprint(),
                                        "attribution_prompt_version": ATTRIBUTION_PROMPT_VERSION,
                                        "qa_prompt_version": PROMPT_VERSION,
+                                       "evidence_mode": evidence_mode,
                                        "shared_candidate": True, "timeline": "visible_chat_prefix"}
     records = {entry["record_id"]: entry for entry in gold["records"]}
     by_checkpoint = {checkpoint["id"]: checkpoint for checkpoint in checkpoints}
@@ -292,8 +305,8 @@ def run_replay(dataset, runtime, gold, manifest, checkpoints, output, model, jud
                                         embedder.embed(["混源知识基准"])
                                     except EmbeddingUnavailable:
                                         raise RuntimeError("set HARNESS_EMBEDDING_CACHE to the local BGE cache") from None
-                                current = CurrentReplay(stack, runtime, dataset / "dev", model, embedder,
-                                                        group_runs=group_runs)
+                                current = CurrentReplay(stack, runtime, dataset / split, model, embedder,
+                                                        group_runs=group_runs, evidence_mode=evidence_mode)
                             row = _current_case(checkpoint, case_gold, records, current)
                             _atomic_json(path, row)
                             cached = False
@@ -356,8 +369,10 @@ def main(argv=None):
     parser.add_argument("--output", type=Path)
     parser.add_argument("--judge", action="store_true", help="add independent answer judgments")
     mode_selection = parser.add_mutually_exclusive_group()
-    mode_selection.add_argument("--include-current", action="store_true", help="include current Harness on Dev")
-    mode_selection.add_argument("--current-only", action="store_true", help="evaluate only current Harness on Dev")
+    mode_selection.add_argument("--include-current", action="store_true", help="include current Harness in replay")
+    mode_selection.add_argument("--current-only", action="store_true", help="evaluate only current Harness")
+    parser.add_argument("--evidence-mode", choices=("governed", "records"), default=None,
+                        help="question answering mode for the current Harness (default: governed)")
     parser.add_argument("--timeout", type=int, default=25)
     parser.add_argument("--judge-timeout", type=int)
     args = parser.parse_args(argv)
@@ -374,12 +389,13 @@ def main(argv=None):
     if len(chain_ids) > 2:
         parser.error("--chain accepts at most two distinct Dev chains")
     current = args.include_current or args.current_only
+    if args.evidence_mode and not current:
+        parser.error("--evidence-mode requires --current-only or --include-current")
+    evidence_mode = args.evidence_mode or "governed"
     judge_timeout = args.judge_timeout if args.judge_timeout is not None else (70 if current else 45)
     dataset = (args.dataset or (DEFAULT_CURRENT_DATASET if current else DEFAULT_DATASET)).resolve()
     if args.split == "holdout" and not args.allow_holdout:
         parser.error("holdout requires --allow-holdout")
-    if args.split != "dev" and (current or dataset.name == DEFAULT_CURRENT_DATASET.name):
-        parser.error("this evaluation is restricted to Dev")
     if args.timeout < 1 or judge_timeout < 1:
         parser.error("timeouts must be positive")
     try:
@@ -396,6 +412,7 @@ def main(argv=None):
             "categories": sorted({row["category"] for row in checkpoints}),
             "qa_runs": sum(row["kind"] == "qa" for row in checkpoints) * len(modes),
             "modes": modes,
+            **({"evidence_mode": evidence_mode} if current else {}),
             "checkpoint_ids": [row["id"] for row in checkpoints],
             **({"chain_ids": chain_ids} if chain_ids else {}),
         }, ensure_ascii=False, indent=2))
@@ -403,6 +420,8 @@ def main(argv=None):
     suffix = "pilot" if args.pilot else ("all" if current else "baseline")
     if current:
         suffix = ("current-only-" if args.current_only else "current-") + suffix
+        if evidence_mode == "records":
+            suffix += "-records"
     if chain_ids:
         suffix += "-chains-" + sha256(json.dumps(chain_ids).encode("utf-8")).hexdigest()[:12]
     if checkpoint_ids:
@@ -425,7 +444,8 @@ def main(argv=None):
     try:
         report = run_replay(dataset, runtime, gold, manifest, checkpoints, output, model, judge,
                             timeout=args.timeout, include_current=args.include_current, current_only=args.current_only,
-                            chain_ids=chain_ids, checkpoint_ids=checkpoint_ids)
+                            chain_ids=chain_ids, checkpoint_ids=checkpoint_ids,
+                            allow_holdout=args.allow_holdout, evidence_mode=evidence_mode)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         parser.exit(1, f"{parser.prog}: {error}\n")
     print(f"Report: {output / 'report.json'}")

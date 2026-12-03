@@ -21,6 +21,19 @@ from .write_scoring import _positions, _span
 
 CURRENT = "current_harness"
 TERMINAL = {"ready", "no_projections"}
+RETRIEVAL_STAGES = {
+    "initial_recall": ("lexical_ids", "vector_ids"),
+    "shortlist": ("shortlist_ids",),
+    "pre_rerank_top": ("pre_rerank_top_ids",),
+    "post_rerank_top": ("post_rerank_top_ids",),
+    "selected_evidence": ("evidence_ids",),
+}
+
+
+def retrieval_stage_records(searches, anchors):
+    return {stage: _anchors(anchors, (chunk for search in searches for key in fields for chunk in search[key]))
+            for stage, fields in RETRIEVAL_STAGES.items()
+            if searches and all(all(key in search for key in fields) for search in searches)}
 
 
 def _dt(row, field="at"):
@@ -55,12 +68,14 @@ class ObservedProvider:
 class CurrentReplay:
     """Each chain has its own SQLite state. Cached checkpoint results live in the outer runner."""
 
-    def __init__(self, stack: ExitStack, runtime, dev, provider, embedder, *, group_runs=None):
+    def __init__(self, stack: ExitStack, runtime, split_root, provider, embedder, *, group_runs=None,
+                 evidence_mode="governed"):
         self.stack = stack
         self.runtime = runtime
-        self.dev = dev
+        self.split_root = split_root
         self.provider = provider
         self.embedder = embedder
+        self.evidence_mode = evidence_mode
         self.chains = {}
         self.group_runs = {} if group_runs is None else group_runs
 
@@ -70,14 +85,15 @@ class CurrentReplay:
         key = checkpoint["chain_id"]
         if key not in self.chains:
             root = Path(self.stack.enter_context(TemporaryDirectory(prefix="team-pulse-m5-current-")))
-            self.chains[key] = ChainReplay(self.stack, root, self.runtime, key, self.dev,
-                                           self.provider, self.embedder, self.group_runs)
+            self.chains[key] = ChainReplay(self.stack, root, self.runtime, key, self.split_root,
+                                           self.provider, self.embedder, self.group_runs, self.evidence_mode)
         return self.chains[key].evaluate(checkpoint)
 
 
 class ChainReplay:
-    def __init__(self, stack, root, runtime, key, dev, provider, embedder, group_runs):
-        self.dev = dev
+    def __init__(self, stack, root, runtime, key, split_root, provider, embedder, group_runs, evidence_mode):
+        self.split_root = split_root
+        self.evidence_mode = evidence_mode
         self.events = sorted((row for row in runtime["events"] if row["chain_id"] == key),
                              key=lambda row: (_dt(row), row["id"]))
         self.containers = {row["id"]: row for row in runtime["containers"] if row["chain_id"] == key}
@@ -229,7 +245,7 @@ class ChainReplay:
             self.store.database.bump_revision(conn)
 
     def _upload(self, container, records):
-        raw, anchors = _render_raw(container, self.dev, self.now)
+        raw, anchors = _render_raw(container, self.split_root, self.now)
         ranges = {key: (lo, hi) for key, lo, hi in anchors}
         kind = container["kind"]
         content = raw
@@ -344,7 +360,7 @@ class ChainReplay:
 
     def _ask(self, checkpoint, *, group=False):
         actor_key = checkpoint["actor_id"]
-        request = {"question": checkpoint["question"]}
+        request = {"question": checkpoint["question"], "evidence_mode": self.evidence_mode}
         if group:
             request["container_id"] = self.uploads[checkpoint["container_id"]][1]["id"]
         first_failure = None
@@ -372,6 +388,7 @@ class ChainReplay:
         public = body if group and response.status_code == 200 else None
         failure = None
         answer_parts = []
+        diagnostics = {}
         run_id = body.get("run_id")
         if group and response.status_code == 200:
             # The group response deliberately omits the private run ID.
@@ -389,6 +406,8 @@ class ChainReplay:
             record = _http(self.client.get(f"/api/v1/runs/{run_id}", headers=self._headers(actor_key)), 200)
             answer = {key: record[key] for key in ("status", "answer", "citations", "scope_issue")}
             answer_parts = record.get("answer_parts", [])
+            diagnostics = {key: record[key] for key in ("response_repair", "unanswered_question_parts", "timings_ms")
+                           if key in record}
         else:
             answer = body
         searches = [trace for trace in self.searches if trace.get("stage") != "probe"]
@@ -414,11 +433,15 @@ class ChainReplay:
             "retrieval_degraded": any(trace["degraded"] for trace in self.searches) if self.searches else None,
             "reranked": any(trace["reranked"] for trace in self.searches) if self.searches else None,
             "latency_ms": latency,
+            **diagnostics,
         }
         if answer_parts:
             result["answer_parts"] = [
                 {**part, "record_ids": _anchors(self.chunk_anchors, part["citation_ids"])} for part in answer_parts
             ]
+        if searches:
+            result["retrieval_stages"] = {**retrieval_stage_records(searches, self.chunk_anchors),
+                                          "answer_context": result["model_context_record_ids"]}
         if first_failure is not None:
             result.update(first_failure=first_failure, provider_retry_count=provider_retries,
                           provider_recovered=failure is None)

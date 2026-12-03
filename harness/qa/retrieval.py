@@ -23,6 +23,10 @@ from .chunking import chunk_document
 from .providers import EmbeddingUnavailable, LocalBGE, LocalReranker
 
 
+RETRIEVAL_STAGE_ID_FIELDS = ("lexical_ids", "vector_ids", "shortlist_ids", "pre_rerank_top_ids",
+                             "post_rerank_top_ids", "evidence_ids")
+
+
 logger = logging.getLogger(__name__)
 _STOP_WORDS = frozenset("""
     请问 咱们 这边 一下 多少 怎么 什么 哪个 哪些 是否 可以 需要 目前 现在 根据 按照 关于 相关
@@ -332,6 +336,7 @@ class SQLiteRetriever:
                    g.origin, g.container_id, origin.kind AS origin_kind,
                    e.kind AS change_kind, e.occurred_at, e.owner_verified,
                    COALESCE(e.occurred_at, cp.occurred_at) AS record_occurred_at,
+                   cp.occurred_at AS source_recorded_at,
                    me.matter_id, mt.state AS matter_state
             FROM qa_chunks AS c JOIN sources AS s ON s.id = c.source_id
             LEFT JOIN knowledge_publications AS p ON p.source_id = s.id AND {active}
@@ -380,6 +385,8 @@ class SQLiteRetriever:
                              origin_kind=row["origin_kind"])
             if row["record_occurred_at"] is not None:
                 entry["record_occurred_at"] = row["record_occurred_at"]
+            if row["source_recorded_at"] is not None:
+                entry["source_recorded_at"] = row["source_recorded_at"]
             if row["change_kind"]:
                 entry["change_evidence"] = {"kind": row["change_kind"], "occurred_at": row["occurred_at"],
                                             "owner_verified": bool(row["owner_verified"])}
@@ -423,14 +430,14 @@ class SQLiteRetriever:
         return terms, identifiers, query_vector, degraded_reason
 
     def search(self, actor, projects, query, limit=8, *, snapshot=None, channel="knowledge",
-               prepared=None, probe=False):
+               prepared=None, probe=False, role_ceiling=None):
         pool = max(12, limit * 3) if probe else max(32, limit * 5)
         rerank_pool = limit if probe else max(24, limit * 3)
         terms, identifiers, query_vector, degraded_reason = (
             self.prepare_query(query) if prepared is None else prepared
         )
         with self.store.database.connect() as connection:
-            roles = self.store._project_roles(connection, actor)
+            roles = self.store._effective_project_roles(connection, actor, role_ceiling=role_ceiling)
             snapshot = snapshot or (self.store.database.revision(connection), time())
             scope, args = _indexed_scope(roles, projects, snapshot, actor["id"], channel)
             with measure("fts"):
@@ -454,25 +461,29 @@ class SQLiteRetriever:
                 "evidence_ids": [item["id"] for item in candidates], "degraded": degraded_reason is not None,
                 "degraded_reason": degraded_reason, "reranked": False, "stage": "probe",
             }
+        shortlist_ids = [item["id"] for item in candidates]
+        top_count = max(0, limit)
         candidates, scores, reranked = self._rerank(query, candidates, scores)
         evidence = _select_evidence(candidates, scores, limit) if limit > 0 else []
         if channel in {"changes", "decisions", "discussion"} and evidence:
-            evidence = self._linked_evidence(actor, projects, snapshot, evidence)
+            evidence = self._linked_evidence(actor, projects, snapshot, evidence, role_ceiling=role_ceiling)
         elif channel == "pending_changes" and evidence:
-            evidence = self._matter_resolutions(actor, projects, snapshot, evidence)
+            evidence = self._matter_resolutions(actor, projects, snapshot, evidence, role_ceiling=role_ceiling)
         return evidence, {
             "project_ids": projects, "lexical_ids": lexical, "vector_ids": dense,
+            "shortlist_ids": shortlist_ids, "pre_rerank_top_ids": shortlist_ids[:top_count],
+            "post_rerank_top_ids": [item["id"] for item in candidates[:top_count]],
             "evidence_ids": [item["id"] for item in evidence], "degraded": degraded_reason is not None,
             "degraded_reason": degraded_reason, "reranked": reranked,
         }
 
-    def _matter_resolutions(self, actor, projects, snapshot, evidence):
+    def _matter_resolutions(self, actor, projects, snapshot, evidence, *, role_ceiling=None):
         by_source = defaultdict(list)
         for item in evidence:
             by_source[item["source_id"]].append(item)
         placeholders = ", ".join("?" for _ in by_source)
         with self.store.database.connect() as connection:
-            roles = self.store._project_roles(connection, actor)
+            roles = self.store._effective_project_roles(connection, actor, role_ceiling=role_ceiling)
             scope, args = _indexed_scope(roles, projects, snapshot, actor["id"], "decisions")
             links = connection.execute(f"""
                 WITH ranked AS (
@@ -520,14 +531,14 @@ class SQLiteRetriever:
         known = {item["id"] for item in evidence}
         return [*evidence, *(item for item in related if item["id"] not in known)]
 
-    def _linked_evidence(self, actor, projects, snapshot, evidence):
+    def _linked_evidence(self, actor, projects, snapshot, evidence, *, role_ceiling=None):
         """Recover explicitly linked excerpts in the same scope and snapshot."""
         by_source = defaultdict(list)
         for item in evidence:
             by_source[item["source_id"]].append(item)
         placeholders = ", ".join("?" for _ in by_source)
         with self.store.database.connect() as connection:
-            roles = self.store._project_roles(connection, actor)
+            roles = self.store._effective_project_roles(connection, actor, role_ceiling=role_ceiling)
             scope, args = _indexed_scope(roles, projects, snapshot, actor["id"], "all")
             links = connection.execute(f"""
                 SELECT xp.source_id AS parent_id, c.id FROM source_projections AS xp
@@ -553,8 +564,8 @@ class SQLiteRetriever:
         known = {item["id"] for item in evidence}
         return [*evidence, *(item for item in linked if item["id"] not in known)]
 
-    def evidence_visible(self, connection, actor, projects, evidence, *, snapshot=None):
-        roles = self.store._project_roles(connection, actor)
+    def evidence_visible(self, connection, actor, projects, evidence, *, snapshot=None, role_ceiling=None):
+        roles = self.store._effective_project_roles(connection, actor, role_ceiling=role_ceiling)
         if not projects or any(project not in roles for project in projects):
             return False
         combined = _indexed_scope(roles, projects, snapshot, actor["id"], "all")

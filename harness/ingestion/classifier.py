@@ -13,7 +13,7 @@ from harness.backend.store import SHARED_PROJECT, StoreError
 from harness.qa.chunking import _sentence_ranges, json_record_ranges
 
 
-PROMPT_VERSION = "mixed-attribution-v7"
+PROMPT_VERSION = "mixed-attribution-v8"
 BATCH_SIZE = 12
 BATCH_CHARS = 2000
 NEARBY = 2
@@ -351,6 +351,9 @@ def classify(units, projects, model, *, before_call=lambda: None, workers=1, rev
                 "context": [{"id": units[j].id, "text": units[j].text} for j in context_ids],
             }
             if repair:
+                for row, index in zip(payload["units"], batch, strict=True):
+                    row["initial_scope"] = [{"kind": part.kind, "project_ids": list(part.project_ids)}
+                                            for part in resolved[index]]
                 for row, index in zip(payload["context"], context_ids, strict=True):
                     row["initial_scope"] = [{"kind": part.kind, "project_ids": list(part.project_ids)}
                                             for part in resolved[index]]
@@ -361,7 +364,7 @@ def classify(units, projects, model, *, before_call=lambda: None, workers=1, rev
                     prompt += ("\n请重新核对这些单位的原文、项目 ID 和引证。完整单位使用 null。"
                                "拆分时引文必须能逐字定位，禁止补写或改写。")
                     prompt += "如一处引文涉及多个专项，按实际归属拆分或标 cross_project。"
-                    prompt += (" initial_scope 是邻段的第一次判断，仅供核对。续述条款如果继续引用同一文件或议题，"
+                    prompt += (" initial_scope 是当前记录或邻段的第一次判断，仅供核对。续述条款如果继续引用同一文件或议题，"
                                "优先用条款的业务对象和适用条件核对先行主题，而不是套用上一段的项目。"
                                "相似文件名或业务术语不足以继承范围。独立适用全体成员的制度仍可归 shared。"
                                "逐字保留每段能独立引用的完整口径。")
@@ -399,7 +402,8 @@ def classify(units, projects, model, *, before_call=lambda: None, workers=1, rev
                 if parts:
                     resolved[i] = [part for part, _ in parts]
                     refs[i] = [ids for _, ids in parts]
-                else:
+                elif not repair:
+                    # A rejected review leaves the first result and its references intact.
                     resolved[i] = [Segment(unit.text, unit.origin, "ambiguous")]
                     refs.pop(i, None)
                     invalid.add(i)

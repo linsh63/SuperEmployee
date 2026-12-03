@@ -326,6 +326,29 @@ class MixedIngestionTests(unittest.TestCase):
         self.assertEqual((part.kind, part.project_ids, part.text), ("fact", (self.a,), text))
         self.assertEqual(text[part.origin.char_start:part.origin.char_end], text)
 
+    def test_malformed_scope_review_keeps_only_valid_initial_attributions(self):
+        first = "仓库盘点差异为二十四件，原记录列出三名盘点人。"
+        second = "备货计划已更新。"
+        uncertain = "有一处需要再核对。"
+        raw = "\n\n".join((first, second, uncertain))
+        units = split_units(raw, structured=False, kind="document")
+        self.model.script_attribution(
+            {"u1": [fragment(first, "fact", [self.a])], "u2": [fragment(second, "fact", [self.b])]},
+            {"u1": [fragment("捏造了新内容", "fact", [self.a])],
+             "u2": [fragment(None, "ambiguous")],
+             "u3": [fragment(None, "fact", ["unknown"])]},
+        )
+        projects = [{"id": self.a, "name": "甲项目", "aliases": []},
+                    {"id": self.b, "name": "乙项目", "aliases": []},
+                    {"id": "shared", "name": "团队共享", "aliases": []}]
+        segments, calls = classify(units, projects, self.model, review_scope=True)
+        self.assertEqual(calls, 2)
+        self.assertEqual([(s.kind, s.project_ids) for s in segments],
+                         [("fact", (self.a,)), ("ambiguous", ()), ("ambiguous", ())])
+        self.assertEqual(raw[segments[0].origin.char_start:segments[0].origin.char_end], first)
+        targets = self.model.complete_json.call_args.args[2]["units"]
+        self.assertEqual(targets[0]["initial_scope"], [{"kind": "fact", "project_ids": [self.a]}])
+
     def test_existing_worker_indexes_mixed_projection(self):
         container = self.submit("【甲项目】已确认预算上限为500元。")
         args = ["harness.backend", "--data-dir", str(self.root), "worker", "--qa-index", "--once"]

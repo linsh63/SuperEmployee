@@ -88,6 +88,50 @@ class ReplayTests(unittest.TestCase):
             main([*args, "--split", "holdout"])
         self.assertIn("--allow-holdout", stderr.getvalue())
 
+    def test_records_mode_replays_only_the_acknowledged_holdout_bundle(self):
+        class RecordsModel(Model):
+            def complete_json(self, task, prompt, payload, *, max_tokens):
+                assert task == "attribute_segments"
+                project = payload["projects"][0]["id"]
+                return {"results": [
+                    {"id": unit["id"], "parts": [{"quote": None, "kind": "fact", "project_ids": [project]}]}
+                    for unit in payload["units"]
+                ]}, {}
+
+            def complete(self, task, payload):
+                if task == "classify_request":
+                    return {"action": "work", "work_reason": "team_evidence"}
+                if task == "interpret":
+                    return {"intent": "current"}
+                if task == "select_projects":
+                    return {"action": "select", "project_ids": [payload["evidence"][0]["project_id"]]}
+                if task == "respond":
+                    assert payload["records_only"] is True
+                    assert any("记录 holdout" in item["text"] for item in payload["evidence"])
+                return super().complete(task, payload)
+
+        output = self.root / "records"
+        args = ["--dataset", str(self.dataset), "--split", "holdout", "--current-only", "--all",
+                "--evidence-mode", "records", "--output", str(output)]
+        with (contextlib.redirect_stderr(StringIO()) as stderr, self.assertRaises(SystemExit),
+              patch("evaluation.m5_mixed.__main__.load_dataset") as load):
+            main(args)
+        load.assert_not_called()
+        self.assertIn("--allow-holdout", stderr.getvalue())
+
+        (self.dataset / "dev/containers/raw.txt").unlink()
+        with (contextlib.redirect_stdout(StringIO()),
+              patch("evaluation.m5_mixed.__main__.configured_model", return_value=RecordsModel()),
+              patch("evaluation.m5_mixed.__main__.LocalBGE", return_value=Embedder())):
+            self.assertEqual(main([*args, "--allow-holdout"]), 0)
+        report = json.loads((output / "report.json").read_bytes())
+        self.assertEqual(report["split"], "holdout")
+        self.assertEqual(report["current_harness"]["evidence_mode"], "records")
+        row, = report["rows"]
+        self.assertEqual(row["checkpoint_id"], "checkpoint-holdout")
+        self.assertEqual(row["run"]["cited_record_ids"], ["record-holdout"])
+        self.assertTrue(row["score"]["deterministic_pass"])
+
     def test_dev_chain_selection_keeps_timeline_and_deduplicates_requests(self):
         row = self.runtime["checkpoints"][0]
         runtime = {**self.runtime, "checkpoints": [
@@ -324,6 +368,26 @@ class ReplayTests(unittest.TestCase):
         score = score_qa(run, expected, records, mode="old_harness")
         self.assertFalse(score["deterministic_pass"])
         self.assertEqual(score["forbidden_records"]["context"], ["outside"])
+
+    def test_retrieval_stage_scores_keep_evidence_groups_and_skipped_stages_separate(self):
+        gold = self.gold["records"][0]
+        key = gold["record_id"]
+        records = {key: gold, "extra": {"project_ids": gold["project_ids"]}, "outside": {"project_ids": ["p2"]}}
+        expected = dict(self.gold["checkpoints"][0], required_any_of=[[key, "extra"]],
+                        forbidden_record_ids=["outside"])
+        run = Worker(key).evaluate({}, "old_harness")
+        run["retrieval_stages"] = {"initial_recall": [key, "extra"], "pre_rerank_top": [key],
+                                   "post_rerank_top": [key, "extra", "outside"], "answer_context": []}
+        scores = score_qa(run, expected, records, mode="old_harness")["retrieval_stage_metrics"]
+        self.assertEqual(scores["initial_recall"]["coverage"], 1.0)
+        self.assertTrue(scores["initial_recall"]["complete"])
+        self.assertEqual(scores["pre_rerank_top"]["coverage"], 0.5)
+        self.assertFalse(scores["pre_rerank_top"]["complete"])
+        self.assertTrue(scores["post_rerank_top"]["complete"])
+        self.assertEqual(scores["post_rerank_top"]["cross_project_records"], ["outside"])
+        self.assertEqual(scores["post_rerank_top"]["forbidden_records"], ["outside"])
+        self.assertNotIn("answer_context", score_qa({**run, "retrieval_stages": {}}, expected, records,
+                                                    mode="old_harness").get("retrieval_stage_metrics", {}))
 
     def test_judge_must_cover_every_atomic_fact_and_forbidden_claim(self):
         expected = dict(self.gold["checkpoints"][0], forbidden_facts=["错误说法"])

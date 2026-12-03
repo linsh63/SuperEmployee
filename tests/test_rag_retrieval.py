@@ -1,4 +1,5 @@
 import json
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -202,9 +203,15 @@ class RetrievalTests(unittest.TestCase):
         self.assertGreaterEqual(len(trace["vector_ids"]), 32)
         self.assertEqual(evidence[0]["text"], seen[-1])
         self.assertTrue(trace["reranked"])
+        self.assertEqual(len(trace["shortlist_ids"]), 24)
+        self.assertEqual(trace["pre_rerank_top_ids"], trace["shortlist_ids"][:8])
+        self.assertEqual(trace["post_rerank_top_ids"][0], evidence[0]["id"])
+        self.assertNotIn(evidence[0]["id"], trace["pre_rerank_top_ids"])
+        self.assertEqual(trace["evidence_ids"], [item["id"] for item in evidence])
         self.assertTrue(all("报销标准。" in text for text in seen))
         self.assertFalse(any(item.startswith((private + ":", draft + ":"))
-                             for key in ("lexical_ids", "vector_ids", "evidence_ids") for item in trace[key]))
+                             for key in ("lexical_ids", "vector_ids", "shortlist_ids", "pre_rerank_top_ids",
+                                         "post_rerank_top_ids", "evidence_ids") for item in trace[key]))
         self.assertEqual(_sigmoid(-1000), 0.0)
         self.assertAlmostEqual(_sigmoid(-1), 0.26894, places=5)
 
@@ -232,6 +239,28 @@ class RetrievalTests(unittest.TestCase):
         self.index()
         evidence, _ = ret.search(self.admin, [chat_only], "报销标准", limit=5)
         self.assertEqual(len(evidence), 5)
+
+    def test_same_query_retrieves_each_applicable_version_at_its_own_snapshot(self):
+        old = self.add("old.txt", "项目差旅应在三个工作日内提交。", governed=True)
+        new = self.add("new.txt", "项目差旅应在五个工作日内提交。", governed=True)
+        self.index()
+        service = ChangeService(self.store, None)
+        first = service.propose(self.admin, project_id=self.project, rule_key="travel", source_id=old)
+        published = service.publish(self.admin, first["id"], confirmed=True, effective_at=None, request_id="test")
+        second = service.propose(self.admin, project_id=self.project, rule_key="travel", source_id=new,
+                                 base_version_id=published["version_id"])
+        now = datetime.now(timezone.utc)
+        future = now + timedelta(days=1)
+        service.publish(self.admin, second["id"], confirmed=True, effective_at=future.timestamp(), request_id="test")
+        with self.store.database.connect() as conn:
+            revision = self.store.database.revision(conn)
+        for at, expected in ((now, old), (future, new)):
+            with self.subTest(at=at):
+                evidence, trace = self.retriever.search(self.admin, [self.project], "差旅什么时候提交？",
+                                                        snapshot=(revision, at.timestamp()), channel="all")
+                self.assertEqual({item["source_id"] for item in evidence}, {expected})
+                for key in ("lexical_ids", "vector_ids", "shortlist_ids", "pre_rerank_top_ids", "post_rerank_top_ids"):
+                    self.assertEqual({item.rsplit(":", 1)[0] for item in trace[key]}, {expected})
 
     def test_authority_reservation_requires_a_comparable_score(self):
         ranked = [{"id": candidate, "source_id": candidate, "knowledge_version_id": None}

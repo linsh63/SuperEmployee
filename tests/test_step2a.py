@@ -6,11 +6,13 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Barrier
 import unittest
+from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
 from harness.backend import create_app
 from harness.backend.group_answers import GROUP_PRIVATE_NOTICE
+from harness.backend.store import StoreError
 from harness.ingestion.classifier import classify, split_units
 from harness.ingestion.service import MixedIngestion
 from harness.qa.providers import ModelRequestError
@@ -45,8 +47,13 @@ class Model:
 
     def complete(self, task, data):
         self.calls.append((task, data))
+        if task == "classify_request":
+            reason = "work_followup" if data.get("followup") == "clarification" else "team_evidence"
+            return {"action": "work", "work_reason": reason}
         if task == "interpret":
             return {"intent": self.intent}
+        if task == "contextualize_question":
+            return {"action": "new"}
         if task == "select_projects":
             projects = list(dict.fromkeys(row["project_id"] for row in self.relevant(data["evidence"])))
             return {"action": "clarify" if len(projects) > 1 else "select", "project_ids": projects}
@@ -112,6 +119,519 @@ class Step2ATests(unittest.TestCase):
                                     json={"question": "请问审批口径？", **body})
         self.assertEqual(response.status_code, 200, response.text)
         return response.json()
+
+    def test_conversational_requests_do_not_load_projects_history_or_evidence(self):
+        user = self.store.create_user("new@example.com", "testing-password")
+        headers = self.auth(user)
+        cases = [
+            ("在吗？", "你好，我在。"),
+            ("这里可以帮我做什么？", "我可以帮你查团队资料并附出处。"),
+            ("推荐几部电影。", "可以问我关于团队资料的问题。"),
+            ("今天会真多。", "听起来今天排得挺满。"),
+            ("算了，先不查了。", "好，有需要再叫我。"),
+            ("把「会议延到周五」改得客气点。", "通知大家一下，会议将调整至周五，谢谢理解。"),
+        ]
+        with (patch.object(self.store, "list_projects", side_effect=AssertionError("project lookup")),
+              patch.object(self.store, "_project_roles", side_effect=AssertionError("project role lookup")),
+              patch.object(self.qa, "_history", side_effect=AssertionError("history lookup")),
+              patch.object(self.qa.retriever, "search", side_effect=AssertionError("retrieval"))):
+            conversation_id = None
+            recent_messages = []
+            for question, reply in cases:
+                with self.subTest(question=question), patch.object(self.model, "complete", return_value={
+                    "action": "reply", "reply": reply,
+                }) as complete:
+                    result = self.ask(headers=headers, question=question, evidence_mode="records",
+                                      conversation_id=conversation_id, include_steps=True, include_timeline=True)
+                    complete.assert_called_once_with("classify_request", {
+                        "question": question, "followup": None, "recent_messages": recent_messages[-8:],
+                    })
+                    if conversation_id:
+                        self.assertEqual(result["conversation_id"], conversation_id)
+                    conversation_id = result["conversation_id"]
+                    self.assertEqual(result["status"], "conversational")
+                    self.assertEqual(result["answer"], reply)
+                    self.assertEqual(result["scope"], {"kind": "projects", "project_ids": []})
+                    self.assertEqual(result["citations"], [])
+                    self.assertEqual(result["timeline"], [])
+                    step = {"stage": "request_classification", "status": "completed", "request_type": "reply"}
+                    if recent_messages:
+                        step["history_message_count"] = len(recent_messages[-8:])
+                    self.assertEqual(result["processing_steps"], [step])
+                    record = self.qa.run(user, result["run_id"])
+                    self.assertEqual(record["processing_steps"], result["processing_steps"])
+                    self.assertEqual(record["llm_calls"], 1)
+                    self.assertEqual(record["selected_projects"], [])
+                    self.assertEqual(record["retrieval"], [])
+                    self.assertEqual(record["context_refs"], [])
+                    recent_messages.extend(({"role": "user", "content": question},
+                                            {"role": "assistant", "content": reply}))
+
+    def test_work_classification_precedes_project_lookup_and_leaves_grounded_answer(self):
+        source = self.source(self.a, "设备归还有现场登记。")
+        self.source(self.b, "设备归还要出示乙项目专用凭条。")
+        self.drain()
+        question = "你好，甲项目设备归还要做什么？"
+        original = self.store.list_projects
+
+        def list_projects(actor):
+            self.assertEqual(self.model.calls, [("classify_request", {
+                "question": question, "followup": None, "recent_messages": [],
+            })])
+            return original(actor)
+
+        with patch.object(self.store, "list_projects", side_effect=list_projects):
+            result = self.ask(headers=self.auth(self.member), question=question, evidence_mode="records",
+                              include_steps=True)
+        self.assertEqual([task for task, _ in self.model.calls], ["classify_request", "interpret", "respond"])
+        self.assertEqual([item["source_id"] for item in result["citations"]], [source])
+        self.assertEqual(result["processing_steps"][0], {
+            "stage": "request_classification", "status": "completed", "request_type": "work",
+            "work_reason": "team_evidence",
+        })
+        self.assertEqual(result["processing_steps"][1], {
+            "stage": "authorization_scope", "status": "completed", "project_count": 2,
+        })
+        stages = [step["stage"] for step in result["processing_steps"]]
+        self.assertLess(stages.index("context_selection"), stages.index("intent_recognition"))
+
+    def test_first_turn_distinguishes_unresolved_scope_from_missing_project_evidence(self):
+        unknown = self.ask(question="这边后来定的是哪个口径？", evidence_mode="records", include_steps=True)
+        self.assertEqual(unknown["status"], "clarify")
+        self.assertEqual(unknown["scope_issue"], {"reason": "scope_unresolved", "candidate_project_ids": []})
+        self.assertEqual([task for task, _ in self.model.calls], ["classify_request", "select_projects", "respond"])
+        self.assertEqual(unknown["citations"], [])
+        run = self.qa.run(self.admin, unknown["run_id"])
+        self.assertTrue(all(item["stage"] == "probe" for item in run["retrieval"]))
+
+        self.model.calls.clear()
+        known = self.ask(question="甲项目后来定的是哪个口径？", evidence_mode="records", include_steps=True)
+        self.assertEqual(known["status"], "insufficient_evidence")
+        self.assertIsNone(known["scope_issue"])
+        self.assertEqual(known["scope"]["project_ids"], [self.a])
+        self.assertEqual([task for task, _ in self.model.calls], ["classify_request", "interpret", "respond"])
+
+    def test_explicit_team_scope_can_be_locked_without_probe_evidence(self):
+        original = self.model.complete
+
+        def complete(task, data):
+            if task == "select_projects":
+                self.assertTrue(data["scope_only"])
+                self.assertNotIn("intent", data)
+                self.assertEqual(data["evidence"], [])
+                return {"action": "select", "project_ids": ["shared"], "scope_reference": "team_shared"}
+            return original(task, data)
+
+        self.model.complete = complete
+        result = self.ask(question="公司统一执行的考勤规则是什么？", evidence_mode="records")
+        self.assertEqual(result["scope"], {"kind": "team_shared"})
+        self.assertEqual(result["status"], "insufficient_evidence")
+
+    def test_first_turn_ambiguous_projects_clarify_before_intent(self):
+        self.source(self.a, "本专项审批上限是300元。")
+        self.source(self.b, "本专项审批上限是800元。")
+        self.drain()
+        result = self.ask(question="这边审批上限到底是多少？", evidence_mode="records", include_steps=True)
+        self.assertEqual(result["status"], "clarify")
+        self.assertEqual(set(result["scope_issue"]["candidate_project_ids"]), {self.a, self.b})
+        self.assertEqual([task for task, _ in self.model.calls], ["classify_request", "select_projects", "respond"])
+        self.assertEqual(self.model.calls[-1][1]["evidence"], [])
+
+    def test_explicit_project_comparison_does_not_probe_unrelated_projects(self):
+        self.source(self.a, "甲项目物资更换安排是本周五。")
+        self.source(self.b, "乙项目物资更换安排是下周三。")
+        self.drain()
+        result = self.ask(question="甲项目和乙项目分别什么时候更换物资？", evidence_mode="records")
+        run = self.qa.run(self.admin, result["run_id"])
+        self.assertEqual(set(result["scope"]["project_ids"]), {self.a, self.b})
+        self.assertEqual([task for task, _ in self.model.calls], ["classify_request", "interpret", "respond"])
+        self.assertEqual({(row["stage"], *row["project_ids"]) for row in run["retrieval"]},
+                         {("retrieve", self.a), ("retrieve", self.b)})
+
+    def test_temporal_scope_probes_use_resolved_natural_time(self):
+        self.source(self.a, "专项计划里的物资更换口径是两批发放。")
+        self.source(self.b, "专项计划里的物资更换口径是三批发放。")
+        self.drain()
+        original = self.model.complete
+        searched_at = []
+        search = self.qa.retriever.search
+
+        def complete(task, data):
+            if task == "interpret":
+                self.model.calls.append((task, data))
+                return {"intent": "formal_rule", "time_focus": "as_of", "time_text": "2026年4月1日",
+                        "knowledge_at": "2026-04-01T00:00:00+08:00"}
+            return original(task, data)
+
+        def observe(*args, **kwargs):
+            if kwargs.get("probe"):
+                searched_at.append(kwargs["snapshot"][1])
+            return search(*args, **kwargs)
+
+        self.model.complete = complete
+        with patch.object(self.qa.retriever, "search", side_effect=observe):
+            result = self.ask(question="2026年4月1日当时执行哪版物资更换口径？", evidence_mode="records")
+        self.assertTrue(searched_at)
+        self.assertEqual(set(searched_at), {datetime.fromisoformat("2026-04-01T00:00:00+08:00").timestamp()})
+        self.assertEqual(result["knowledge_at"], "2026-03-31T16:00:00+00:00")
+
+    def test_intent_distinguishes_record_dates_and_comparison_from_snapshot(self):
+        now = datetime(2026, 12, 3, 6, tzinfo=timezone.utc)
+        self.qa.knowledge_clock = lambda: now
+        self.source(self.a, "两次会议都讨论了设备更换流程。")
+        self.drain()
+        original = self.model.complete
+        cases = [
+            ("甲项目12月1日会上怎么说，12月2日又怎么说？", "discussion", "record"),
+            ("甲项目对比12月1日和12月2日的更换口径。", "comparison", "comparison"),
+        ]
+        for question, intent, focus in cases:
+            def complete(task, data):
+                if task == "interpret":
+                    return {"intent": intent, "time_focus": focus, "time_text": "12月1日",
+                            "knowledge_at": "2026-12-01T00:00:00+08:00", "clarify_reason": "time_unresolved"}
+                return original(task, data)
+
+            self.model.complete = complete
+            with self.subTest(focus=focus):
+                answer = self.ask(question=question, evidence_mode="records", include_steps=True)
+                self.assertEqual(answer["knowledge_at"], now.isoformat())
+                self.assertIsNone(answer["scope_issue"])
+                step = next(row for row in answer["processing_steps"] if row["stage"] == "intent_recognition")
+                self.assertEqual(step["time_focus"], focus)
+                self.assertEqual(step["intent"], "formal_rule" if focus == "comparison" else intent)
+                run = self.qa.run(self.admin, answer["run_id"])
+                formal = [row for row in run["retrieval"] if row["stage"] == "retrieve"]
+                self.assertEqual([row["query"] for row in formal], [question])
+
+    def test_as_of_intent_requires_time_text_and_preserves_explicit_api_time(self):
+        self.source(self.a, "设备保养要由当班人员登记。")
+        self.drain()
+        original = self.model.complete
+
+        def complete(task, data):
+            if task == "interpret":
+                return {"intent": "formal_rule", "time_focus": "as_of", "time_text": "12月4日",
+                        "knowledge_at": "2026-12-04T00:00:00+08:00"}
+            return original(task, data)
+
+        self.model.complete = complete
+        question = "截至12月2日，甲项目设备保养适用什么规则？"
+        unresolved = self.ask(question=question, evidence_mode="records")
+        self.assertEqual(unresolved["status"], "clarify")
+        self.assertEqual(unresolved["scope_issue"]["reason"], "time_unresolved")
+        self.assertEqual(self.qa.run(self.admin, unresolved["run_id"])["retrieval"], [])
+
+        explicit = "2026-12-02T14:00:00+00:00"
+        answer = self.ask(question=question, evidence_mode="records", knowledge_at=explicit)
+        self.assertEqual(answer["knowledge_at"], explicit)
+        self.assertIsNone(answer["scope_issue"])
+
+    def test_time_labels_returned_in_intent_normalize_only_with_matching_time_focus(self):
+        original = self.model.complete
+
+        def complete(task, data):
+            if task == "interpret":
+                return {"intent": "knowledge_at", "time_focus": "as_of", "time_text": "12月2日",
+                        "knowledge_at": "日期未确认", "clarify_reason": "time_unresolved"}
+            return original(task, data)
+
+        self.model.complete = complete
+        answer = self.ask(question="甲项目12月2日到底按哪个时点的保养要求？", evidence_mode="records",
+                          include_steps=True)
+        self.assertEqual(answer["status"], "clarify")
+        self.assertEqual(answer["scope_issue"]["reason"], "time_unresolved")
+        step = next(row for row in answer["processing_steps"] if row["stage"] == "intent_recognition")
+        self.assertEqual(step["intent"], "formal_rule")
+        self.assertEqual(self.qa.run(self.admin, answer["run_id"])["retrieval"], [])
+
+    def test_intent_keeps_full_query_and_only_verbatim_question_parts(self):
+        self.source(self.a, "设备保养需通过 BX-12 表申请，并由主管审批。")
+        self.drain()
+        original = self.model.complete
+        question = "甲项目的 BX-12 表去哪领？设备保养由谁审批？"
+        parts = ["BX-12 表去哪领", "设备保养由谁审批"]
+
+        def complete(task, data):
+            if task == "interpret":
+                return {"intent": "current", "time_focus": "current", "query": "设备审批",
+                        "subject_texts": ["BX-12 表", "多余主题"], "question_parts": [*parts, "额外要求", parts[0]]}
+            if task == "respond":
+                self.assertEqual(data["question_parts"], parts)
+                self.assertEqual(data["question"], question)
+            return original(task, data)
+
+        self.model.complete = complete
+        answer = self.ask(question=question, evidence_mode="records", include_steps=True)
+        run = self.qa.run(self.admin, answer["run_id"])
+        self.assertEqual(run["question_parts"], parts)
+        self.assertEqual([row["query"] for row in run["retrieval"]], [question])
+        step = next(row for row in answer["processing_steps"] if row["stage"] == "intent_recognition")
+        self.assertEqual(step["question_part_count"], 2)
+
+    def test_frozen_scope_excludes_new_project_and_owner_grants_until_next_turn(self):
+        public = self.source(self.a, "甲项目设备归还有现场登记。")
+        restricted = self.source(self.a, "甲项目设备归还需要内部凭证 SEC507。", "owners")
+        other = self.source(self.b, "乙项目设备归还需要乙用凭条。")
+        self.drain()
+        original = self.model.complete
+        responses = []
+        upgraded = False
+
+        def complete(task, data):
+            nonlocal upgraded
+            if task == "interpret" and not upgraded:
+                self.store.set_membership(self.admin, self.a, self.member["id"], "owner")
+                self.store.set_membership(self.admin, self.b, self.member["id"], "member")
+                upgraded = True
+            if task == "respond":
+                responses.append({row["source_id"] for row in data["evidence"]})
+                result = original(task, data)
+                if len(responses) == 1:
+                    result["followup_query"] = "归还设备需要哪种凭证？"
+                return result
+            return original(task, data)
+
+        self.model.complete = complete
+        headers = self.auth(self.member)
+        result = self.ask(headers=headers, question="甲项目设备怎么归还？", evidence_mode="records", include_steps=True)
+        self.assertEqual(responses, [{public}, {public}])
+        runs = self.qa.run(self.member, result["run_id"])
+        self.assertEqual(set(runs["selected_projects"]), {self.a, "shared"})
+        self.assertEqual([step["stage"] for step in result["processing_steps"]].count("supplemental_retrieval"), 1)
+        candidate_sources = {ref.rsplit(":", 1)[0] for trace in runs["retrieval"]
+                             for key in ("lexical_ids", "vector_ids", "evidence_ids") for ref in trace[key]}
+        self.assertEqual(candidate_sources, {public})
+        self.ask(headers=headers, question="甲项目设备归还要什么凭证？", evidence_mode="records")
+        self.assertIn(restricted, responses[-1])
+        self.assertNotIn(other, responses[-1])
+        self.ask(headers=headers, question="乙项目设备怎么归还？", evidence_mode="records")
+        self.assertIn(other, responses[-1])
+
+    def test_revoked_project_stops_before_project_probes(self):
+        original = self.model.complete
+
+        def complete(task, data):
+            if task == "interpret":
+                self.store.set_membership(self.admin, self.a, self.member["id"], None)
+            return original(task, data)
+
+        self.model.complete = complete
+        with patch.object(self.qa.retriever, "prepare_query", side_effect=AssertionError("retrieval started")):
+            response = self.client.post("/api/v1/qa/ask", headers=self.auth(self.member), json={
+                "question": "甲项目归还设备要做什么？", "evidence_mode": "records",
+            })
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual([task for task, _ in self.model.calls], ["classify_request", "interpret"])
+
+    def test_role_downgrade_after_retrieval_blocks_restricted_context(self):
+        self.store.set_membership(self.admin, self.a, self.member["id"], "owner")
+        restricted = self.source(self.a, "甲项目设备归还有专用编号 CID376。", "owners")
+        self.drain()
+        original = self.qa.retriever.search
+
+        def search(*args, **kwargs):
+            evidence, trace = original(*args, **kwargs)
+            self.assertIn(restricted, {row["source_id"] for row in evidence})
+            self.store.set_membership(self.admin, self.a, self.member["id"], "member")
+            return evidence, trace
+
+        with patch.object(self.qa.retriever, "search", side_effect=search):
+            response = self.client.post("/api/v1/qa/ask", headers=self.auth(self.member), json={
+                "question": "甲项目设备归还有什么编号？", "evidence_mode": "records",
+            })
+        self.assertEqual(response.status_code, 404)
+        self.assertNotIn("CID376", response.text)
+        self.assertEqual([task for task, _ in self.model.calls], ["classify_request", "interpret"])
+
+    def test_unclear_work_scope_prompts_without_reading_team_data(self):
+        question = "帮我看一下。"
+        reply = "你想查团队里的哪件事，还是想让我看你刚发的内容？"
+        with (patch.object(self.model, "complete", return_value={"action": "clarify", "reply": reply}),
+              patch.object(self.store, "list_projects", side_effect=AssertionError("project lookup")),
+              patch.object(self.qa.retriever, "search", side_effect=AssertionError("retrieval"))):
+            result = self.ask(question=question, evidence_mode="records", include_steps=True)
+        self.assertEqual(result["status"], "clarify")
+        self.assertEqual(result["answer"], reply)
+        self.assertEqual(result["scope_issue"], {"reason": "work_scope_unresolved", "candidate_project_ids": []})
+        self.assertEqual(result["citations"], [])
+        self.assertEqual(result["processing_steps"], [
+            {"stage": "request_classification", "status": "completed", "request_type": "clarify",
+             "needs_clarification": True},
+        ])
+        with patch.object(self.model, "complete", return_value={"action": "reply", "reply": "好的。"}) as complete:
+            self.ask(question="先不用了。", evidence_mode="records", conversation_id=result["conversation_id"])
+        complete.assert_called_once_with("classify_request", {
+            "question": "先不用了。", "followup": "work_scope_clarification",
+            "recent_messages": [{"role": "user", "content": question}, {"role": "assistant", "content": reply}],
+        })
+
+    def test_classifier_gets_clarified_question_without_project_candidates_and_checks_owner(self):
+        source = self.source(self.a, "设备归还由甲项目主管验收。")
+        self.source(self.b, "设备归还由乙项目仓管验收。")
+        self.drain()
+        result = self.ask(question="设备归还由谁验收？")
+        self.assertEqual(result["status"], "clarify")
+        followup = {"conversation_id": result["conversation_id"], "question": "甲项目", "evidence_mode": "records",
+                    "include_steps": True}
+
+        with patch.object(self.model, "complete", side_effect=AssertionError("classifying a foreign conversation")):
+            denied = self.client.post("/api/v1/qa/ask", headers=self.auth(self.member), json=followup)
+        self.assertEqual(denied.status_code, 404)
+
+        self.model.calls.clear()
+        resumed = self.ask(**followup)
+        self.assertEqual(resumed["conversation_id"], result["conversation_id"])
+        self.assertEqual(self.model.calls[0], (
+            "classify_request", {"question": "甲项目", "followup": "clarification",
+                                 "recent_messages": [{"role": "user", "content": "设备归还由谁验收？"}]},
+        ))
+        self.assertEqual(resumed["status"], "answered")
+        self.assertEqual([item["source_id"] for item in resumed["citations"]], [source])
+        run = self.qa.run(self.admin, resumed["run_id"])
+        self.assertEqual(run["question"], "甲项目")
+        self.assertEqual(run["resolved_question"], "关于甲项目，设备归还由谁验收？")
+        self.assertEqual(run["continued_from_run_id"], result["run_id"])
+        self.assertEqual([(trace["project_ids"], trace["query"]) for trace in run["retrieval"]], [
+            ([self.a], run["resolved_question"]),
+        ])
+        self.assertNotIn("contextualize_question", [task for task, _ in self.model.calls])
+
+    def test_short_followup_uses_complete_query_and_new_topic_drops_old_scope(self):
+        self.source(self.a, "甲项目设备归还由现场主管验收。")
+        other = self.source(self.b, "乙项目上线安排定在 12 月 11 日。")
+        self.drain()
+        prior = self.ask(question="甲项目的设备归还由谁验收？", evidence_mode="records")
+        original = self.model.complete
+
+        def complete(task, data):
+            if task == "contextualize_question" and data["question"] == "那流程后来改过吗？":
+                self.assertIn("甲项目的设备归还由谁验收？", [item["question"] for item in data["history"]])
+                return {"action": "continue", "query": "甲项目的设备归还验收流程后来改过吗？"}
+            if task == "contextualize_question" and data["question"] == "乙项目什么时候上线？":
+                return {"action": "continue", "query": "甲项目与乙项目分别什么时候上线？"}
+            return original(task, data)
+
+        self.model.complete = complete
+        followup = self.ask(question="那流程后来改过吗？", conversation_id=prior["conversation_id"],
+                            evidence_mode="records", include_steps=True)
+        record = self.qa.run(self.admin, followup["run_id"])
+        self.assertEqual(record["retrieval"][0]["query"], "甲项目的设备归还验收流程后来改过吗？")
+        step = next(item for item in followup["processing_steps"] if item["stage"] == "query_contextualization")
+        self.assertTrue(step["query_rewritten"])
+
+        question = "乙项目什么时候上线？"
+        switched = self.ask(question=question, conversation_id=prior["conversation_id"], evidence_mode="records")
+        self.assertEqual(switched["scope"]["project_ids"], [self.b])
+        self.assertEqual([item["source_id"] for item in switched["citations"]], [other])
+        self.assertEqual(self.qa.run(self.admin, switched["run_id"])["retrieval"][0]["query"], question)
+
+    def test_clarified_project_keeps_requested_time_and_cancellation_ends_pending(self):
+        self.source(self.a, "设备归还由甲项目主管验收。")
+        self.source(self.b, "设备归还由乙项目仓管验收。")
+        self.drain()
+        time_at = "2026-04-01T08:30:00+00:00"
+        question = "设备归还由谁验收？"
+        prior = self.ask(question=question, knowledge_at=time_at, evidence_mode="records")
+        self.assertEqual(prior["status"], "clarify")
+        self.assertEqual(self.qa.run(self.admin, prior["run_id"])["pending_project_question"], question)
+        selection = {"question": "甲项目。", "conversation_id": prior["conversation_id"], "evidence_mode": "records"}
+        with patch.object(self.model, "complete", side_effect=ModelRequestError("classify_request", "timeout", 1)):
+            failed = self.client.post("/api/v1/qa/ask", headers=self.headers, json=selection)
+        self.assertEqual(failed.status_code, 503)
+        resumed = self.ask(**selection)
+        self.assertEqual(resumed["knowledge_at"], time_at)
+        self.assertEqual(self.qa.run(self.admin, resumed["run_id"])["continued_from_run_id"], prior["run_id"])
+
+        pending = self.ask(question=question, evidence_mode="records")
+        with patch.object(self.model, "complete", return_value={"action": "reply", "reply": "好，先放一下。"}):
+            self.ask(question="先不查了。", conversation_id=pending["conversation_id"], evidence_mode="records")
+        new_question = "乙项目的设备归还由谁负责？"
+        new_turn = self.ask(question=new_question, conversation_id=pending["conversation_id"], evidence_mode="records")
+        run = self.qa.run(self.admin, new_turn["run_id"])
+        self.assertNotIn("continued_from_run_id", run)
+        self.assertEqual(run["retrieval"][0]["query"], new_question)
+
+    def test_revoked_clarification_choice_cannot_fall_back_to_other_project(self):
+        self.source(self.a, "设备归还由甲项目主管验收。")
+        self.source(self.b, "设备归还由乙项目仓管验收。")
+        self.drain()
+        prior = self.ask(question="设备归还由谁验收？", evidence_mode="records")
+        self.assertEqual(prior["status"], "clarify")
+        self.store.set_membership(self.admin, self.b, self.admin["id"], None)
+        original = self.model.complete
+
+        def complete(task, data):
+            if task == "contextualize_question":
+                self.assertNotIn(self.b, {item["id"] for item in data["project_catalog"]})
+                self.assertEqual(data["pending"]["candidate_project_ids"], [self.a])
+                return {"action": "continue", "query": "乙项目设备归还由谁验收？", "project_id": self.b}
+            return original(task, data)
+
+        self.model.complete = complete
+        followup = self.ask(question="乙项目", conversation_id=prior["conversation_id"], evidence_mode="records")
+        self.assertEqual(followup["status"], "clarify")
+        self.assertEqual(followup["scope_issue"], {"reason": "scope_unresolved", "candidate_project_ids": [self.a]})
+        self.assertEqual(followup["citations"], [])
+        self.assertEqual(self.qa.run(self.admin, followup["run_id"])["retrieval"], [])
+
+    def test_intake_history_omits_evidence_based_answers_after_membership_revocation(self):
+        self.store.set_membership(self.admin, self.b, self.member["id"], "member")
+        evidence = "乙项目设备归还要出示受限凭证 PX509。"
+        self.source(self.b, evidence)
+        self.drain()
+        headers = self.auth(self.member)
+        question = "乙项目设备归还要带什么？"
+        prior = self.ask(headers=headers, question=question, scope_project_ids=[self.b])
+        self.assertIn(evidence, prior["answer"])
+        self.store.set_membership(self.admin, self.b, self.member["id"], None)
+
+        with patch.object(self.model, "complete", return_value={"action": "reply", "reply": "好的。"}) as complete:
+            followup = self.ask(headers=headers, question="知道了。", evidence_mode="records",
+                                conversation_id=prior["conversation_id"])
+        self.assertEqual(followup["status"], "conversational")
+        self.assertEqual(followup["citations"], [])
+        complete.assert_called_once_with("classify_request", {
+            "question": "知道了。", "followup": "work",
+            "recent_messages": [{"role": "user", "content": question}],
+        })
+
+    def test_intake_history_bounds_long_user_text_and_preserves_its_end(self):
+        question = "这是开头。" + "长" * 700 + "这是最后的问题。"
+        with patch.object(self.model, "complete", return_value={"action": "reply", "reply": "好的。"}) as complete:
+            prior = self.ask(question=question, evidence_mode="records")
+            self.ask(question="继续。", evidence_mode="records", conversation_id=prior["conversation_id"])
+        messages = complete.call_args.args[1]["recent_messages"]
+        self.assertEqual(len(messages), 2)
+        self.assertEqual(messages[0]["role"], "user")
+        clipped = messages[0]["content"]
+        self.assertLessEqual(len(clipped), 512)
+        self.assertTrue(clipped.startswith("这是开头。"))
+        self.assertTrue(clipped.endswith("这是最后的问题。"))
+
+    def test_invalid_classification_stops_before_business_tools(self):
+        cases = [
+            ("validation", {"return_value": {"action": "unknown"}}),
+            ("work_reason", {"return_value": {"action": "work"}}),
+            ("work_reason", {"return_value": {"action": "work", "work_reason": "work_followup"}}),
+            ("empty_answer", {"return_value": {"action": "reply", "reply": "   "}}),
+            ("validation", {"return_value": {"action": "reply", "reply": "长" * 241}}),
+            ("json_parse", {"side_effect": StoreError(502, "invalid_model_output")}),
+        ]
+        for reason, model_output in cases:
+            with (self.subTest(reason=reason),
+                  patch.object(self.model, "complete", **model_output),
+                  patch.object(self.store, "list_projects", side_effect=AssertionError("project lookup")),
+                  patch.object(self.qa.retriever, "search", side_effect=AssertionError("retrieval"))):
+                response = self.client.post("/api/v1/qa/ask", headers=self.headers, json={
+                    "question": "测试分类异常", "evidence_mode": "records", "include_steps": True,
+                })
+            self.assertEqual(response.status_code, 502)
+            self.assertEqual(response.json()["code"], "invalid_model_output")
+            run = self.qa.run(self.admin, response.json()["run_id"])
+            self.assertEqual(run["processing_steps"], [{"stage": "request_classification", "status": "failed"}])
+            self.assertEqual(run["retrieval"], [])
+            self.assertEqual(run["failure"]["reason"], reason)
 
     def test_auto_reads_shared_and_permissions_precede_scope_focus(self):
         shared = self.source("shared", "公司公开审批都须登记。")
@@ -327,9 +847,11 @@ class Step2ATests(unittest.TestCase):
             return complete(task, payload)
 
         self.model.complete = unavailable
-        result = self.ask(headers=self.auth(self.member), **body)
+        result = self.ask(headers=self.auth(self.member), include_steps=True, **body)
         self.assertEqual(result["status"], "answered")
         self.assertEqual([row["source_id"] for row in result["citations"]], [sources["登记"], sources["转述"]])
+        self.assertEqual(result["processing_steps"][-1],
+                         {"stage": "citation_verification", "status": "unavailable"})
 
         def ungrounded(task, payload):
             if task == "respond":
@@ -339,6 +861,63 @@ class Step2ATests(unittest.TestCase):
         self.model.complete = ungrounded
         response = self.client.post("/api/v1/qa/ask", headers=self.auth(self.member), json=body)
         self.assertEqual((response.status_code, response.json()["code"]), (502, "invalid_model_output"))
+
+    def test_insufficient_answer_accepts_text_in_parts_without_retry(self):
+        self.source(self.a, "设备领用预算上限仍未记录。")
+        self.drain()
+        original = self.model.complete
+        calls = []
+
+        def complete(task, data):
+            if task == "respond":
+                calls.append(task)
+                return {"status": "insufficient_evidence", "answer_parts": [
+                    {"text": "可见资料未记录预算上限。", "citation_ids": []},
+                ]}
+            return original(task, data)
+
+        self.model.complete = complete
+        body = self.ask(question="甲项目设备领用上限是多少？")
+        self.assertEqual((body["status"], body["answer"]), ("insufficient_evidence", "可见资料未记录预算上限。"))
+        self.assertEqual(calls, ["respond"])
+
+    def test_empty_draft_retries_once_and_persistent_invalid_ids_return_visible_refs(self):
+        source = self.source(self.a, "设备领用由仓管登记。")
+        hidden = self.source(self.b, "设备领用由财务登记。")
+        self.drain()
+        original = self.model.complete
+        calls = []
+        mode = "recover"
+
+        def complete(task, data):
+            if task != "respond":
+                return original(task, data)
+            calls.append(data)
+            if mode == "invalid":
+                return {"status": "answered", "answer": "错误片段。", "citation_ids": [f"{hidden}:1"]}
+            if "repair_reason" not in data:
+                return {"status": "answered", "answer": ""}
+            return {"status": "answered", "answer": "设备由仓管登记。", "citation_ids": [f"{source}:1"]}
+
+        self.model.complete = complete
+        headers = self.auth(self.member)
+        question = "甲项目设备领用由谁登记？"
+        body = self.ask(headers=headers, question=question)
+        self.assertEqual(body["answer"], "设备由仓管登记。")
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0]["evidence"], calls[1]["evidence"])
+        self.assertEqual(calls[1]["repair_reason"], "empty_answer")
+
+        mode = "invalid"
+        calls.clear()
+        response = self.client.post("/api/v1/qa/ask", headers=headers, json={"question": question})
+        self.assertEqual(response.status_code, 502)
+        error = response.json()
+        self.assertEqual(error["code"], "invalid_model_output")
+        self.assertEqual([row["source_id"] for row in error["evidence"]], [source])
+        self.assertEqual(self.qa.run(self.member, error["run_id"])["failure"]["attempts"], 2)
+        self.assertEqual(len(calls), 2)
+        self.assertNotIn(hidden, response.text)
 
     def test_part_review_preserves_original_project_and_pending_authority(self):
         rows = [
@@ -400,6 +979,40 @@ class Step2ATests(unittest.TestCase):
         result = self.ask(question="甲项目平台迁移的容量对照值和执行批次分别是什么？")
         self.assertEqual(result["answer"], "自有容量80台，对照集群110台。\n\n本周起分两批执行。")
         self.assertEqual({row["source_id"] for row in result["citations"]}, {primary, policy})
+
+    def test_verifier_downgrades_a_missing_required_value_without_repeating_the_search(self):
+        source = self.source(self.a, "设备试运行先由安全员登记；新预算额度尚无记录。")
+        self.source(self.b, "乙项目的设备试运行预算为100万元。")
+        self.drain()
+        original = self.model.complete
+        requested = "新预算额度是多少"
+        reviews = []
+
+        def complete(task, data):
+            if task == "respond":
+                chunks = [row["id"] for row in data["evidence"] if row["source_id"] == source]
+                self.assertEqual(len(data["evidence"]), 1)
+                return {"status": "answered", "answer_parts": [
+                    {"text": "先由安全员登记。", "citation_ids": chunks},
+                ]}
+            if task == "review_answer_citations":
+                reviews.append(task)
+                return {"parts": [], "requirements": [
+                    {"question_span": requested, "verdict": "missing", "citation_ids": []},
+                    {"question_span": "没有问过的问题", "verdict": "missing", "citation_ids": []},
+                ], "followup_query": "设备试运行新版预算额度是多少？"}
+            return original(task, data)
+
+        self.model.complete = complete
+        result = self.ask(question=f"甲项目设备试运行由谁登记，{requested}？")
+        self.assertEqual(result["status"], "insufficient_evidence")
+        self.assertIn("先由安全员登记", result["answer"])
+        run = self.qa.run(self.admin, result["run_id"])
+        self.assertEqual(run["unanswered_question_parts"], [requested])
+        self.assertNotIn("retry_from_status", run)
+        self.assertEqual(len(reviews), 1)
+        queries = {row["query"] for row in run["retrieval"] if row.get("stage") == "retrieve"}
+        self.assertEqual(len(queries), 1)
     def test_inherited_shared_and_unprobed_ids_cannot_establish_a_direct_project_match(self):
         self.store.queue_import(self.admin, "shared", "safety.txt", "公司每周统一做设备巡检。",
                                 [], "project", "test", applies_to=[self.a, "shared"])
@@ -918,6 +1531,168 @@ class Step2ATests(unittest.TestCase):
         self.assertEqual(self.ask(question="甲项目设备领用有争议的切换时间确认了吗？")["status"],
                          "pending_confirmation")
 
+    def test_timeline_keeps_the_on_topic_proposal_and_later_decision_without_a_matter(self):
+        proposal = "设备年检原提议交给仓管组办理。"
+        decision = "设备年检确定交由安全组办理。"
+        distraction = "另有提议把库存登记更换成纸质表。"
+        self.model.project = self.a
+        self.model.kinds = {proposal: "proposal", decision: "decision", distraction: "proposal"}
+        self.model.intent = "discussion"
+        now = datetime.now(timezone.utc)
+        for key, text, kind, at in (("old", proposal, "meeting", now - timedelta(milliseconds=3)),
+                                     ("new", decision, "chat", now - timedelta(milliseconds=2)),
+                                     ("noise", distraction, "chat", now - timedelta(milliseconds=1))):
+            key_name = "minutes" if kind == "meeting" else "messages"
+            response = self.client.post("/api/v1/containers", headers=self.headers, json={
+                "kind": kind, "filename": key + ".json", "project_ids": [self.a],
+                "content": json.dumps({key_name: [{"id": key, "text": text}]}),
+                "record_provenance": {key: {"author_id": self.admin["id"], "occurred_at": at.isoformat()}},
+            })
+            self.assertEqual(response.status_code, 202, response.text)
+        self.drain()
+        original = self.model.complete
+
+        def complete(task, data):
+            if task == "assess_changes":
+                self.assertFalse(any(row.get("matter_id") for row in data["evidence"]))
+                entries = {text: next(row["id"] for row in data["evidence"] if text in row["text"])
+                           for text in (proposal, decision)}
+                return {"relevant_pending_ids": [entries[proposal]], "blocking_pending_ids": [],
+                        "resolutions": [{"pending_id": entries[proposal], "resolver_id": entries[decision]}]}
+            if task == "respond":
+                rows = data["evidence"]
+                self.assertEqual(len(rows), 2)
+                self.assertIn(proposal, rows[0]["text"])
+                self.assertEqual(rows[0]["event_state"], "superseded")
+                self.assertIn(decision, rows[1]["text"])
+                self.assertEqual(rows[1]["source_kind"], "chat")
+                self.assertTrue(rows[1]["change_evidence"]["owner_verified"])
+                return {"status": "answered", "answer": "会上提出由仓管办理；会后负责人改为安全组。",
+                        "citation_ids": [row["id"] for row in rows]}
+            return original(task, data)
+
+        self.model.complete = complete
+        response = self.ask(question="甲项目设备年检会上怎么提的，会后又怎么定的？")
+        self.assertEqual(response["status"], "answered")
+        self.assertEqual(len(response["citations"]), 2)
+
+    def test_record_mode_keeps_plain_documents_and_unconfirmed_external_records(self):
+        baseline = "试运行设备领用由当班主管登记，再交仓管发放。"
+        suggestion = "有人建议设备领用改为线上签批，切换时间还没定。"
+        foreign = "设备领用限额五十件，仅供乙项目成员查看。"
+        source = self.source(self.a, baseline)
+        self.source(self.b, foreign)
+        self.model.project = self.a
+        self.model.kinds = {suggestion: "proposal"}
+        self.model.intent = "current"
+        loaded = self.client.post("/api/v1/containers", headers=self.headers, json={
+            "kind": "chat", "filename": "讨论.json", "project_ids": [self.a],
+            "reader_ids": [self.member["id"]],
+            "content": json.dumps({"messages": [{"id": "record-1", "text": suggestion}]}),
+        })
+        self.assertEqual(loaded.status_code, 202, loaded.text)
+        self.drain()
+        original = self.model.complete
+
+        def complete(task, data):
+            if task == "assess_changes":
+                raise AssertionError("fact listing must not invoke the governance assessment")
+            if task == "respond":
+                self.assertTrue(data["records_only"])
+                self.assertEqual(data["primary_evidence_ids"], [])
+                self.assertIsNone(data["required_status"])
+                self.assertEqual(len(data["evidence"]), 2)
+                rows = {row["source_id"]: row for row in data["evidence"]}
+                chat = next(row for row in data["evidence"] if suggestion in row["text"])
+                self.assertEqual(chat["change_evidence"]["kind"], "proposal")
+                self.assertIn("原文记录 record-1", chat["locator"])
+                return {"status": "answered", "answer": "文档记载由当班主管登记，群里有人建议改成线上签批。",
+                        "citation_ids": [rows[source]["id"], chat["id"]]}
+            return original(task, data)
+
+        self.model.complete = complete
+        headers = self.auth(self.member)
+        body = {"question": "设备领用的文档与群聊各怎么说？", "scope_project_ids": [self.a],
+                "evidence_mode": "records", "include_steps": True}
+        response = self.ask(headers=headers, **body)
+        self.assertEqual(response["status"], "answered")
+        self.assertEqual({row["project_id"] for row in response["citations"]}, {self.a})
+        run = self.qa.run(self.member, response["run_id"])
+        self.assertEqual(run["evidence_mode"], "records")
+        self.assertEqual(response["processing_steps"], run["processing_steps"])
+        self.assertEqual(response["processing_steps"], [
+            {"stage": "intent_recognition", "status": "completed", "intent": "current"},
+            {"stage": "context_selection", "status": "completed", "project_count": 1},
+            {"stage": "evidence_retrieval", "status": "completed", "evidence_count": 2},
+            {"stage": "answer_generation", "status": "completed"},
+            {"stage": "citation_verification", "status": "skipped"},
+        ])
+        other = self.client.get(f'/api/v1/runs/{response["run_id"]}', headers=self.headers)
+        self.assertEqual(other.status_code, 404)
+        default_view = self.ask(headers=headers, **{**body, "include_steps": False})
+        self.assertNotIn("processing_steps", default_view)
+        forbidden = self.client.post("/api/v1/qa/ask", headers=headers,
+                                     json={**body, "scope_project_ids": [self.b]})
+        self.assertEqual(forbidden.status_code, 404)
+
+    def test_requested_timeline_uses_cited_record_time_and_verbatim_dates(self):
+        documented = "2024年1月2日，设备领用开始使用电子登记表。"
+        stated = "会后会上线独立的设备领用查询入口。"
+        undated = "提议为设备领用增加消息提醒。"
+        self.source(self.a, documented)
+        self.source(self.b, "2023-01-01 乙项目已限制设备领用。")
+        self.model.project = self.a
+        self.model.kinds = {stated: "fact", undated: "proposal"}
+        recorded_at = "2024-01-04T16:30:00+08:00"
+        container = self.client.post("/api/v1/containers", headers=self.headers, json={
+            "kind": "chat", "filename": "领用记录.json", "project_ids": [self.a],
+            "reader_ids": [self.member["id"]],
+            "content": json.dumps({"messages": [{"id": "timed", "text": stated},
+                                                {"id": "undated", "text": undated}]}),
+            "record_provenance": {"timed": {"author_id": self.admin["id"], "occurred_at": recorded_at}},
+        })
+        self.assertEqual(container.status_code, 202, container.text)
+        self.drain()
+        original = self.model.complete
+        citation_ids = {}
+
+        def complete(task, data):
+            if task == "respond":
+                self.assertEqual(len(data["evidence"]), 3)
+                for text in (documented, stated, undated):
+                    row = next(row for row in data["evidence"] if text in row["text"])
+                    citation_ids[text] = row["id"]
+                    if text == undated:
+                        self.assertNotIn("occurred_at_cst", row)
+                self.assertTrue(data["include_timeline"])
+                return {"status": "answered", "answer_parts": [
+                    {"text": "记录提及新的查询入口。", "citation_ids": [citation_ids[stated]]},
+                    {"text": "记录里有人提议增加提醒。", "time_quote": "2024年1月2日",
+                     "citation_ids": [citation_ids[undated]]},
+                    {"text": "设备领用使用电子登记表。", "time_quote": "2024年1月2日",
+                     "citation_ids": [citation_ids[documented]]},
+                    {"text": "材料没有说提醒何时落地。", "citation_ids": [citation_ids[undated]]},
+                ]}
+            if task == "review_answer_citations":
+                self.assertTrue(all("time_quote" not in part for part in data["parts"]))
+                return {"parts": [{"part_index": 3, "omit": True}]}
+            return original(task, data)
+
+        self.model.complete = complete
+        response = self.ask(headers=self.auth(self.member), question="设备领用有哪些变化？",
+                            scope_project_ids=[self.a], evidence_mode="records", include_timeline=True)
+        self.assertEqual(response["timeline"], [
+            {"time": "2024-01-02", "time_source": "source_text", "fact": "设备领用使用电子登记表。",
+             "citation_ids": [citation_ids[documented]]},
+            {"time": "2024-01-04T08:30:00+00:00", "time_source": "record_metadata", "fact": "记录提及新的查询入口。",
+             "citation_ids": [citation_ids[stated]]},
+            {"time": None, "time_source": None, "fact": "记录里有人提议增加提醒。",
+             "citation_ids": [citation_ids[undated]]},
+        ])
+        run = self.qa.run(self.member, response["run_id"])
+        self.assertEqual(response["timeline"], run["timeline"])
+        self.assertTrue(all("time_quote" not in part for part in run["answer_parts"]))
+
     def test_empty_locked_scope_cannot_become_answered(self):
         original = self.model.complete
 
@@ -993,7 +1768,7 @@ class Step2ATests(unittest.TestCase):
         self.model.relevant = lambda evidence: evidence
         restricted = self.source(self.a, "内部审批特批阈值为900元。", "owners")
         self.drain()
-        response = self.ask(container_id=room)
+        response = self.ask(container_id=room, include_steps=True, include_timeline=True)
         self.assertEqual(response, {"status": "private_delivery", "answer": GROUP_PRIVATE_NOTICE, "citations": []})
         self.assertEqual(self.client.get(history, headers=self.auth(self.member)).json()["bot_replies"], visible)
         self.assertTrue(self.app.state.inbox.process_next())
@@ -1006,6 +1781,25 @@ class Step2ATests(unittest.TestCase):
         self.client.put(audience, json={**roster, "complete": False}, headers=self.headers)
         self.assertEqual(self.ask(container_id=room)["status"], "private_delivery")
         self.assertEqual(self.client.get(history, headers=self.auth(self.member)).status_code, 404)
+
+        self.assertEqual(self.client.put(audience, json=roster, headers=self.headers).status_code, 200)
+        original = self.model.complete
+        respond_calls = []
+
+        def complete(task, data):
+            if task == "respond":
+                respond_calls.append(task)
+                self.assertIn(restricted, {row["source_id"] for row in data["evidence"]})
+                return {"status": "answered", "answer": ""}
+            return original(task, data)
+
+        self.model.complete = complete
+        failure = self.client.post("/api/v1/qa/ask", headers=self.headers,
+                                   json={"container_id": room, "question": "审批口径？"})
+        self.assertEqual(failure.status_code, 502)
+        self.assertEqual(failure.json()["code"], "invalid_model_output")
+        self.assertEqual(set(failure.json()), {"code", "request_id"})
+        self.assertEqual(respond_calls, ["respond", "respond"])
 
     def test_chat_batches_overlap_without_reordering_segments(self):
         rows = [{"id": str(i), "text": f"记录第{i}条。"} for i in range(30)]
