@@ -15,6 +15,7 @@ from harness.channels.base import digest
 
 from .group_answers import GROUP_PRIVATE_NOTICE
 from .store import SHARED_PROJECT, StoreError, filename, identifier
+from .teams import grant_feishu_member, managed_project, verify_room_binding
 
 
 logger = logging.getLogger(__name__)
@@ -64,9 +65,18 @@ class FeishuWorker:
         app_id, tenant = self.adapter.application_id, self.adapter.workspace_id
         with self.store.database.connect(write=True) as conn:
             operator = self.store.actor_by_id(conn, self.operator_id)
-            if not operator["is_admin"]:
-                raise StoreError(403, "group_management_required")
-            self.mixed._candidates(conn, operator, projects)
+            managed = [row for key in projects if (row := managed_project(conn, key)) is not None]
+            if managed:
+                if len(projects) != 1:
+                    raise StoreError(422, "dedicated_group_required")
+                verify_room_binding(conn, managed[0], operator, chat_id)
+            else:
+                if not operator["is_admin"]:
+                    raise StoreError(403, "group_management_required")
+                if any(conn.execute("SELECT 1 FROM teams WHERE shared_project_id = ?", (key,)).fetchone()
+                       for key in projects):
+                    raise StoreError(422, "invalid_feishu_projects")
+                self.mixed._candidates(conn, operator, projects)
             bound = conn.execute("""
                 SELECT room_id FROM feishu_rooms WHERE app_id = ? AND tenant_id = ? AND chat_id = ?
             """, (app_id, tenant, chat_id)).fetchone()
@@ -143,14 +153,33 @@ class FeishuWorker:
                 complete = False
             else:
                 users.append(user_id)
-        with self.store.database.connect() as conn:
+        with self.store.database.connect(write=True) as conn:
             admin = self.store.actor_by_id(conn, self.operator_id)
-        self.group.set_audience(admin, room_id, users, complete and bool(users))
+            room = conn.execute("""
+                SELECT primary_project_id FROM feishu_rooms
+                WHERE room_id = ? AND chat_id = ? AND app_id = ? AND tenant_id = ?
+            """, (room_id, chat_id, self.adapter.application_id, self.adapter.workspace_id)).fetchone()
+            project = managed_project(conn, room["primary_project_id"]) if room and room["primary_project_id"] else None
+            if project:
+                verify_room_binding(conn, project, admin, chat_id)
+                self.group._save_audience(conn, room_id, sorted(set(users)), complete and bool(users))
+        if not project:
+            self.group.set_audience(admin, room_id, users, complete and bool(users))
         if roster.reason == "transport_failed":
             raise OSError("Feishu roster temporarily unavailable")
         if not complete:
             logger.info("feishu_roster_unverified reason=%s", roster.reason or "identity_unbound")
         return users, complete and bool(users)
+
+    def sync_member(self, room_id, chat_id, open_id):
+        """Recover a missed join from the official current roster."""
+        user_id = self.members.get(open_id)
+        if user_id is None:
+            raise StoreError(404, "feishu_member_not_verified")
+        users, complete = self._refresh_audience(room_id, chat_id)
+        if not complete or user_id not in users:
+            raise StoreError(404, "feishu_member_not_verified")
+        self._grant_joined_member({"actor_id": user_id, "room_id": room_id}, complete, open_id)
 
     def _claim(self, table):
         with self.store.database.connect(write=True) as conn:
@@ -213,7 +242,7 @@ class FeishuWorker:
         if job["actor_id"] not in members:
             raise StoreError(404, "feishu_member_not_verified")
         if event.kind == "member_joined":
-            self._grant_joined_member(job, complete)
+            self._grant_joined_member(job, complete, event.actor.id)
             return
         with self.store.database.connect() as conn:
             actor = self.store.actor_by_id(conn, job["actor_id"])
@@ -229,26 +258,31 @@ class FeishuWorker:
         else:
             self._answer(job, actor, members, complete)
 
-    def _grant_joined_member(self, job, complete):
+    def _grant_joined_member(self, job, complete, open_id):
         if not complete:
             raise StoreError(409, "group_audience_not_confirmed")
         with self.store.database.connect(write=True) as conn:
             room = conn.execute("""
-                SELECT f.primary_project_id FROM feishu_rooms f
+                SELECT f.* FROM feishu_rooms f
                 JOIN group_audiences a ON a.container_id = f.room_id AND a.complete = 1
                 JOIN json_each(a.members) m ON m.value = ?
                 WHERE f.room_id = ? AND f.primary_project_id IS NOT NULL
             """, (job["actor_id"], job["room_id"])).fetchone()
             if room is None:
                 raise StoreError(404, "feishu_member_not_verified")
-            if not conn.execute("""
+            project = managed_project(conn, room["primary_project_id"])
+            if project is not None:
+                grant_feishu_member(conn, project, room, job["actor_id"], open_id)
+                granted = True
+            elif not conn.execute("""
                 SELECT 1 FROM memberships WHERE user_id = ? AND project_id = ?
             """, (job["actor_id"], SHARED_PROJECT)).fetchone():
                 raise StoreError(403, "feishu_team_membership_required")
-            granted = conn.execute("""
-                INSERT INTO memberships (user_id, project_id, role) VALUES (?, ?, 'member')
-                ON CONFLICT(user_id, project_id) DO NOTHING
-            """, (job["actor_id"], room["primary_project_id"])).rowcount
+            else:
+                granted = conn.execute("""
+                    INSERT INTO memberships (user_id, project_id, role) VALUES (?, ?, 'member')
+                    ON CONFLICT(user_id, project_id) DO NOTHING
+                """, (job["actor_id"], room["primary_project_id"])).rowcount
             if granted:
                 self.store.database.bump_revision(conn)
         if granted:

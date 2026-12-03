@@ -57,3 +57,5 @@ Worker 按绑定群接收 `im.message.receive_v1`。普通文本追加到群记�
 ### 项目主群进群授权
 
 进群事件 `im.chat.member.user.added_v1` 会走同一条持久化事件队列。Worker 核对主群绑定、站内身份映射和完整群成员名单，给事件里的已入团队成员补上对应项目的 `member` 权限。Demo 预先用显式 `shared` 成员关系表示已加入团队。重复事件去重，已有项目角色继续按数据库读取。当前演练用模拟回调和群名单，通过实际资料列表、原文和问答接口验收。真实回调需在飞书测试版订阅用户进群事件。 [飞书进群事件示例](https://open.feishu.cn/community/articles/7309039319054106652) · [群成员接口](https://open.feishu.cn/document/server-docs/group/chat-member/get)
+
+对新版 Team 项目，专属群绑定由该团队负责人或管理员管理，进群账号须已加入对应团队。可在启动命令后加 `--verify-only` 检查真实飞书群名单并退出。对于绑定前已经进群的成员，可用 `--sync-member CHAT_ID OPEN_ID` 从官方名单补同步一次。同一账号仍须匹配本地预绑定表，且群名单须完整；这两个操作均无需调用大模型。

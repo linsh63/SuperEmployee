@@ -31,11 +31,15 @@ class GroupAnswers:
                 raise StoreError(404, "not_found")
             for member in members:
                 self.store.actor_by_id(connection, member)
-            connection.execute("""
-                INSERT INTO group_audiences VALUES (?, ?, ?)
-                ON CONFLICT(container_id) DO UPDATE SET members = excluded.members, complete = excluded.complete
-            """, (container_id, json.dumps(members), int(complete)))
+            self._save_audience(connection, container_id, members, complete)
         return {"complete": complete, "member_count": len(members)}
+
+    @staticmethod
+    def _save_audience(connection, container_id, members, complete):
+        connection.execute("""
+            INSERT INTO group_audiences VALUES (?, ?, ?)
+            ON CONFLICT(container_id) DO UPDATE SET members = excluded.members, complete = excluded.complete
+        """, (container_id, json.dumps(members), int(complete)))
 
     def _room(self, connection, actor, container_id):
         room = connection.execute("""
@@ -76,9 +80,10 @@ class GroupAnswers:
                     raise StoreError(409, "operation_id_reused")
                 return {"id": prior["id"], "event_id": event_id, "status": prior["status"]}
             roles = self.store._project_roles(connection, actor)
+            writable = self.store._writable_projects(connection, roles)
             bound = {row["project_id"]: json.loads(row["aliases"]) for row in connection.execute(
                 "SELECT project_id, aliases FROM container_projects WHERE container_id = ?", (room_id,),
-            ) if row["project_id"] in roles and (row["project_id"] != SHARED_PROJECT or roles[SHARED_PROJECT] == "owner")}
+            ) if row["project_id"] in writable}
             if not bound:
                 raise StoreError(404, "not_found")
             fingerprint = sha256(json.dumps([room_id, event_id, digest]).encode()).hexdigest()

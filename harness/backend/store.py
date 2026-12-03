@@ -118,12 +118,19 @@ class BackendStore:
 
     @staticmethod
     def _project_roles(connection, actor):
-        roles = {r["project_id"]: r["role"] for r in connection.execute(
-            "SELECT project_id, role FROM memberships WHERE user_id = ?", (actor["id"],)
-        )}
+        entries = connection.execute("""
+            SELECT m.project_id, m.role, tp.team_id IS NULL AND common.id IS NULL AS legacy
+            FROM memberships m
+            LEFT JOIN team_projects tp ON tp.project_id = m.project_id
+            LEFT JOIN teams common ON common.shared_project_id = m.project_id
+            LEFT JOIN team_members tm ON tm.team_id = COALESCE(tp.team_id, common.id) AND tm.user_id = m.user_id
+            WHERE m.user_id = ? AND tp.archived_at IS NULL
+              AND (COALESCE(tp.team_id, common.id) IS NULL OR tm.user_id IS NOT NULL)
+        """, (actor["id"],)).fetchall()
+        roles = {row["project_id"]: row["role"] for row in entries}
         if actor["is_admin"]:
             roles[SHARED_PROJECT] = "owner"
-        elif roles:
+        elif any(row["legacy"] for row in entries):
             roles[SHARED_PROJECT] = "member"
         return roles
 
@@ -186,6 +193,13 @@ class BackendStore:
                 "SELECT 1 FROM projects WHERE id = ?", (project,)
             ).fetchone():
                 raise StoreError(404, "not_found")
+            if connection.execute("""
+                SELECT 1 FROM team_projects WHERE project_id = ?
+                UNION ALL SELECT 1 FROM teams WHERE shared_project_id = ?
+            """, (project, project)).fetchone():
+                if project not in roles and not actor["is_admin"]:
+                    raise StoreError(404, "not_found")
+                raise StoreError(403, "team_membership_managed")
             if not actor["is_admin"] and project not in roles:
                 raise StoreError(404, "not_found")
             if not actor["is_admin"] and roles[project] != "owner":
@@ -206,8 +220,14 @@ class BackendStore:
         roles = self._project_roles(connection, actor)
         if project not in roles:
             raise StoreError(404, "not_found")
-        if (project == SHARED_PROJECT or visibility == "owners") and roles[project] != "owner":
+        if ((visibility == "owners" and roles[project] != "owner")
+                or project not in self._writable_projects(connection, roles)):
             raise StoreError(403, "project_management_required")
+
+    @staticmethod
+    def _writable_projects(connection, roles):
+        common = {SHARED_PROJECT, *(row[0] for row in connection.execute("SELECT shared_project_id FROM teams"))}
+        return {project for project, role in roles.items() if project not in common or role == "owner"}
 
     def queue_import(self, actor, project, name, content, attachments, visibility, request_id, *,
                      applies_to=(), governed=False, room_id=None):
@@ -404,7 +424,7 @@ class BackendStore:
 
             actor = {"id": claimed["actor"], "is_admin": bool(claimed["is_admin"])}
             try:
-                self._require_import(connection, actor, claimed["project_id"], claimed["visibility"])
+                self._require_job_import(connection, actor, claimed)
             except StoreError:
                 error = "access_revoked"
 
@@ -419,6 +439,26 @@ class BackendStore:
             self.jobs.finish(connection, job["id"], round((perf_counter() - started) * 1_000, 3), error)
         self.cache.invalidate()
         return True
+
+    def _require_job_import(self, conn, actor, job):
+        edit = conn.execute("""
+            SELECT item.team_id, item.deleted_at, item.version AS current_version, x.version,
+                   e.previous_scopes
+            FROM space_sources x JOIN space_items item ON item.id = x.item_id
+            JOIN space_edits e ON e.item_id = item.id AND e.version = x.version AND e.action != 'delete'
+            WHERE x.source_id = ? AND e.actor_id = ?
+        """, (job["source_id"], actor["id"])).fetchone()
+        if edit is None:
+            self._require_import(conn, actor, job["project_id"], job["visibility"])
+            return
+        roles = self._project_roles(conn, actor)
+        previous = set(json.loads(edit["previous_scopes"]))
+        team_member = conn.execute("SELECT 1 FROM team_members WHERE team_id = ? AND user_id = ?",
+                                   (edit["team_id"], actor["id"])).fetchone()
+        if (not team_member or edit["deleted_at"] is not None or edit["version"] != edit["current_version"]
+                or (previous and not previous.intersection(roles))
+                or job["project_id"] not in roles.keys() | previous):
+            raise StoreError(403, "space_edit_access_revoked")
 
     def health(self, *, embeddings_ready=False):
         embeddings = "ready" if embeddings_ready else "unavailable"

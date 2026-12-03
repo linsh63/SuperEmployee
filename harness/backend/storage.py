@@ -9,9 +9,12 @@ from tempfile import NamedTemporaryFile
 
 from harness.ingestion.schema import SCHEMA as MIXED_INGESTION_SCHEMA
 from harness.ingestion.schema import SQL_NOW
+from .chat_schema import SCHEMA as CHAT_SCHEMA
 from .feishu_schema import SCHEMA as FEISHU_SCHEMA
 from .matter_schema import SCHEMA as MATTER_SCHEMA
 from .runtime import measure
+from .space_schema import SCHEMA as SPACE_SCHEMA
+from .team_schema import SCHEMA as TEAM_SCHEMA
 
 
 OUTBOX_TABLE = """
@@ -228,7 +231,8 @@ class Database:
         self.path = root / "harness.sqlite3"
         with closing(sqlite3.connect(self.path, timeout=5)) as connection:
             connection.execute("PRAGMA journal_mode = WAL")
-            connection.executescript(SCHEMA + MIXED_INGESTION_SCHEMA + MATTER_SCHEMA + FEISHU_SCHEMA)
+            connection.executescript(SCHEMA + MIXED_INGESTION_SCHEMA + MATTER_SCHEMA + FEISHU_SCHEMA + TEAM_SCHEMA
+                                     + SPACE_SCHEMA + CHAT_SCHEMA)
             with connection:
                 connection.execute("BEGIN IMMEDIATE")
                 self._ensure_outbox(connection)

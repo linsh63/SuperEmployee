@@ -276,6 +276,7 @@ class ModelMetrics(TypedDict):
 
 
 class Turn(TypedDict, total=False):
+    allowed_projects: frozenset[str]
     actor: dict
     mode: str
     question: str
@@ -1496,7 +1497,9 @@ class AnswerService:
     def answer(self, actor, question, scope, *, conversation_id=None, mode="harness", request_id=None,
                knowledge_at=None, snapshot_revision=None, search_first=False,
                evidence_mode: Literal["governed", "records"] = "governed", include_steps=False,
-               include_timeline=False):
+               include_timeline=False, allowed_projects=None, initial_turn=False):
+        if conversation_id and conversation_id.startswith("chat:") and allowed_projects is None:
+            raise StoreError(404, "not_found")
         started = request_started_at.get()
         if started is None:
             started = perf_counter()
@@ -1504,13 +1507,15 @@ class AnswerService:
         try:
             return self._answer(actor, question, scope, conversation_id, mode, request_id,
                                 knowledge_at, snapshot_revision, started, search_first, evidence_mode, include_steps,
-                                include_timeline)
+                                include_timeline, allowed_projects, initial_turn)
         finally:
             if token is not None:
                 timings.reset(token)
 
-    def _authorized_scope(self, actor, scope, search_first):
+    def _authorized_scope(self, actor, scope, search_first, *, allowed_projects=None):
         catalog = self.store.list_projects(actor)
+        if allowed_projects is not None:
+            catalog = [item for item in catalog if item["id"] in allowed_projects]
         visible = {item["id"] for item in catalog}
         if scope is None:
             if not search_first:
@@ -1526,20 +1531,24 @@ class AnswerService:
 
     def _fix_work_scope(self, state):
         with measure("auth"):
-            catalog, selected = self._authorized_scope(state["actor"], None, search_first=True)
+            catalog, selected = self._authorized_scope(state["actor"], None, search_first=True,
+                                                       allowed_projects=state.get("allowed_projects"))
         return {"catalog": [{"id": item["id"], "name": item["name"]} for item in catalog],
                 "selected": selected, "projects": selected,
                 "role_ceiling": {item["id"]: item["role"] for item in catalog}}
 
     def _answer(self, actor, question, scope, conversation_id, mode, request_id,
-                knowledge_at, snapshot_revision, started, search_first, evidence_mode, include_steps, include_timeline):
+                knowledge_at, snapshot_revision, started, search_first, evidence_mode, include_steps, include_timeline,
+                allowed_projects, initial_turn):
         question = question.strip()
         if not question or len(question) > 4000:
             raise StoreError(422, "invalid_question")
         if mode not in {"direct", "rag", "harness"}:
             raise StoreError(422, "invalid_answer_mode")
         classify = mode == "harness" and search_first and evidence_mode == "records" and scope is None
-        catalog, selected = ([], []) if classify else self._authorized_scope(actor, scope, search_first)
+        catalog, selected = ([], []) if classify else self._authorized_scope(
+            actor, scope, search_first, allowed_projects=allowed_projects,
+        )
         if self.model is None:
             raise StoreError(503, "model_not_configured")
         now = self.knowledge_clock().timestamp() if self.knowledge_clock else time()
@@ -1556,12 +1565,15 @@ class AnswerService:
             "model_metrics": {"calls": 0, "usage": {}},
             "search_first": search_first, "evidence_mode": evidence_mode, "intent": "current", "required_status": None,
         }
+        if allowed_projects is not None:
+            state["allowed_projects"] = allowed_projects
         if mode == "harness" and include_timeline:
             state["include_timeline"] = True
         if mode == "harness" and include_steps:
             state["processing_steps"] = []
         if classify:
-            followup, recent_messages, pending = self._conversation_intake(actor, conversation_id)
+            intake_id = None if initial_turn else conversation_id
+            followup, recent_messages, pending = self._conversation_intake(actor, intake_id)
             state["intake_message_count"] = len(recent_messages)
             classify_step = self._processing_step(
                 "request_classification",
@@ -1579,7 +1591,7 @@ class AnswerService:
         state["snapshot"] = snapshot
         intake_reply = state.get("intake_reply")
         work = not state.get("failure") and intake_reply is None
-        if work and conversation_id:
+        if work and conversation_id and not initial_turn:
             state["history"] = self._history(actor, conversation_id, selected, snapshot,
                                              requested_time=state["requested_time"], include_change_turns=search_first,
                                              role_ceiling=state.get("role_ceiling"))

@@ -147,3 +147,11 @@ PROJECTION_ACCESS = f"""EXISTS (
         )
     )
 )"""
+PROJECTION_ACCESS += """ AND NOT EXISTS (
+    SELECT 1 FROM space_sources AS sx JOIN space_items AS item ON item.id = sx.item_id
+    WHERE sx.source_id = s.id AND (
+        item.deleted_at IS NOT NULL OR sx.version != item.active_version OR NOT EXISTS (
+            SELECT 1 FROM json_each(item.project_ids) AS selected WHERE selected.value = s.project_id
+        )
+    )
+)"""

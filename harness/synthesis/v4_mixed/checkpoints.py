@@ -57,13 +57,20 @@ class Checkpoints:
     def save_approved(path: Path, output, verdicts) -> None:
         write_json(path, {"output": output, "verdicts": verdicts})
 
-    def run(self, chain, stage, label, model, instructions, payload, validate, *, max_tokens, cache_if=None):
+    def run(self, chain, stage, label, model, instructions, payload, validate, *, max_tokens, cache_if=None,
+            retry_invalid_cache=False):
         path = self.path_for(chain, stage, label, model, instructions, payload, max_tokens)
         if path.is_file():
-            output = validate(json.loads(path.read_text(encoding="utf-8"))["output"])
-            with self._lock:
-                self.hits += 1
-            return output
+            try:
+                output = validate(json.loads(path.read_text(encoding="utf-8"))["output"])
+            except ValueError:
+                if not retry_invalid_cache:
+                    raise
+                self.invalidate(path)
+            else:
+                with self._lock:
+                    self.hits += 1
+                return output
 
         base_payload = payload
         current_payload = payload

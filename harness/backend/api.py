@@ -15,14 +15,20 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.staticfiles import StaticFiles
 from pydantic import AwareDatetime, BaseModel, ConfigDict, EmailStr, Field, SecretStr, StrictBool
 
+from .chat import Chat
+from .chat_api import chat_routes
 from .group_answers import GroupAnswers
 from .inbox import InboxService
 from .knowledge import ChangeService
 from .matters import MatterService
 from .regression import RegressionService
 from .runtime import measure, request_started_at, timings
+from .space import Space
+from .space_api import space_routes
 from .store import BackendStore, StoreError
 from .tasks import TaskService
+from .team_api import team_routes
+from .teams import TeamService
 
 
 logger = logging.getLogger(__name__)
@@ -543,6 +549,9 @@ def create_app(data_dir: Path, *, rate_limit=60, qa_model=None, embedder=None, k
             response.status_code = 503
         return result
 
+    api.include_router(team_routes(TeamService(store), current_user))
+    api.include_router(space_routes(Space(store), current_user))
+    api.include_router(chat_routes(Chat(store, qa), current_user))
     app.include_router(api)
     app.mount("/workbench", StaticFiles(directory=Path(__file__).resolve().parent / "workbench", html=True),
               name="workbench")

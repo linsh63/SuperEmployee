@@ -8,6 +8,7 @@ from fastapi.testclient import TestClient
 
 from harness.backend import create_app
 from harness.backend.feishu import FeishuWorker
+from harness.backend.store import StoreError
 from harness.channels import FeishuAdapter
 
 
@@ -92,10 +93,10 @@ class FeishuWorkerTests(unittest.TestCase):
                                    bot_open_id="ou_bot", resources=self.transport)
         self.room = self.worker.bind_room("group", "报表项目群", [self.project])
 
-    def event(self, key, *, text=None, file=None, ask=False, chat="group"):
+    def event(self, key, *, text=None, file=None, ask=False, chat="group", sender="ou_reader"):
         payload = {"header": {"event_type": "im.message.receive_v1", "event_id": f"event-{key}",
                               "tenant_key": "tenant", "app_id": "app"}, "event": {
-            "sender": {"sender_type": "user", "sender_id": {"open_id": "ou_reader"}},
+            "sender": {"sender_type": "user", "sender_id": {"open_id": sender}},
             "message": {"chat_type": "group", "chat_id": chat, "message_id": key,
                         "message_type": "file" if file else "text",
                         "content": json.dumps({"file_key": "file_received", "file_name": file} if file else {
@@ -128,6 +129,119 @@ class FeishuWorkerTests(unittest.TestCase):
         }
         event, = self.adapter.parse_inbound(json.dumps(payload).encode())
         return event
+
+    def test_team_onboarding_grants_only_verified_dedicated_group(self):
+        def headers(actor):
+            return {"Authorization": f"Bearer {self.store.login(actor['email'], 'sample-password')}"}
+
+        owner = self.store.create_user("team-owner@example.com", "sample-password")
+        admin, employee = headers(owner), headers(self.other)
+        self.worker.operator_id = owner["id"]
+        with TestClient(self.app) as client:
+            def request(method, path, token, status, body=None):
+                response = client.request(method, "/api/v1" + path, headers=token, json=body)
+                self.assertEqual(response.status_code, status, response.text)
+                if response.headers.get("content-type", "").startswith("application/json"):
+                    return response.json()
+                return response.text if response.content else None
+
+            team = request("POST", "/teams", admin, 201, {"name": "营销团队"})
+            project = request("POST", f"/teams/{team['id']}/projects", admin, 201, {
+                "name": "618专项", "bound_group_ids": ["oc_campaign"],
+                "new_external_groups": [{"id": "oc_campaign", "groupName": "618群", "platform": "feishu",
+                                         "platformLabel": "飞书", "isMultiProject": False}],
+            })
+            id_ = project["id"]
+            with self.assertRaisesRegex(StoreError, "not_found"):
+                self.worker.bind_room("unexpected-chat", "其他群", [id_])
+            room_id = self.worker.bind_room("oc_campaign", "618群", [id_])
+            with self.assertRaisesRegex(StoreError, "feishu_member_not_verified"):
+                self.worker.sync_member(room_id, "oc_campaign", "ou_other")
+            self.transport.members = ["ou_other"]
+            event = self.join_event("before-team", chat="oc_campaign")
+            self.assertTrue(self.worker.accept(event))
+            self.drain()
+            self.assertEqual(request("GET", "/projects", employee, 200), [])
+            request("POST", "/teams/join", employee, 200, {"invite_code": team["inviteCode"]})
+            seen = request("GET", "/projects", employee, 200)
+            self.assertEqual({row["id"] for row in seen}, {team["sharedProjectId"]})
+            request("GET", f"/projects/{id_}/sources", employee, 404)
+            self.transport.roster_complete = False
+            with self.assertRaisesRegex(StoreError, "feishu_member_not_verified"):
+                self.worker.sync_member(room_id, "oc_campaign", "ou_other")
+            self.transport.roster_complete = True
+            self.assertTrue(self.worker.accept(self.join_event("after-team", chat="oc_campaign")))
+            self.drain()
+            seen = request("GET", "/projects", employee, 200)
+            self.assertEqual({row["id"] for row in seen}, {team["sharedProjectId"], id_})
+            self.worker.sync_member(room_id, "oc_campaign", "ou_other")
+            profile = request("GET", "/teams", employee, 200)[0]
+            self.assertEqual(next(row for row in profile["members"] if row["userId"] == self.other["id"])["feishuId"],
+                             "ou_other")
+            request("POST", f"/projects/{id_}/sources", employee, 202,
+                    {"filename": "project-notes.md", "content": "618专项投放说明。"})
+            self.index()
+            original, = request("GET", f"/projects/{id_}/sources", employee, 200)
+            raw_note = "现阶段统一汇总618预算执行率。"
+
+            def ask(session, expected_source):
+                complete = self.app.state.qa.model.complete
+
+                def answer_fixture(task, data):
+                    if task == "classify_request":
+                        return {"action": "work", "work_reason": "team_evidence"}
+                    if task == "respond":
+                        evidence = next(row for row in data["evidence"] if row["source_id"] == expected_source)
+                        return {"status": "answered", "answer": evidence["text"], "citation_ids": [evidence["id"]]}
+                    return complete(task, data)
+
+                with patch.object(self.app.state.qa.model, "complete", side_effect=answer_fixture):
+                    return request("POST", "/chat/ask", employee, 200, {
+                        "team_id": team["id"], "session_id": session, "content": "618专项目前有哪些投放要求？",
+                    })
+
+            before = ask("before-event", original["id"])
+            self.assertIn("投放说明", before["answer"])
+            self.assertNotIn(raw_note, before["answer"])
+            self.assertTrue(self.worker.accept(self.event("joined-demo-message", text=raw_note,
+                                                          chat="oc_campaign", sender="ou_other")))
+            self.drain()
+            self.index()
+            rows = request("GET", f"/space/items?team_id={team['id']}", employee, 200)
+            message = next(row for row in rows if row["type"] == "group_chat")
+            self.assertEqual(message["sourceKind"], "external_auto")
+            self.assertEqual(message["content"], raw_note)
+            after = ask("after-event", message["id"])
+            self.assertIn(raw_note, after["answer"])
+            self.assertEqual([row["source_id"] for row in after["citations"]], [message["id"]])
+            self.assertEqual(message["tags"], ["618专项"])
+            self.assertFalse(message["editable"])
+            self.assertTrue(message["assignable"])
+            message_path = f"/space/items/{message['id']}"
+            request("PATCH", message_path + "/tags", employee, 204, {"tags": ["618专项", "通用"]})
+            shared = request("GET", message_path, employee, 200)
+            self.assertEqual(set(shared["tags"]), {"618专项", "通用"})
+            self.assertEqual(shared["content"], message["content"])
+            request("PUT", message_path, employee, 403, {"title": "改写记录", "content": "伪造内容"})
+            reader = headers(self.reader)
+            request("POST", "/teams/join", reader, 200, {"invite_code": team["inviteCode"]})
+            request("GET", message_path, reader, 404)
+            meeting = request("POST", "/containers", employee, 202, {
+                "filename": "618纪要.json", "kind": "meeting", "project_ids": [id_],
+                "reader_ids": [self.other["id"]],
+                "content": json.dumps({"minutes": [{"id": "meeting-1", "text": "618专项已整理第一批推广素材。"}]}),
+            })
+            self.index()
+            rows = request("GET", f"/space/items?team_id={team['id']}", employee, 200)
+            note = next(row for row in rows if row["type"] == "meeting")
+            note_path = f"/space/items/{note['id']}"
+            request("PATCH", note_path + "/tags", employee, 204, {"tags": ["通用"]})
+            self.assertEqual(request("GET", note_path, employee, 200)["tags"], ["通用"])
+            request("GET", note_path, reader, 404)
+            request("GET", f"/containers/{meeting['id']}/raw", employee, 200)
+            request("DELETE", f"/teams/{team['id']}/members/{self.other['id']}", admin, 204)
+            request("GET", f"/projects/{id_}/sources", employee, 404)
+            request("GET", f"/space/items/{message['id']}", employee, 404)
 
     def test_prebound_newcomer_gains_only_the_main_group_project_after_verified_join(self):
         rival = self.store.create_project(self.admin, "旁项目")["id"]

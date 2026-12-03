@@ -33,7 +33,7 @@ class MixedIngestion:
 
     def _candidates(self, connection, actor, selected):
         roles = self.store._project_roles(connection, actor)
-        writable = {project for project, role in roles.items() if project != SHARED_PROJECT or role == "owner"}
+        writable = self.store._writable_projects(connection, roles)
         if not selected:
             selected = writable
         if not selected or not set(selected) <= writable:

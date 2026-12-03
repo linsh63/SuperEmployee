@@ -270,3 +270,47 @@ Owner 可以在 `/changes/{id}/publish` 的显式确认请求中附带 `followup
   }
 }
 ```
+
+## 10. 团队与项目绑定
+
+以下路径均在 `/api/v1` 下，使用现有 Bearer 会话。团队的 `sharedProjectId` 对应一个独立资料范围，可通过现有项目资料接口读取。专属项目资料按经核验的项目成员角色开放，团队管理员可以查看项目配置。
+
+| 方法与路径 | 用途 |
+| --- | --- |
+| `GET /teams` | 列出当前成员加入的团队及其可见成员、项目和群。邀请代码仅向团队管理员返回。 |
+| `POST /teams`、`POST /teams/join` | 创建团队，或凭 `invite_code` 加入团队。加入立即获得本团队通用资料访问权。 |
+| `PATCH /teams/{team_id}`、`PATCH/DELETE /teams/{team_id}/members/{user_id}` | 团队管理员可修改名称。团队负责人可调整管理员角色或移除非负责人成员。 |
+| `POST /teams/{team_id}/projects`、`PATCH/DELETE /teams/{team_id}/projects/{project_id}` | 新建、修改或归档项目。新建时 `bound_group_ids` 含一个专属群 ID。 |
+| `PUT /teams/{team_id}/projects/{project_id}/groups`、`PUT /teams/{team_id}/projects/{project_id}/data-sources` | 分别保存专属群和额外资料来源。请求可用 `new_external_groups` 登记新的群目录项。 |
+
+群目录项只保存配置。飞书 Worker 依据已配置的应用、租户、群 ID、预绑定账号及完整成员名单核验进群事件，之后才为已经加入团队的账号授予项目权限。额外数据源登记不触发成员授权。已连接的专属飞书群换绑返回 409，以便先处理渠道解绑。
+
+## 11. Space 资料与个人标签
+
+以下路径在 `/api/v1` 下，以当前会话身份核验团队和项目权限。Space 列表包含可见的投影资料、自动收录记录和成员的手动文档。手动文档用稳定的 Space ID，`sourceIds` 对应当前可引用的来源。外部记录沿用原文及来源权限，可添加个人标签。
+
+| 方法及路径 | 用途 |
+| --- | --- |
+| `GET /space/items?team_id=…`、`GET /space/items/{id}` | 读取授权资料及原文，显示当前索引状态。 |
+| `GET /space/items/{id}/team`、`GET /space/revision?team_id=…` | 定位引用所在团队，以及查询可用于刷新列表的修订号。 |
+| `POST /space/documents`、`POST /space/upload` | 新建或上传。未设置可见范围时仅创建者可见。上传支持 UTF-8 Markdown、TXT、JSON。 |
+| `GET /space/tasks/{task_id}` | 查看上传结果。处理中返回 202，完成返回 200，入库失败或任务被新版替代返回 409。 |
+| `PUT /space/items/{id}`、`PATCH /space/items/{id}/rename`、`DELETE /space/items/{id}` | 维护授权手动资料。编辑的新版本经现有 Worker 建索引后自动替换，删除即时撤下旧证据。 |
+| `PATCH /space/items/{id}/tags`、`GET/POST /space/tags?team_id=…`、`PATCH/DELETE /space/tags/{name}?team_id=…` | 更新协作文档的可见范围和个人私有标签。可阅读协作文档的成员可以维护正文、标题和可见范围，也可以删除。新增范围可选本团队通用或成员有权访问的项目。 |
+
+使用现有 `worker --qa-index` 处理入库和索引。手动编辑替换、移除可见范围和删除会使已撤下来源的旧链接失效；外部事件原文继续按来源保留。
+
+协作修改记录操作人、操作类型、前后可见范围、请求 ID 与时间。会议及群聊记录的正文只读，可调整 Space 可见范围并添加个人标签。成员须同时满足选定范围和原始读者名单、群受众等来源限制。此次设置用于 Space，Chat 检索及原文引用仍依照原始来源权限。
+
+## 12. 浏览器 Chat 会话
+
+以下路径在 `/api/v1` 下。Chat 使用当前会话身份和指定团队，服务端根据团队与项目成员资格限制可用于既有 Harness 的范围。会话按用户和团队隔离。
+
+| 方法及路径 | 用途 |
+| --- | --- |
+| `POST /chat/ask` | 提交 `team_id`、`session_id` 和 `content`。首次创建会话，后续问答沿用同一上下文。返回回答状态、引用、处理步骤、时间线和耗时。 |
+| `GET /chat/sessions?team_id=…` | 列出本人的会话及目前仍有权读取的问答记录。 |
+| `PATCH /chat/sessions/{id}?team_id=…` | 更新标题。 |
+| `DELETE /chat/sessions/{id}?team_id=…` | 从 Chat 历史移除该会话，已有运行记录继续按审计权限保存。 |
+
+同一会话的上一轮仍在执行时返回 409。前端通过 Space API 打开当前可见的来源。团队问答与现有 `/qa/ask` 复用同一编排，浏览器会话 ID 不作为旧接口的会话入口。

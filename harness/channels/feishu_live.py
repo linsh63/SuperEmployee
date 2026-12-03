@@ -57,7 +57,12 @@ def main():
     parser.add_argument("--data-dir", type=Path, required=True, help="existing isolated demo workspace")
     parser.add_argument("--config", type=Path, required=True, help="local group, project and identity mapping")
     parser.add_argument("--ws-proxy", action="store_true", help="use the terminal HTTPS proxy for WebSocket traffic")
+    parser.add_argument("--verify-only", action="store_true", help="bind and verify the group roster, then exit")
+    parser.add_argument("--sync-member", nargs=2, metavar=("CHAT_ID", "OPEN_ID"),
+                        help="recover one missed join from the official roster, then exit")
     args = parser.parse_args()
+    if args.verify_only and args.sync_member:
+        parser.error("choose either --verify-only or --sync-member")
     if not (args.data_dir / "harness.sqlite3").is_file():
         parser.error("initialize the demo workspace first")
     try:
@@ -66,8 +71,8 @@ def main():
         parser.error("invalid Feishu configuration")
     app_id, secret = os.environ.get("FEISHU_APP_ID"), os.environ.get("FEISHU_APP_SECRET")
     model = configured_model()
-    if not app_id or not secret or model is None:
-        parser.error("configure the Feishu test application and DeepSeek in this terminal")
+    if not app_id or not secret or (model is None and not (args.verify_only or args.sync_member)):
+        parser.error("configure the Feishu test application and, for continuous sync, DeepSeek")
     proxy = (os.environ.get("https_proxy") or os.environ.get("HTTPS_PROXY")) if args.ws_proxy else None
     if args.ws_proxy and not proxy:
         parser.error("--ws-proxy requires an HTTPS proxy")
@@ -89,6 +94,26 @@ def main():
             logger.info("feishu_group_bound project_count=%s", len(room.project_ids))
     except StoreError as error:
         parser.error(error.code)
+    if args.verify_only or args.sync_member:
+        try:
+            if args.sync_member:
+                chat_id, open_id = args.sync_member
+                if chat_id not in rooms:
+                    parser.error("chat is not bound")
+                worker.sync_member(rooms[chat_id], chat_id, open_id)
+                logger.info("feishu_member_sync_verified")
+            else:
+                for chat_id, room_id in rooms.items():
+                    verified, complete = worker._refresh_audience(room_id, chat_id)
+                    logger.info("feishu_roster_verified mapped_members=%s complete=%s", len(verified), complete)
+                    if not complete:
+                        parser.error("group roster is incomplete or contains unmapped accounts")
+        except (StoreError, OSError) as error:
+            parser.error(error.code if isinstance(error, StoreError) else "Feishu roster service unavailable")
+        finally:
+            if model is not None:
+                model.close()
+        return
     background = BackgroundWorker(app.state.store, app.state.qa)
     stop = Event()
 
