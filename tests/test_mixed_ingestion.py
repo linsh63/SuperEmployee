@@ -3,6 +3,7 @@
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
 import unittest
 from unittest.mock import Mock, patch
 
@@ -118,6 +119,7 @@ class MixedIngestionTests(unittest.TestCase):
         origin = self.store.source_info(self.member, a_source)["origin"]
         self.assertEqual((origin["container_id"], origin["char_start"], origin["char_end"]),
                          (container, 0, len(raw_fragment.text)))
+        self.assertEqual(origin["container_kind"], "meeting")
         question = "甲项目的审批阈值？"
         citation = self.qa.retriever.search(self.member, [self.a], question)[0][0]["id"]
         self.model.complete.side_effect = [
@@ -143,6 +145,56 @@ class MixedIngestionTests(unittest.TestCase):
         self.assertIsNone(status["segments"][1]["source_id"])
         self.model.complete_json.assert_called_once()
         self.assertEqual([unit["id"] for unit in self.model.complete_json.call_args.args[2]["units"]], ["u2"])
+
+    def test_meeting_rechecks_cross_project_attribution_with_a_matching_scope_anchor(self):
+        issue = "更换校准方案后，复检签字顺序是否需要调整，目前还没有明确说法。"
+        anchor = "甲项目现行校准流程由班长复检，拟更换校准方案的事项还待审核。"
+        genuine = "甲项目的校准验收依赖乙项目完成接口验证。"
+        content = json.dumps({"minutes": [{"id": "issue", "text": issue}, {"id": "anchor", "text": anchor},
+                                          {"id": "depends", "text": genuine}]})
+        for claimed_anchor, expected in (("u2", "suspected_rule_change"), ("u3", "cross_project")):
+            with self.subTest(anchor=claimed_anchor):
+                initial = {
+                    "u1": [fragment(None, "cross_project", [self.a, self.b])],
+                    "u2": [fragment(None, "proposal", [self.a])],
+                    "u3": [fragment(None, "cross_project", [self.a, self.b])],
+                }
+                self.model.complete_json.side_effect = [
+                    ({"results": [{"id": key, "parts": parts} for key, parts in initial.items()]}, {}),
+                    ({"results": [{"id": "u1", "project_id": self.a, "kind": "suspected_rule_change",
+                                   "anchor_ids": [claimed_anchor]}]}, {}),
+                ]
+                result = self.submit(content, filename=f"校准纪要-{claimed_anchor}.json")
+                self.drain()
+                issue_segment, _, dependency = self.status(result)["segments"]
+                self.assertEqual(issue_segment["kind"], expected)
+                self.assertEqual(issue_segment["origin"]["record_id"], "issue")
+                self.assertEqual(issue_segment["origin"]["record_text_end"], len(issue))
+                self.assertEqual(dependency["kind"], "cross_project")
+                self.assertIsNone(dependency["source_id"])
+                self.assertEqual(self.model.complete_json.call_args.args[0], "resolve_relation_scope")
+                review = self.model.complete_json.call_args.args[2]
+                self.assertEqual([unit["id"] for unit in review["units"]], ["u1"])
+
+    def test_attribution_starts_the_next_batch_before_a_slow_sibling_finishes(self):
+        records = [{"id": f"m{i}", "text": f"第{i}批设备完成例行校准。"} for i in range(25)]
+        units = split_units(json.dumps({"messages": records}), structured=True, kind="chat")
+        third_started = Event()
+
+        def model(task, prompt, payload, **kwargs):
+            first_id = payload["units"][0]["id"]
+            if first_id == units[0].id:
+                self.assertTrue(third_started.wait(2), "idle worker did not pick up the next batch")
+            elif first_id == units[24].id:
+                third_started.set()
+            return {"results": [{"id": unit["id"], "parts": [fragment(None, "fact", [self.a])]}
+                                for unit in payload["units"]]}, {}
+
+        self.model.complete_json.side_effect = model
+        projects = [{"id": self.a, "name": "甲项目", "aliases": []}]
+        segments, calls = classify(units, projects, self.model, workers=2)
+        self.assertEqual(calls, 3)
+        self.assertEqual([segment.origin.record_id for segment in segments], [row["id"] for row in records])
 
     def test_sparse_confirmation_requests_once_with_targeted_previous_reference(self):
         proposal_text = "甲项目建议把审批上限调整为780元。"

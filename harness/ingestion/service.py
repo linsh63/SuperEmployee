@@ -308,7 +308,7 @@ class MixedIngestion:
             units = split_units(raw, structured=PurePosixPath(job["name"]).suffix.lower() == ".json", kind=job["kind"])
             workers = CHAT_WORKERS if job["kind"] == "chat" and job["attempts"] == 1 else 1
             segments, _ = classify(units, projects, self.model, before_call=before_call, workers=workers,
-                                   review_scope=job["kind"] == "document")
+                                   review_scope=job["kind"] == "document", review_relations=job["kind"] != "chat")
             digests = [self.store.blobs.put(item.text.encode("utf-8"))
                        if item.kind == "fact" or item.kind in CHANGE_KINDS else None
                        for item in segments]

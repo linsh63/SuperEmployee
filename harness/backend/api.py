@@ -1,5 +1,6 @@
 """FastAPI routes for accounts, project membership and manual ingestion."""
 
+from contextlib import asynccontextmanager
 import logging
 from pathlib import Path, PurePosixPath
 import sqlite3
@@ -186,7 +187,7 @@ class DeliveryInput(BaseModel):
 
 def create_app(data_dir: Path, *, rate_limit=60, qa_model=None, embedder=None, knowledge_clock=None):
     from harness.ingestion.service import MixedIngestion
-    from harness.qa.providers import AnswerOutputError, LocalBGE, RunFailure, configured_model
+    from harness.qa.providers import AnswerOutputError, ChatModel, LocalBGE, RunFailure, configured_model
     from harness.qa.service import AnswerService
 
     store = BackendStore(Path(data_dir))
@@ -200,7 +201,15 @@ def create_app(data_dir: Path, *, rate_limit=60, qa_model=None, embedder=None, k
     mixed = MixedIngestion(store, qa.model, knowledge_clock=knowledge_clock)
     group_answers = GroupAnswers(mixed, qa, inbox)
     matters = MatterService(store, qa.model, inbox=inbox)
-    app = FastAPI(title="Team Knowledge Harness")
+    @asynccontextmanager
+    async def lifespan(app):
+        try:
+            yield
+        finally:
+            if qa_model is None and isinstance(qa.model, ChatModel):
+                qa.model.close()
+
+    app = FastAPI(title="Team Knowledge Harness", lifespan=lifespan)
     app.state.store = store
     app.state.qa = qa
     app.state.inbox = inbox

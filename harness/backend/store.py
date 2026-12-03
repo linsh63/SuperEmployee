@@ -309,7 +309,7 @@ class BackendStore:
                 "SELECT id, name FROM attachments WHERE source_id = ? ORDER BY name", (source_id,)
             )]
             origin = connection.execute("""
-                SELECT c.id AS container_id, c.name, g.origin
+                SELECT c.id AS container_id, c.name, c.kind AS container_kind, g.origin
                 FROM source_projections AS p JOIN segments AS g ON g.id = p.segment_id
                 JOIN containers AS c ON c.id = g.container_id WHERE p.source_id = ?
             """, (source_id,)).fetchone()
@@ -318,7 +318,7 @@ class BackendStore:
                 complete = all(row["project_id"] in roles for row in connection.execute(
                     "SELECT project_id FROM container_projects WHERE container_id = ?", (origin["container_id"],),
                 ))
-                info["origin"] = {"container_id": origin["container_id"],
+                info["origin"] = {"container_id": origin["container_id"], "container_kind": origin["container_kind"],
                                   "container_name": origin["name"] if complete else None,
                                   **json.loads(origin["origin"])}
             return info

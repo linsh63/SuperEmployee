@@ -26,6 +26,23 @@ QA_TIMINGS = {"db", "fts", "embed", "vector", "llm", "total"}
 
 
 class ChatModelTests(unittest.TestCase):
+    def test_model_calls_reuse_one_http_client_and_close_it(self):
+        response = httpx.Response(200, request=httpx.Request("POST", "https://api.deepseek.com"), json={
+            "choices": [{"message": {"content": '{"action":"clarify"}'}}],
+        })
+        with (patch("harness.qa.providers.httpx.Client") as client,
+              patch("harness.qa.providers.httpx.post", side_effect=AssertionError("unexpected unpooled transport"))):
+            transport = client.return_value
+            transport.post.return_value = response
+            model = ChatModel("https://api.deepseek.com", "test-key", "test-chat", timeout=10)
+            for _ in range(2):
+                self.assertEqual(model.complete("route", {}), {"action": "clarify"})
+            model.close()
+        client.assert_called_once()
+        self.assertEqual(transport.post.call_count, 2)
+        self.assertEqual(transport.post.call_args.kwargs["timeout"], 10)
+        transport.close.assert_called_once()
+
     def test_json_object_survives_surrounding_prose_but_arrays_are_rejected(self):
         for text in ('结果如下：\n{"action":"clarify"}\n以上。', ' ```json\n{"action":"clarify"}\n``` '):
             self.assertEqual(ChatModel._parse_json_text(text), {"action": "clarify"})
@@ -43,7 +60,7 @@ class ChatModelTests(unittest.TestCase):
             with self.subTest(endpoint=endpoint, body=body):
                 response = httpx.Response(200, request=httpx.Request("POST", endpoint), json=body)
                 model = ChatModel(endpoint, "PRIVATE KEY", "test-model")
-                with (patch("harness.qa.providers.httpx.post", return_value=response),
+                with (patch("harness.qa.providers.httpx.Client.post", return_value=response),
                       self.assertLogs("harness.qa.providers", level="WARNING") as logs,
                       self.assertRaises(StoreError) as caught):
                     model.complete_json("respond", "PRIVATE PROMPT", {"q": "PRIVATE QUESTION"}, max_tokens=100)
@@ -59,7 +76,7 @@ class ChatModelTests(unittest.TestCase):
         })
         model = ChatModel("https://api.deepseek.com", "test-key", "deepseek-flash")
         with (
-            patch("harness.qa.providers.httpx.post", side_effect=[overloaded, success]) as post,
+            patch("harness.qa.providers.httpx.Client.post", side_effect=[overloaded, success]) as post,
             patch("harness.qa.providers.sleep") as pause,
         ):
             self.assertEqual(model.complete("respond", {}), {"status": "answered"})
@@ -76,7 +93,7 @@ class ChatModelTests(unittest.TestCase):
         })
         model = ChatModel("https://api.deepseek.com", "test-key", "deepseek-flash")
         with (
-            patch("harness.qa.providers.httpx.post", side_effect=[overloaded, overloaded, success]) as post,
+            patch("harness.qa.providers.httpx.Client.post", side_effect=[overloaded, overloaded, success]) as post,
             patch("harness.qa.providers.sleep") as pause,
         ):
             self.assertEqual(model.complete("respond", {}), {"status": "answered"})
@@ -88,7 +105,7 @@ class ChatModelTests(unittest.TestCase):
         limited = httpx.Response(429, request=request, headers={"Retry-After": "4"})
         model = ChatModel("https://api.deepseek.com", "test-key", "deepseek-flash")
         with (
-            patch("harness.qa.providers.httpx.post", side_effect=[
+            patch("harness.qa.providers.httpx.Client.post", side_effect=[
                 limited, httpx.ReadTimeout("timeout"), httpx.RemoteProtocolError("connection closed"),
             ]) as post,
             patch("harness.qa.providers.sleep") as pause,
@@ -103,7 +120,7 @@ class ChatModelTests(unittest.TestCase):
         request = httpx.Request("POST", "https://api.deepseek.com/chat/completions")
         response = httpx.Response(401, request=request, text="sensitive provider response")
         model = ChatModel("https://api.deepseek.com", "test-key", "deepseek-flash")
-        with patch("harness.qa.providers.httpx.post", return_value=response) as post:
+        with patch("harness.qa.providers.httpx.Client.post", return_value=response) as post:
             with self.assertRaisesRegex(StoreError, r"respond.*HTTP 401"):
                 model.complete("respond", {})
         post.assert_called_once()
@@ -120,7 +137,7 @@ class ChatModelTests(unittest.TestCase):
         })
         model = ChatModel("https://api.v3.cm/v1/responses", "test-key", "gpt-5.6-luna")
         self.assertEqual(model.endpoint, "https://api.v3.cm/v1/responses")
-        with patch("harness.qa.providers.httpx.post", return_value=response) as post:
+        with patch("harness.qa.providers.httpx.Client.post", return_value=response) as post:
             parsed, usage = model.complete_json("judge", "Return JSON.", {"q": "test"}, max_tokens=1400)
         self.assertEqual(parsed, {"ok": True})
         self.assertEqual(usage, {"prompt_tokens": 120, "completion_tokens": 35, "total_tokens": 155})
@@ -619,7 +636,7 @@ class QATests(unittest.TestCase):
                 "usage": usage,
             })
 
-        with patch.object(qa, "model", provider), patch("harness.qa.providers.httpx.post", side_effect=complete):
+        with patch.object(qa, "model", provider), patch("harness.qa.providers.httpx.Client.post", side_effect=complete):
             response = self.ask([self.a])
         self.assertEqual(response.status_code, 200, response.text)
         run = qa.run(self.admin, response.json()["run_id"])

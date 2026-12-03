@@ -468,7 +468,7 @@ class Step2ATests(unittest.TestCase):
             "recent_messages": [{"role": "user", "content": question}, {"role": "assistant", "content": reply}],
         })
 
-    def test_classifier_gets_clarified_question_without_project_candidates_and_checks_owner(self):
+    def test_exact_project_choice_resumes_without_intake_model_and_checks_conversation_owner(self):
         source = self.source(self.a, "设备归还由甲项目主管验收。")
         self.source(self.b, "设备归还由乙项目仓管验收。")
         self.drain()
@@ -484,10 +484,7 @@ class Step2ATests(unittest.TestCase):
         self.model.calls.clear()
         resumed = self.ask(**followup)
         self.assertEqual(resumed["conversation_id"], result["conversation_id"])
-        self.assertEqual(self.model.calls[0], (
-            "classify_request", {"question": "甲项目", "followup": "clarification",
-                                 "recent_messages": [{"role": "user", "content": "设备归还由谁验收？"}]},
-        ))
+        self.assertNotIn("classify_request", [task for task, _ in self.model.calls])
         self.assertEqual(resumed["status"], "answered")
         self.assertEqual([item["source_id"] for item in resumed["citations"]], [source])
         run = self.qa.run(self.admin, resumed["run_id"])
@@ -510,8 +507,14 @@ class Step2ATests(unittest.TestCase):
             if task == "contextualize_question" and data["question"] == "那流程后来改过吗？":
                 self.assertIn("甲项目的设备归还由谁验收？", [item["question"] for item in data["history"]])
                 return {"action": "continue", "query": "甲项目的设备归还验收流程后来改过吗？"}
+            if task == "interpret" and data["question"] == "甲项目的设备归还验收流程后来改过吗？":
+                return {"intent": "current", "question_parts": ["甲项目的设备归还验收流程后来改过吗"]}
             if task == "contextualize_question" and data["question"] == "乙项目什么时候上线？":
                 return {"action": "continue", "query": "甲项目与乙项目分别什么时候上线？"}
+            if task == "respond" and any(label == "contextualize_question" and payload["question"] == "那流程后来改过吗？"
+                                         for label, payload in self.model.calls):
+                self.assertNotIn("question_parts", data)
+                self.assertEqual(data["question"], "那流程后来改过吗？")
             return original(task, data)
 
         self.model.complete = complete
@@ -522,11 +525,42 @@ class Step2ATests(unittest.TestCase):
         step = next(item for item in followup["processing_steps"] if item["stage"] == "query_contextualization")
         self.assertTrue(step["query_rewritten"])
 
+        self.model.calls.clear()
         question = "乙项目什么时候上线？"
         switched = self.ask(question=question, conversation_id=prior["conversation_id"], evidence_mode="records")
         self.assertEqual(switched["scope"]["project_ids"], [self.b])
         self.assertEqual([item["source_id"] for item in switched["citations"]], [other])
         self.assertEqual(self.qa.run(self.admin, switched["run_id"])["retrieval"][0]["query"], question)
+
+    def test_clarified_alias_accepts_chinese_spacing_and_fullwidth_text(self):
+        source = self.source(self.a, "甲项目设备归还由主管验收。")
+        self.source(self.b, "乙项目设备归还由仓管验收。")
+        mixed = self.client.post("/api/v1/containers", headers=self.headers, json={
+            "kind": "meeting", "filename": "校准会.json", "project_ids": [self.a, self.b],
+            "aliases": {self.a: ["K21专项"], self.b: ["K22专项"]},
+            "content": json.dumps({"minutes": [{"id": "m1", "text": "例行设备维护需留痕。"}]}),
+        })
+        self.assertEqual(mixed.status_code, 202)
+        self.drain()
+        prior = self.ask(question="设备归还由谁验收？", evidence_mode="records")
+        self.assertEqual(prior["status"], "clarify")
+        self.model.calls.clear()
+        complete = self.model.complete
+
+        def uncertain_intake(task, data):
+            if task == "classify_request":
+                raise AssertionError("intake model cannot decide an exact project selection")
+            return complete(task, data)
+
+        with patch.object(self.model, "complete", side_effect=uncertain_intake):
+            result = self.ask(question="Ｋ２１ 专项。", conversation_id=prior["conversation_id"], evidence_mode="records")
+        run = self.qa.run(self.admin, result["run_id"])
+        self.assertEqual(result["status"], "answered")
+        self.assertEqual(result["scope"]["project_ids"], [self.a])
+        self.assertIn(source, {item["source_id"] for item in result["citations"]})
+        self.assertEqual(run["continued_from_run_id"], prior["run_id"])
+        self.assertEqual(run["work_reason"], "work_followup")
+        self.assertNotIn("contextualize_question", [task for task, _ in self.model.calls])
 
     def test_clarified_project_keeps_requested_time_and_cancellation_ends_pending(self):
         self.source(self.a, "设备归还由甲项目主管验收。")
@@ -539,7 +573,8 @@ class Step2ATests(unittest.TestCase):
         self.assertEqual(self.qa.run(self.admin, prior["run_id"])["pending_project_question"], question)
         selection = {"question": "甲项目。", "conversation_id": prior["conversation_id"], "evidence_mode": "records"}
         with patch.object(self.model, "complete", side_effect=ModelRequestError("classify_request", "timeout", 1)):
-            failed = self.client.post("/api/v1/qa/ask", headers=self.headers, json=selection)
+            failed = self.client.post("/api/v1/qa/ask", headers=self.headers,
+                                      json={**selection, "question": "我想看甲项目那个流程。"})
         self.assertEqual(failed.status_code, 503)
         resumed = self.ask(**selection)
         self.assertEqual(resumed["knowledge_at"], time_at)

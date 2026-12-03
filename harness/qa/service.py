@@ -7,7 +7,7 @@ from collections import Counter
 from datetime import datetime, timedelta, timezone
 from time import perf_counter, time
 from typing import Annotated, Literal, TypedDict
-from unicodedata import category
+from unicodedata import category, normalize
 from uuid import uuid4
 
 from pydantic import AwareDatetime, BaseModel, BeforeValidator, Field, ValidationError, field_validator
@@ -84,6 +84,21 @@ def _query_key(query):
     while end and (query[end - 1].isspace() or category(query[end - 1]).startswith("P")):
         end -= 1
     return query[:end].lstrip()
+
+
+def _project_selection_key(text):
+    key = _query_key(" ".join(normalize("NFKC", text).casefold().split()))
+    return re.sub(r"(?<=[\u3400-\u9fff]) (?=\w)|(?<=\w) (?=[\u3400-\u9fff])", "", key)
+
+
+def _exact_project_selection(question, catalog):
+    key = _project_selection_key(question)
+    if not key:
+        return None
+    matches = [item for item in catalog if any(
+        _project_selection_key(name) == key for name in [item["name"], *item["aliases"]]
+    )]
+    return matches[0] if len(matches) == 1 else None
 
 
 def _warn_validation(stage, schema, error):
@@ -264,6 +279,7 @@ class Turn(TypedDict, total=False):
     actor: dict
     mode: str
     question: str
+    latest_question: str
     catalog: list
     selected: list
     projects: list
@@ -513,7 +529,9 @@ class AnswerService:
                 recent_messages.append({"role": role, "content": content})
         return followup, recent_messages, pending
 
-    def _classify_request(self, state, followup, recent_messages):
+    def _classify_request(self, state, followup, recent_messages, *, pending=None):
+        if pending and self._is_pending_project_selection(state, pending):
+            return {"request_type": "work", "work_reason": "work_followup"}
         task = "classify_request"
         try:
             decision = RequestClassification.model_validate(self._complete(state, task, {
@@ -542,6 +560,19 @@ class AnswerService:
         if decision.action == "clarify":
             result["scope_issue"] = {"reason": "work_scope_unresolved", "candidate_project_ids": []}
         return result
+
+    def _is_pending_project_selection(self, state, pending):
+        try:
+            scope = self._fix_work_scope(state)
+        except StoreError as error:
+            if error.status != 404:
+                raise
+            return False
+        with measure("auth"), self.store.database.connect() as connection:
+            catalog = self._scope_catalog(connection, {**state, **scope})
+        project = _exact_project_selection(state["question"], catalog)
+        candidates = pending["candidate_project_ids"]
+        return bool(project and (not candidates or project["id"] in candidates))
 
     def _route(self, state):
         if state["search_first"]:
@@ -750,14 +781,9 @@ class AnswerService:
             catalog = self._scope_catalog(connection, state)
 
         candidates = [project for project in pending["candidate_project_ids"] if project in projects] if pending else []
-        if pending:
-            key = _query_key(question.casefold())
-            exact = [item for item in catalog if any(_query_key(name.casefold()) == key
-                                                    for name in [item["name"], *item["aliases"]])]
-            if key and len(exact) == 1:
-                project = exact[0]
-                resolved = f"关于{project['name']}，{pending['question']}"
-                return self._resume_project_question(state, pending, project["id"], resolved)
+        if pending and (project := _exact_project_selection(question, catalog)):
+            resolved = f"关于{project['name']}，{pending['question']}"
+            return self._resume_project_question(state, pending, project["id"], resolved)
 
         task = "contextualize_question"
         payload = {
@@ -786,7 +812,7 @@ class AnswerService:
             if pending and named == {decision.project_id}:
                 return self._resume_project_question(state, pending, decision.project_id, query)
             if not pending and (not named or named == self._named_projects(query, catalog)):
-                return {"question": query, "query": query}
+                return {"question": query, "query": query, "latest_question": question}
             if not pending and named:
                 return {}
         return {"projects": [], "scope_issue": {"reason": "scope_unresolved", "candidate_project_ids": candidates}}
@@ -1144,8 +1170,9 @@ class AnswerService:
         history_refs = [item for turn in history for item in turn["context_refs"]]
         refs = evidence + state.get("clarification_refs", []) + history_refs
 
+        question = state.get("latest_question", state["question"])
         payload = {
-            "question": state["question"], "history": self._model_history(history),
+            "question": question, "history": self._model_history(history),
             "projects": [({"name": item["name"]} if issue else item)
                          for item in state["catalog"] if item["id"] in state["projects"]],
             "server_time": iso_time(state["now"]), "knowledge_at": iso_time(state["snapshot"][1]),
@@ -1179,8 +1206,8 @@ class AnswerService:
                         payload["supplemental_search_used"] = True
                 if state.get("time_focus"):
                     payload["time_focus"] = state["time_focus"]
-                if state.get("question_parts"):
-                    payload["question_parts"] = state["question_parts"]
+                if question_parts := self._question_spans(question, state.get("question_parts", [])):
+                    payload["question_parts"] = question_parts
                 if state.get("include_timeline"):
                     payload["include_timeline"] = True
         task = "direct" if mode == "direct" else "respond"
@@ -1321,6 +1348,7 @@ class AnswerService:
         evidence = {row["id"]: row for row in state["evidence"]}
         records_only = state.get("evidence_mode") == "records"
         include_timeline = state.get("include_timeline", False)
+        latest_question = state.get("latest_question", state["question"])
         applicability = {chunk: set(row["applicable_project_ids"]) for chunk, row in evidence.items()}
         part_projects = [set().union(*(applicability[chunk] for chunk in part.citation_ids))
                          for part in draft.answer_parts]
@@ -1333,11 +1361,13 @@ class AnswerService:
                 raise StoreError(404, "not_found")
         try:
             result = CitationReview.model_validate(self._complete(state, "review_answer_citations", {
-                "question": state["question"], "intent": state["intent"], "status": draft.status,
+                "question": latest_question, "intent": state["intent"], "status": draft.status,
                 "knowledge_at_cst": _cst_time(state["snapshot"][1]),
                 "parts": [part.model_dump(exclude={"time_quote"}) for part in draft.answer_parts],
                 "evidence": self._response_evidence(state, evidence.values()),
-                **({"question_parts": state["question_parts"]} if state.get("question_parts") else {}),
+                **({"question_parts": spans} if (spans := self._question_spans(
+                    latest_question, state.get("question_parts", []),
+                )) else {}),
                 **({"records_only": True} if records_only else {}),
                 **({"include_timeline": True} if include_timeline else {}),
             }))
@@ -1388,7 +1418,7 @@ class AnswerService:
                               for project in projects}
         if remaining and remaining_projects == set().union(*part_projects):
             parts = remaining
-        question = " ".join(state["question"].split())
+        question = " ".join(latest_question.split())
         if records_only and result.additions:
             parts = self._add_reviewed_facts(parts, result.additions, question, applicability, state["projects"])
         verified = draft.with_parts(parts)
@@ -1534,7 +1564,8 @@ class AnswerService:
             followup, recent_messages, pending = self._conversation_intake(actor, conversation_id)
             state["intake_message_count"] = len(recent_messages)
             classify_step = self._processing_step(
-                "request_classification", lambda turn: self._classify_request(turn, followup, recent_messages),
+                "request_classification",
+                lambda turn: self._classify_request(turn, followup, recent_messages, pending=pending),
             )
             state.update(classify_step(state))
             if state.get("request_type") == "work":
