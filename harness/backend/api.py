@@ -197,6 +197,7 @@ def create_app(data_dir: Path, *, rate_limit=60, qa_model=None, embedder=None, k
     from harness.ingestion.service import MixedIngestion
     from harness.qa.providers import AnswerOutputError, ChatModel, LocalBGE, RunFailure, configured_model
     from harness.qa.service import AnswerService
+    from .feishu_minutes import FeishuMeetingImport
 
     store = BackendStore(Path(data_dir))
     qa = AnswerService(store, qa_model if qa_model is not None else configured_model(),
@@ -210,7 +211,8 @@ def create_app(data_dir: Path, *, rate_limit=60, qa_model=None, embedder=None, k
     group_answers = GroupAnswers(mixed, qa, inbox)
     matters = MatterService(store, qa.model, inbox=inbox)
     setup = feishu_setup or configured_feishu_setup()
-    teams = TeamService(store, setup)
+    meetings = FeishuMeetingImport(store, mixed, setup)
+    teams = TeamService(store, setup, meetings)
 
     async def run_feishu_task(task, interval):
         while True:
@@ -230,6 +232,7 @@ def create_app(data_dir: Path, *, rate_limit=60, qa_model=None, embedder=None, k
         feishu_tasks = [
             asyncio.create_task(run_feishu_task(setup.refresh_groups, 15)),
             asyncio.create_task(run_feishu_task(teams.process_project_request, 0.5)),
+            asyncio.create_task(run_feishu_task(meetings.process_next, 1)),
         ] if setup else []
         try:
             yield
@@ -248,6 +251,7 @@ def create_app(data_dir: Path, *, rate_limit=60, qa_model=None, embedder=None, k
     app.state.mixed = mixed
     app.state.matters = matters
     app.state.group_answers = group_answers
+    app.state.feishu_minutes = meetings
     api = APIRouter(prefix="/api/v1")
 
     @app.middleware("http")

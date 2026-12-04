@@ -81,4 +81,84 @@ CREATE TABLE IF NOT EXISTS team_feishu_identities (
     UNIQUE (app_id, tenant_id, open_id, team_id),
     FOREIGN KEY (team_id, user_id) REFERENCES team_members(team_id, user_id) ON DELETE CASCADE
 );
+CREATE TABLE IF NOT EXISTS feishu_meeting_imports (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES team_projects(project_id),
+    source_id TEXT NOT NULL,
+    url TEXT NOT NULL,
+    minute_token TEXT NOT NULL,
+    actor_id TEXT NOT NULL REFERENCES users(id),
+    container_id TEXT UNIQUE REFERENCES containers(id),
+    recorded_at REAL,
+    active INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1)),
+    status TEXT NOT NULL DEFAULT 'queued' CHECK (status IN ('queued', 'running', 'imported', 'failed')),
+    available_at REAL NOT NULL,
+    lease_token TEXT,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    error TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS active_feishu_meeting_import ON feishu_meeting_imports(project_id, minute_token)
+    WHERE active = 1;
+CREATE INDEX IF NOT EXISTS feishu_meeting_queue ON feishu_meeting_imports(active, status, available_at);
+CREATE VIEW IF NOT EXISTS team_feishu_meeting_bindings AS
+    SELECT p.team_id, p.project_id, json_extract(source.value, '$.externalRefId') AS meeting_no
+    FROM team_projects p JOIN json_each(p.data_sources) source
+    WHERE p.archived_at IS NULL AND json_extract(source.value, '$.kind') = 'meeting'
+        AND json_extract(source.value, '$.provider') = 'feishu_meeting';
+CREATE TABLE IF NOT EXISTS feishu_live_meetings (
+    id TEXT PRIMARY KEY,
+    app_id TEXT NOT NULL,
+    tenant_id TEXT NOT NULL,
+    meeting_id TEXT NOT NULL,
+    meeting_no TEXT NOT NULL,
+    team_id TEXT NOT NULL REFERENCES teams(id),
+    actor_id TEXT NOT NULL REFERENCES users(id),
+    inviter_open_id TEXT NOT NULL,
+    project_id TEXT REFERENCES team_projects(project_id),
+    title TEXT NOT NULL,
+    call_id TEXT,
+    invited_at REAL NOT NULL,
+    ended_at REAL,
+    available_at REAL NOT NULL,
+    lease_until REAL,
+    lease_token TEXT,
+    status TEXT NOT NULL CHECK (status IN ('queued','joining','joined','ending','summarizing','archived','private','failed')),
+    attempts INTEGER NOT NULL DEFAULT 0,
+    summary TEXT,
+    error TEXT,
+    container_id TEXT UNIQUE REFERENCES containers(id),
+    UNIQUE (app_id, tenant_id, meeting_id)
+);
+CREATE INDEX IF NOT EXISTS feishu_live_meetings_queue ON feishu_live_meetings(app_id, tenant_id, team_id, status, available_at);
+CREATE TABLE IF NOT EXISTS feishu_live_captions (
+    session_id TEXT NOT NULL REFERENCES feishu_live_meetings(id),
+    sentence_id TEXT NOT NULL,
+    updated_ms INTEGER NOT NULL,
+    started_ms INTEGER NOT NULL,
+    speaker TEXT NOT NULL,
+    text TEXT NOT NULL,
+    PRIMARY KEY (session_id, sentence_id)
+);
+CREATE TABLE IF NOT EXISTS feishu_live_polls (
+    session_id TEXT PRIMARY KEY REFERENCES feishu_live_meetings(id),
+    cursor TEXT,
+    successful INTEGER NOT NULL DEFAULT 0,
+    errors INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS feishu_live_auto_joins (
+    session_id TEXT PRIMARY KEY REFERENCES feishu_live_meetings(id)
+);
+CREATE TABLE IF NOT EXISTS feishu_live_polled_events (
+    session_id TEXT NOT NULL REFERENCES feishu_live_meetings(id),
+    event_id TEXT NOT NULL,
+    PRIMARY KEY (session_id, event_id)
+);
+CREATE VIEW IF NOT EXISTS feishu_meeting_archives AS
+    SELECT f.container_id, f.project_id, f.url, f.recorded_at, 'minutes' AS provider, f.active
+    FROM feishu_meeting_imports f WHERE f.container_id IS NOT NULL
+    UNION ALL
+    SELECT m.container_id, m.project_id, NULL, m.invited_at, 'live' AS provider,
+        EXISTS (SELECT 1 FROM team_feishu_meeting_bindings b WHERE b.team_id = m.team_id
+                   AND b.project_id = m.project_id AND b.meeting_no = m.meeting_no)
+    FROM feishu_live_meetings m WHERE m.container_id IS NOT NULL;
 """

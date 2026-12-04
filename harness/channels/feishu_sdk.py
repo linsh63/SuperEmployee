@@ -1,11 +1,14 @@
 """Official SDK transport for Feishu IM and its authenticated event stream."""
 
+from email.utils import parsedate_to_datetime
 from io import BytesIO
 import json
 import logging
 import signal
+from time import monotonic, time
 
 from .base import WireRequest
+from .feishu_meetings import MEETING_EVENTS
 
 
 logger = logging.getLogger(__name__)
@@ -45,19 +48,52 @@ class FeishuSDK:
         self.lark = lark
         self.app_id, self.secret = app_id, secret
         self.client = lark.Client.builder().app_id(app_id).app_secret(secret).timeout(10).build()
+        self._meeting_clock_sample = None
+        self._meeting_clock_refresh = 0
         if proxy:
             _use_websocket_proxy(proxy)
 
-    def __call__(self, wire: WireRequest):
+    def _request(self, wire: WireRequest, *, headers=None):
         lark = self.lark
         request = (lark.BaseRequest.builder().http_method(lark.HttpMethod[wire.method])
                    .uri(wire.path).token_types({lark.AccessTokenType.TENANT})
-                   .queries(list(wire.query.items())).body(wire.body).build())
+                   .queries(list(wire.query.items())).headers(headers or {}).body(wire.body).build())
         try:
-            return json.loads(self.client.request(request).raw.content)
+            return self.client.request(request).raw
         except Exception as error:
             logger.warning("feishu_api_unavailable type=%s", type(error).__name__)
             raise OSError("Feishu API unavailable") from None
+
+    def __call__(self, wire: WireRequest):
+        try:
+            return json.loads(self._request(wire).content)
+        except (ValueError, TypeError):
+            logger.warning("feishu_api_invalid_response")
+            raise OSError("Feishu API unavailable") from None
+
+    def sync_meeting_clock(self):
+        started = monotonic()
+        if started < self._meeting_clock_refresh:
+            return
+        self._meeting_clock_refresh = started + 60
+        request = WireRequest(provider="feishu", method="GET", path="/open-apis/bot/v3/info")
+        try:
+            raw = self._request(request, headers={"Cache-Control": "no-cache"})
+            sent = (started + monotonic()) / 2
+            headers = {key.lower(): value for key, value in raw.headers.items()}
+            date = parsedate_to_datetime(headers["date"])
+            if date.tzinfo is None or raw.status_code != 200 or json.loads(raw.content).get("code") != 0:
+                raise ValueError("unusable Feishu clock sample")
+            self._meeting_clock_sample = (date.timestamp(), sent)
+        except (OSError, AttributeError, ValueError, TypeError, KeyError, OverflowError):
+            logger.warning("feishu_meeting_clock_unavailable")
+            return
+        self._meeting_clock_refresh = started + 600
+        logger.info("feishu_meeting_clock_synced offset_seconds=%s", round(self.meeting_time() - time()))
+
+    def meeting_time(self):
+        sample = self._meeting_clock_sample
+        return sample[0] + monotonic() - sample[1] if sample else time()
 
     def download(self, message_id, file_key):
         from harness.backend.feishu import MAX_FILE_BYTES
@@ -92,7 +128,7 @@ class FeishuSDK:
             raise OSError("Feishu attachment upload rejected")
         return response.data.file_key
 
-    def listen(self, accept, *, member_events=False):
+    def listen(self, accept, *, member_events=False, meeting_events=False):
         lark = self.lark
         sdk_logger = logging.getLogger("Lark")
         redact = SDKLogFilter(lambda: signal.alarm(0))
@@ -103,6 +139,11 @@ class FeishuSDK:
         builder = lark.EventDispatcherHandler.builder("", "").register_p2_im_message_receive_v1(dispatch)
         if member_events:
             builder.register_p2_im_chat_member_user_added_v1(dispatch)
+        if meeting_events:
+            # The official push fixtures use nested actor IDs and sometimes put the meeting
+            # on the activity envelope. Preserve that payload instead of coercing typed fields.
+            for event_type in MEETING_EVENTS:
+                builder.register_p2_customized_event(event_type, dispatch)
         dispatcher = builder.build()
         ws = lark.ws.Client(self.app_id, self.secret, event_handler=dispatcher, log_level=lark.LogLevel.INFO)
         ws.on_reconnecting = lambda: logger.info("Feishu connection interrupted, reconnecting")

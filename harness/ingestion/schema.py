@@ -128,6 +128,8 @@ CONTAINER_READER_ACCESS = """NOT EXISTS (
         SELECT 1 FROM group_audiences AS r JOIN json_each(r.members) AS member
         WHERE r.container_id = f.room_id AND r.complete = 1 AND member.value = a.user_id
     )
+) AND NOT EXISTS (
+    SELECT 1 FROM feishu_meeting_archives AS f WHERE f.container_id = a.container_id AND f.active = 0
 )"""
 
 # The caller's SQL must use s as the alias of sources. Ordinary sources keep

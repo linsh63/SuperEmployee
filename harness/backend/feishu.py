@@ -35,6 +35,7 @@ FILE_TRANSFER = re.compile(
     r"分享|给我|下载|提供|要(?:一份|原件)|\b(?:send|share|forward|download|attach)\b",
     re.IGNORECASE,
 )
+MEETING_REQUEST = re.compile(r"加入会议\s+(.+)")
 
 
 class FileIntent(BaseModel):
@@ -45,7 +46,7 @@ class FileIntent(BaseModel):
 
 
 class FeishuWorker:
-    def __init__(self, *, app, adapter, operator_id, members, bot_open_id, resources):
+    def __init__(self, *, app, adapter, operator_id, members, bot_open_id, resources, meetings=None):
         self.store = app.state.store
         self.qa = app.state.qa
         self.mixed = app.state.mixed
@@ -55,6 +56,7 @@ class FeishuWorker:
         self.members = members
         self.bot_open_id = bot_open_id
         self.resources = resources
+        self.meetings = meetings
 
     def bind_room(self, chat_id, name, project_ids):
         projects = sorted(set(project_ids))
@@ -315,12 +317,21 @@ class FeishuWorker:
             raise StoreError(409, "group_audience_not_confirmed")
         if event.file:
             self._import_file(job, event, actor, primary, members)
+        elif self.meetings and (command := MEETING_REQUEST.fullmatch(job["question"] or "")):
+            self._request_meeting(job, command[1], primary)
         elif not job["question"]:
             self.group.post_message(actor, job["room_id"], event.message_id, event.text, job["id"],
                                     occurred_at=event.occurred_at.timestamp() if event.occurred_at else None,
                                     source_operator_id=self.operator_id if additional else None)
         else:
             self._answer(job, actor, members, complete, primary)
+
+    def _request_meeting(self, job, value, project_id):
+        if not project_id:
+            raise StoreError(403, "meeting_project_unverified")
+        self.meetings.queue_number(job["actor_id"], value, request_id=job["id"], project_id=project_id)
+        with self.store.database.connect(write=True) as conn:
+            self._delivery(conn, job["id"], None, text="已收到入会请求。请主持人开启 AI 总结。")
 
     def _primary_project(self, conn, room_id, chat_id):
         room = conn.execute("""

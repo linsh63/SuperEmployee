@@ -6,17 +6,20 @@ import logging
 import os
 from pathlib import Path
 from threading import Event, Thread
+from time import sleep
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from harness.backend import create_app
 from harness.backend.__main__ import BackgroundWorker
 from harness.backend.feishu import FeishuWorker
+from harness.backend.feishu_live_meetings import FeishuLiveMeetings
 from harness.backend.store import StoreError
 from harness.qa.providers import configured_model
 
 from .base import ChannelInputError, Identifier
 from .feishu import FeishuAdapter
+from .feishu_meetings import ACTIVITY, MEETING_EVENTS
 from .feishu_sdk import FeishuSDK
 
 
@@ -52,6 +55,48 @@ def _identity(store, config):
     return ids[config.operator_email], {open_id: ids[email] for open_id, email in config.members.items()}
 
 
+def _meeting_worker(app, team_id, app_id, config, sdk, *, auto_join_bound_meetings=False):
+    if not team_id:
+        return None
+    with app.state.store.database.connect() as conn:
+        if not conn.execute("""
+            SELECT 1 FROM team_feishu_identities i JOIN team_members m
+                ON m.team_id = i.team_id AND m.user_id = i.user_id
+            WHERE i.team_id = ? AND i.app_id = ? AND i.tenant_id = ? AND m.role IN ('owner', 'admin')
+        """, (team_id, app_id, config.tenant_key)).fetchone():
+            raise StoreError(403, "meeting_team_requires_verified_admin")
+    return FeishuLiveMeetings(app.state.store, app.state.mixed, app.state.qa.model, team_id=team_id,
+                              app_id=app_id, tenant_id=config.tenant_key,
+                              bot_open_id=config.bot_open_id, transport=sdk, clock=sdk.meeting_time,
+                              auto_join_bound_meetings=auto_join_bound_meetings)
+
+
+def _attend_meeting(app, meetings, operator, number):
+    key = meetings.queue_number(operator, number)
+    logger.info("feishu_meeting_queued session=%s", key)
+    store = app.state.store
+    while True:
+        worked = meetings.process_next(session_id=key)
+        with store.database.connect() as conn:
+            row = conn.execute("SELECT status, error, container_id FROM feishu_live_meetings WHERE id = ?",
+                               (key,)).fetchone()
+        if row["status"] == "failed":
+            raise StoreError(502, row["error"])
+        if row["status"] in ("archived", "private"):
+            if row["container_id"]:
+                while app.state.mixed.process_next():
+                    pass
+                while store.process_next():
+                    pass
+                while app.state.qa.retriever.index_next():
+                    pass
+            logger.info("feishu_meeting_finished status=%s container_id=%s error=%s",
+                        row["status"], row["container_id"], row["error"])
+            return
+        if not worked:
+            sleep(0.5)
+
+
 def main():
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("--data-dir", type=Path, required=True, help="existing isolated demo workspace")
@@ -60,9 +105,17 @@ def main():
     parser.add_argument("--verify-only", action="store_true", help="bind and verify the group roster, then exit")
     parser.add_argument("--sync-member", nargs=2, metavar=("CHAT_ID", "OPEN_ID"),
                         help="recover one missed join from the official roster, then exit")
+    parser.add_argument("--meeting-team-id", help="accept invited Feishu meetings for this Team on the existing connection")
+    parser.add_argument("--auto-join-bound-meetings", action="store_true",
+                        help="join explicitly bound project meetings after an enterprise meeting-start event")
+    parser.add_argument("--join-meeting", help="join this approved meeting number or link and poll until capture ends")
     args = parser.parse_args()
     if args.verify_only and args.sync_member:
         parser.error("choose either --verify-only or --sync-member")
+    if args.join_meeting and (not args.meeting_team_id or args.verify_only or args.sync_member):
+        parser.error("--join-meeting requires --meeting-team-id and a continuous-run configuration")
+    if args.auto_join_bound_meetings and (not args.meeting_team_id or args.verify_only or args.sync_member or args.join_meeting):
+        parser.error("--auto-join-bound-meetings requires --meeting-team-id in listener mode")
     if not (args.data_dir / "harness.sqlite3").is_file():
         parser.error("initialize the demo workspace first")
     try:
@@ -86,8 +139,19 @@ def main():
                             verify_ingress=lambda _body, _headers: True)
     try:
         operator, members = _identity(app.state.store, config)
+        meetings = _meeting_worker(app, args.meeting_team_id, app_id, config, sdk,
+                                   auto_join_bound_meetings=args.auto_join_bound_meetings)
+        if args.join_meeting:
+            try:
+                sdk.sync_meeting_clock()
+                _attend_meeting(app, meetings, operator, args.join_meeting)
+            except KeyboardInterrupt:
+                logger.info("feishu_meeting_poll_stopped; rerun this command to resume an active capture")
+            finally:
+                model.close()
+            return
         worker = FeishuWorker(app=app, adapter=adapter, operator_id=operator, members=members,
-                              bot_open_id=config.bot_open_id, resources=sdk)
+                              bot_open_id=config.bot_open_id, resources=sdk, meetings=meetings)
         rooms = {}
         with app.state.store.database.connect() as conn:
             archived_projects = {row[0] for row in conn.execute(
@@ -138,20 +202,45 @@ def main():
 
     def receive(payload):
         try:
+            kind = (payload.get("header") or {}).get("event_type")
+            if meetings and kind in MEETING_EVENTS:
+                if kind != ACTIVITY:
+                    logger.info("feishu_meeting_event_received kind=%s", kind)
+                accepted = meetings.accept(payload)
+                if kind != ACTIVITY:
+                    logger.info("feishu_meeting_event kind=%s accepted=%s", kind, accepted)
+                return
             for event in adapter.parse_inbound(json.dumps(payload, ensure_ascii=False).encode()):
                 if worker.accept(event):
                     logger.info("feishu_event_queued kind=%s", "attachment" if event.file else event.kind)
         except ChannelInputError:
             logger.warning("invalid_feishu_callback")
 
-    processor = Thread(target=work, name="feishu-worker", daemon=True)
-    processor.start()
+    def work_meetings():
+        while not stop.is_set():
+            try:
+                sdk.sync_meeting_clock()
+                if meetings.process_next():
+                    continue
+            except Exception as error:
+                logger.error("feishu_meeting_worker_cycle_failed type=%s", type(error).__name__)
+            stop.wait(0.5)
+
+    processors = [Thread(target=work, name="feishu-worker", daemon=True)]
+    if meetings:
+        sdk.sync_meeting_clock()
+        processors.append(Thread(target=work_meetings, name="feishu-meeting-worker", daemon=True))
+    for processor in processors:
+        processor.start()
     try:
-        sdk.listen(receive, member_events=True)
+        if meetings:
+            logger.info("feishu_meeting_listener_enabled auto_join_bound=%s", args.auto_join_bound_meetings)
+        sdk.listen(receive, member_events=True, meeting_events=meetings is not None)
     finally:
         stop.set()
-        processor.join(timeout=2)
-        if not processor.is_alive():
+        for processor in processors:
+            processor.join(timeout=2)
+        if not any(processor.is_alive() for processor in processors):
             model.close()
 
 

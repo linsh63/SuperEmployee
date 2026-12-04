@@ -10,7 +10,7 @@ from time import perf_counter, time
 from harness.backend.store import SHARED_PROJECT, StoreError, filename, identifier
 
 from .classifier import (
-    CANCELLATION, CHANGE_KINDS, DECISION, PROPOSAL, SCHEDULE_CHANGE, _rule_change, classify,
+    CANCELLATION, CHANGE_KINDS, DECISION, PROPOSAL, SCHEDULE_CHANGE, Segment, _rule_change, classify,
     explicit_projects, project_names, split_units, structured_records,
 )
 from .schema import CONTAINER_READER_ACCESS
@@ -317,11 +317,19 @@ class MixedIngestion:
         try:
             with self.store.database.connect() as connection:
                 _, projects = self._projects(connection, job)
+                bound_project = connection.execute("""
+                    SELECT project_id FROM feishu_meeting_archives WHERE container_id = ? AND active = 1
+                """, (job["id"],)).fetchone() if job["kind"] == "meeting" else None
             raw = self.store.blobs.path(job["digest"]).read_bytes().decode("utf-8")
             units = split_units(raw, structured=PurePosixPath(job["name"]).suffix.lower() == ".json", kind=job["kind"])
-            workers = CHAT_WORKERS if job["kind"] == "chat" and job["attempts"] == 1 else 1
-            segments, _ = classify(units, projects, self.model, before_call=before_call, workers=workers,
-                                   review_scope=job["kind"] == "document", review_relations=job["kind"] != "chat")
+            if bound_project and [project["id"] for project in projects] == [bound_project["project_id"]]:
+                # A verified Team binding fixes the source scope. Index the utterance intact as evidence.
+                segments = [Segment(unit.text, unit.origin, "fact", (bound_project["project_id"],), "source_binding")
+                            for unit in units]
+            else:
+                workers = CHAT_WORKERS if job["kind"] == "chat" and job["attempts"] == 1 else 1
+                segments, _ = classify(units, projects, self.model, before_call=before_call, workers=workers,
+                                       review_scope=job["kind"] == "document", review_relations=job["kind"] != "chat")
             digests = [self.store.blobs.put(item.text.encode("utf-8"))
                        if item.kind == "fact" or item.kind in CHANGE_KINDS else None
                        for item in segments]

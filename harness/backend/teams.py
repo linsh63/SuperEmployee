@@ -7,6 +7,9 @@ import logging
 from secrets import token_urlsafe
 from time import time
 
+from harness.channels.feishu_meetings import meeting_number
+
+from .feishu_minutes import meeting_link
 from .store import StoreError, identifier
 
 
@@ -96,9 +99,10 @@ def grant_feishu_member(conn, project, room, user_id, open_id):
 
 
 class TeamService:
-    def __init__(self, store, feishu_setup=None):
+    def __init__(self, store, feishu_setup=None, feishu_minutes=None):
         self.store = store
         self.feishu_setup = feishu_setup
+        self.feishu_minutes = feishu_minutes
 
     def _feishu_identity(self, conn, team_id, actor):
         setup = self.feishu_setup
@@ -365,10 +369,38 @@ class TeamService:
             raise StoreError(409, "group_already_bound")
 
     @staticmethod
-    def _sources(conn, team_id, main_group, sources):
+    def _sources(conn, team_id, project_id, main_group, sources):
         if len({source.id for source in sources}) != len(sources):
             raise StoreError(422, "duplicate_data_source")
+        entries = []
+        minutes = set()
+        meeting_numbers = set()
         for source in sources:
+            entry = source.model_dump(exclude_none=True)
+            if source.kind == "meeting" and source.provider in {"feishu_meeting", "feishu_minutes"}:
+                number = meeting_number(source.externalRefId or source.name)
+                if number:
+                    if number in meeting_numbers:
+                        continue
+                    if conn.execute("""
+                        SELECT 1 FROM team_feishu_meeting_bindings
+                        WHERE team_id = ? AND meeting_no = ? AND project_id != ?
+                    """, (team_id, number, project_id)).fetchone():
+                        raise StoreError(409, "feishu_meeting_already_bound")
+                    meeting_numbers.add(number)
+                    entries.append({**entry, "provider": "feishu_meeting", "providerLabel": "飞书会议",
+                                    "name": entry["name"] if source.externalRefId else "飞书会议", "externalRefId": number})
+                    continue
+                if source.provider == "feishu_meeting":
+                    raise StoreError(422, "invalid_feishu_meeting_number")
+            if link := meeting_link(entry):
+                if link.token in minutes:
+                    continue
+                minutes.add(link.token)
+                entry["externalRefId"] = link.url
+                if "://" in entry["name"]:
+                    entry["name"] = "飞书妙记"
+            entries.append(entry)
             if source.kind != "group_chat":
                 continue
             match = conn.execute("SELECT platform FROM team_groups WHERE team_id = ? AND id = ?",
@@ -379,7 +411,36 @@ class TeamService:
                 SELECT 1 FROM team_projects WHERE main_group_id = ? AND archived_at IS NULL
             """, (source.externalRefId,)).fetchone():
                 raise StoreError(422, "feishu_source_requires_separate_group")
-        return json.dumps([source.model_dump(exclude_none=True) for source in sources], ensure_ascii=False)
+        return json.dumps(entries, ensure_ascii=False)
+
+    def live_meetings(self, actor, team_id):
+        with self.store.database.connect() as conn:
+            if not team_role(conn, team_id, actor["id"]):
+                raise StoreError(404, "not_found")
+            roles = self.store._project_roles(conn, actor)
+            return [dict(row) for row in conn.execute("""
+                SELECT m.meeting_id, m.title, m.status, m.error, m.summary, m.project_id, m.container_id
+                FROM feishu_live_meetings m JOIN team_feishu_identities i
+                  ON i.team_id = m.team_id AND i.user_id = m.actor_id AND i.app_id = m.app_id
+                  AND i.tenant_id = m.tenant_id AND i.open_id = m.inviter_open_id
+                LEFT JOIN feishu_meeting_archives a ON a.container_id = m.container_id
+                WHERE m.team_id = ? AND m.actor_id = ? AND (m.container_id IS NULL OR
+                    (a.active = 1 AND m.project_id IN (SELECT value FROM json_each(?))))
+                ORDER BY m.invited_at DESC, m.id LIMIT 50
+            """, (team_id, actor["id"], json.dumps(list(roles))))]
+
+    def meeting_import(self, actor, team_id, project_id, source_id):
+        with self.store.database.connect() as conn:
+            _manage(conn, team_id, actor)
+            row = conn.execute("""
+                SELECT f.status, f.container_id, f.error FROM feishu_meeting_imports f
+                JOIN team_projects p ON p.project_id = f.project_id
+                WHERE p.team_id = ? AND p.project_id = ? AND p.archived_at IS NULL
+                  AND f.source_id = ? AND f.active = 1 AND f.actor_id = ?
+            """, (team_id, project_id, source_id, actor["id"])).fetchone()
+            if row is None:
+                raise StoreError(404, "not_found")
+            return dict(row)
 
     def create_project(self, actor, team_id, body, *, request=None):
         key = identifier()
@@ -395,12 +456,14 @@ class TeamService:
                 raise StoreError(409, "feishu_creation_lease_lost")
             self._add_groups(conn, team_id, body.new_external_groups)
             self._dedicated_group(conn, team_id, group, key)
-            sources = self._sources(conn, team_id, group, body.data_sources)
+            sources = self._sources(conn, team_id, key, group, body.data_sources)
             conn.execute("INSERT INTO projects VALUES (?, ?)", (key, _name(body.name)))
             conn.execute("""
                 INSERT INTO team_projects(project_id, team_id, main_group_id, description, data_sources, created_at)
                 VALUES (?, ?, ?, ?, ?, ?)
             """, (key, team_id, group, body.description or "", sources, time()))
+            if self.feishu_minutes:
+                self.feishu_minutes.sync_bindings(conn, team_id, key, actor, json.loads(sources))
             if group in verified:
                 _grant(conn, actor["id"], key, "member")
             if request:
@@ -444,10 +507,12 @@ class TeamService:
                 """, (source_request["id"], source_request["lease_token"])).fetchone():
                     raise StoreError(409, "feishu_creation_lease_lost")
                 self._add_groups(conn, team_id, body.new_external_groups)
-                data = self._sources(conn, team_id, row["main_group_id"], body.data_sources)
+                data = self._sources(conn, team_id, project_id, row["main_group_id"], body.data_sources)
                 if source_request:
                     existing = json.loads(row["data_sources"])
                     def source_key(source):
+                        if link := meeting_link(source):
+                            return (source["kind"], source["provider"], link.token)
                         return (source["kind"], source["provider"], source.get("externalRefId") or source["id"])
 
                     known = {source_key(source) for source in existing}
@@ -464,6 +529,8 @@ class TeamService:
                             lease_token = NULL, lease_until = NULL WHERE id = ? AND lease_token = ?
                     """, (project_id, source_request["id"], source_request["lease_token"]))
                 conn.execute("UPDATE team_projects SET data_sources = ? WHERE project_id = ?", (data, project_id))
+                if self.feishu_minutes:
+                    self.feishu_minutes.sync_bindings(conn, team_id, project_id, actor, json.loads(data))
             elif operation == "group":
                 self._add_groups(conn, team_id, body.new_external_groups)
                 group, = body.bound_group_ids

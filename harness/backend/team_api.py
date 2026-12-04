@@ -80,6 +80,10 @@ def team_routes(teams, current_user):
     def feishu_groups(team_id: str, actor: Actor):
         return teams.feishu_groups(actor, team_id)
 
+    @router.get("/{team_id}/feishu/meetings")
+    def feishu_meetings(team_id: str, actor: Actor):
+        return teams.live_meetings(actor, team_id)
+
     @router.post("", status_code=201)
     def create_team(body: TeamInput, actor: Actor):
         return teams.create(actor, body.name, body.description)
@@ -133,6 +137,10 @@ def team_routes(teams, current_user):
     def update_sources(team_id: str, project_id: str, body: SourcesInput, actor: Actor):
         teams.update_project(actor, team_id, project_id, "sources", body)
         return Response(status_code=204)
+
+    @router.get("/{team_id}/projects/{project_id}/feishu-minutes/{source_id}")
+    def meeting_import(team_id: str, project_id: str, source_id: Key, actor: Actor):
+        return teams.meeting_import(actor, team_id, project_id, source_id)
 
     @router.delete("/{team_id}/projects/{project_id}", status_code=204)
     def archive_project(team_id: str, project_id: str, actor: Actor):
