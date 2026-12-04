@@ -6,21 +6,28 @@ from pathlib import PurePosixPath
 from time import time
 from zoneinfo import ZoneInfo
 
-from harness.ingestion.schema import PROJECTION_ACCESS
+from harness.ingestion.schema import CONTAINER_READER_ACCESS, PROJECTION_ACCESS
 
 from .store import StoreError, filename, identifier
-from .teams import team_role
+from .teams import directory_profile, team_role
 
 
 COMMON = "通用"
 TIMEZONE = ZoneInfo("Asia/Shanghai")
 SOURCE_FIELDS = """
-    SELECT s.*, p.name AS project_name, u.email, c.id AS container_id, c.name AS container_name,
-           c.kind AS container_kind, COALESCE(change.occurred_at, c.created_at, j.enqueued_at, 0) AS updated_at,
-           (grant_for_room.source_id IS NOT NULL OR room_gate.room_id IS NOT NULL
-              OR file_gate.container_id IS NOT NULL) AS external, change.kind AS change_kind,
+    SELECT s.*, p.name AS project_name, u.email, u.id AS source_actor_id,
+           c.id AS container_id, c.name AS container_name,
+           c.kind AS container_kind,
+           COALESCE(change.occurred_at, profile.recorded_at, provenance.occurred_at,
+                    c.created_at, j.enqueued_at, 0) AS updated_at,
+           provenance.occurred_at AS message_time,
+           profile.label AS origin_label, profile.avatar_color AS origin_color, profile.detail AS origin_detail,
+           CASE WHEN grant_for_room.source_id IS NOT NULL OR file_gate.container_id IS NOT NULL THEN 'file'
+                WHEN room_gate.room_id IS NOT NULL THEN 'chat' END AS feishu_kind,
+           change.kind AS change_kind,
            record_scope.project_ids AS record_scopes
-    FROM sources s JOIN projects p ON p.id = s.project_id JOIN users u ON u.id = s.imported_by
+    FROM sources s JOIN projects p ON p.id = s.project_id
+    LEFT JOIN space_source_profiles profile ON profile.source_id = s.id
     LEFT JOIN jobs j ON j.source_id = s.id
     LEFT JOIN source_projections sp ON sp.source_id = s.id
     LEFT JOIN segments segment ON segment.id = sp.segment_id
@@ -28,6 +35,9 @@ SOURCE_FIELDS = """
     LEFT JOIN segment_change_evidence change ON change.source_id = s.id
     LEFT JOIN room_source_grants grant_for_room ON grant_for_room.source_id = s.id
     LEFT JOIN room_messages message ON message.container_id = c.id
+    LEFT JOIN container_record_provenance provenance ON provenance.container_id = c.id
+        AND provenance.record_id = message.event_id
+    JOIN users u ON u.id = COALESCE(message.actor_id, s.imported_by)
     LEFT JOIN feishu_rooms room_gate ON room_gate.room_id = message.room_id
     LEFT JOIN feishu_files file_gate ON file_gate.container_id = c.id
     LEFT JOIN space_record_scopes record_scope ON record_scope.source_id = s.id
@@ -120,12 +130,12 @@ class Space:
 
     @staticmethod
     def _payload(key, team, title, kind, content, author, names, labels, project_ids, source_ids, stamp,
-                 source_kind, detail, processing=False, editable=False, assignable=False):
+                 source_kind, detail, processing=False, editable=False, assignable=False, avatar_color="primary"):
         return {
             "id": key, "teamId": team["id"], "title": title, "type": kind, "content": content,
             "projectId": project_ids[0] if project_ids else "", "tags": [names[key] for key in project_ids],
             "personalTags": labels.get(key, []), "sourceIds": source_ids, "sourceKind": source_kind,
-            "authorName": author, "authorAvatarText": author[:1], "authorAvatarColor": "primary",
+            "authorName": author, "authorAvatarText": author[:1], "authorAvatarColor": avatar_color,
             "sourceDetail": detail, "sizeLabel": f"{len(content.encode('utf-8'))} B",
             "updatedAt": datetime.fromtimestamp(stamp, TIMEZONE).strftime("%Y-%m-%d %H:%M") if stamp else "",
             "updatedOrder": stamp, "ingestState": "processing" if processing else "ready",
@@ -140,15 +150,34 @@ class Space:
             title = row["container_name"] or title
         kind = {"meeting": "meeting", "chat": "group_chat"}.get(row["container_kind"], "document")
         content = self._read_text(row["digest"]) if include_content else ""
-        author = row["email"].split("@", 1)[0]
+        profile = None if row["origin_label"] else directory_profile(conn, row["source_actor_id"], team["id"])
+        person = profile["display_name"] if profile else row["email"].split("@", 1)[0]
+        channel = {"file": "飞书群文件", "chat": "飞书群同步"}.get(row["feishu_kind"])
+        author = channel or row["origin_label"] or person
         editable = self._collaborative_source(conn, row["id"])
         record = kind in {"meeting", "group_chat"} and row["visibility"] == "project"
         scopes = json.loads(row["record_scopes"]) if row["record_scopes"] is not None else [row["project_id"]]
         project_ids = [key for key in scopes if key in names and key in roles]
-        return self._payload(row["id"], team, title, kind, content, author, names, labels,
+        item = self._payload(row["id"], team, title, kind, content, author, names, labels,
                              project_ids, [row["id"]] if row["project_id"] in roles else [], row["updated_at"],
-                             "external_auto" if row["external"] else "upload", row["name"],
-                             editable=editable, assignable=editable or record)
+                             "external_auto" if channel else "upload",
+                             f"{channel} · {person}" if channel else row["origin_detail"] or row["name"],
+                             editable=editable, assignable=editable or record,
+                             avatar_color="info" if channel else
+                             row["origin_color"] or (profile["avatar_color"] if profile else "primary"))
+        if record and row["project_id"] in project_ids:
+            item["originScopeTag"] = names[row["project_id"]]
+        if row["feishu_kind"] == "chat":
+            item["messageHeader"] = self._message_header(person, row["message_time"] or row["updated_at"])
+        if kind == "group_chat" and include_content:
+            speakers = dict(conn.execute("""
+                SELECT s.speaker_key, p.display_name FROM space_source_speakers s
+                JOIN team_directory_profiles p ON p.user_id = s.user_id AND p.team_id = ?
+                WHERE s.source_id = ?
+            """, (team["id"], row["id"])))
+            if speakers:
+                item["speakerNames"] = speakers
+        return item
 
     @staticmethod
     def _originals(conn, actor, names, roles, key=None):
@@ -183,10 +212,68 @@ class Space:
         project_ids = visible
         matching_sources = [row["id"] for row in active if row["digest"] == digest]
         title = item["title"] if preview or not processing else active[0]["name"]
-        author = item["email"].split("@", 1)[0]
+        profile = directory_profile(conn, item["author_id"], team["id"])
+        author = profile["display_name"] if profile else item["email"].split("@", 1)[0]
         return self._payload(item["id"], team, title, "document", self._read_text(digest) if content else "",
                              author, names, labels, project_ids, matching_sources, item["updated_at"],
-                             item["source_kind"], item["file_name"], processing and preview, True, True)
+                             item["source_kind"], item["file_name"], processing and preview, True, True,
+                             avatar_color=profile["avatar_color"] if profile else "primary")
+
+    @staticmethod
+    def _raw_feishu_messages(conn, actor, team, roles, key=None):
+        # The whole raw message is visible only when all its original scopes are readable.
+        return conn.execute(f"""
+            SELECT c.id, c.digest, u.id AS author_id, u.email, room.name AS room_name,
+                   COALESCE(provenance.occurred_at, c.created_at) AS recorded_at,
+                   (SELECT json_group_array(p.project_id) FROM container_projects p
+                    WHERE p.container_id = c.id) AS projects
+            FROM room_messages m
+            JOIN feishu_rooms f ON f.room_id = m.room_id
+            LEFT JOIN feishu_source_rooms extra ON extra.room_id = f.room_id
+            LEFT JOIN team_projects main ON main.project_id = f.primary_project_id AND main.main_group_id = f.chat_id
+            JOIN containers c ON c.id = m.container_id AND c.status IN ('classified', 'failed')
+            JOIN containers room ON room.id = m.room_id
+            JOIN users u ON u.id = m.actor_id
+            JOIN container_readers a ON a.container_id = c.id AND a.user_id = :actor
+            LEFT JOIN container_record_provenance provenance ON provenance.container_id = c.id
+                AND provenance.record_id = m.event_id
+            WHERE COALESCE(extra.team_id, main.team_id) = :team
+                AND (:key IS NULL OR c.id = :key)
+                AND {CONTAINER_READER_ACCESS}
+                AND EXISTS (SELECT 1 FROM container_projects p WHERE p.container_id = c.id)
+                AND NOT EXISTS (
+                    SELECT 1 FROM container_projects p LEFT JOIN team_projects project
+                        ON project.project_id = p.project_id AND project.team_id = :team AND project.archived_at IS NULL
+                    WHERE p.container_id = c.id AND (
+                        project.project_id IS NULL OR p.project_id NOT IN (SELECT value FROM json_each(:roles))
+                        OR (extra.room_id IS NOT NULL AND NOT EXISTS (
+                            SELECT 1 FROM team_feishu_sources active WHERE active.team_id = :team
+                                AND active.chat_id = f.chat_id AND active.project_id = p.project_id
+                        ))
+                    )
+                )
+                AND (:key IS NOT NULL OR NOT EXISTS (
+                    SELECT 1 FROM segments g JOIN source_projections sp ON sp.segment_id = g.id AND sp.retired = 0
+                    WHERE g.container_id = c.id
+                ))
+        """, {"actor": actor["id"], "team": team["id"], "roles": json.dumps(list(roles)), "key": key})
+
+    def _raw_message_item(self, conn, team, names, labels, row, *, include_content=True):
+        profile = directory_profile(conn, row["author_id"], team["id"])
+        person = profile["display_name"] if profile else row["email"].split("@", 1)[0]
+        if include_content:
+            content = json.loads(self._read_text(row["digest"]))["messages"][0]["text"]
+        else:
+            content = ""
+        item = self._payload(row["id"], team, row["room_name"] + " · 群消息", "group_chat", content,
+                             "飞书群同步", names, labels, json.loads(row["projects"]), [], row["recorded_at"],
+                             "external_auto", f"飞书群同步 · {person}", avatar_color="info")
+        item["messageHeader"] = self._message_header(person, row["recorded_at"])
+        return item
+
+    @staticmethod
+    def _message_header(author, stamp):
+        return {"author": author, "sentAt": datetime.fromtimestamp(stamp, TIMEZONE).isoformat(timespec="seconds")}
 
     def list(self, actor, team_id):
         with self.store.database.connect() as conn:
@@ -196,6 +283,8 @@ class Space:
             labels = self._item_tags(conn, actor, team)
             originals = self._originals(conn, actor, names, roles)
             result = [self._original(conn, actor, team, roles, labels, names, row) for row in originals]
+            result.extend(self._raw_message_item(conn, team, names, labels, row)
+                          for row in self._raw_feishu_messages(conn, actor, team, roles))
             for item in conn.execute("""
                 SELECT item.*, u.email FROM space_items item JOIN users u ON u.id = item.author_id
                 WHERE team_id = ? AND deleted_at IS NULL
@@ -231,7 +320,21 @@ class Space:
             JOIN sources s ON s.project_id = tp.project_id WHERE s.id = ? AND tp.archived_at IS NULL
         """, (key, key)).fetchone()
         if team is None:
-            raise StoreError(404, "not_found")
+            origin = conn.execute("""
+                SELECT COALESCE(extra.team_id, main.team_id) AS team_id
+                FROM room_messages m JOIN feishu_rooms f ON f.room_id = m.room_id
+                LEFT JOIN feishu_source_rooms extra ON extra.room_id = f.room_id
+                LEFT JOIN team_projects main ON main.project_id = f.primary_project_id AND main.main_group_id = f.chat_id
+                WHERE m.container_id = ?
+            """, (key,)).fetchone()
+            if not origin or not origin["team_id"]:
+                raise StoreError(404, "not_found")
+            team = self._team(conn, actor, origin["team_id"])
+            roles = self.store._project_roles(conn, actor)
+            raw = self._raw_feishu_messages(conn, actor, team, roles, key).fetchone()
+            if raw is None:
+                raise StoreError(404, "not_found")
+            return team, {"id": key, "editable": False, "assignable": False, "raw_message": raw}, None
         self._team(conn, actor, team["id"])
         roles = self.store._project_roles(conn, actor)
         row = self._originals(conn, actor, self._projects(conn, team), roles, key).fetchone()
@@ -249,6 +352,10 @@ class Space:
     def detail(self, actor, key, *, include_content=True):
         with self.store.database.connect() as conn:
             team, current, item = self._item(conn, actor, key)
+            if "raw_message" in current:
+                return self._raw_message_item(conn, team, self._projects(conn, team),
+                                              self._item_tags(conn, actor, team), current["raw_message"],
+                                              include_content=include_content)
             if item is not None and key == item["id"]:
                 return self._read_manual(conn, actor, team, current["id"], include_content=include_content)
             row = current["record"] if item is None else conn.execute(f"{SOURCE_FIELDS} WHERE s.id = ?", (key,)).fetchone()

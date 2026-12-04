@@ -6,6 +6,7 @@ from tempfile import TemporaryDirectory
 from threading import Event
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 import httpx
@@ -52,6 +53,18 @@ class Model:
 
 
 class ChatTests(unittest.TestCase):
+    def test_history_orders_by_latest_message_even_when_replies_finish_out_of_order(self):
+        chat = Chat(self.store, self.qa)
+        actor = self.store.authenticate(self.owner)
+        team = self.team["id"]
+        with patch("harness.backend.chat.time", side_effect=[100, 200, 300, 400]):
+            with chat._turn(actor, team, "older", "第一条问题", generate_title=False):
+                with chat._turn(actor, team, "newer", "第二条问题", generate_title=False):
+                    pass
+            self.assertEqual([row["id"] for row in chat.list(actor, team)], ["newer", "older"])
+            with chat._turn(actor, team, "older", "追问", generate_title=False):
+                self.assertEqual([row["id"] for row in chat.list(actor, team)], ["older", "newer"])
+
     def test_stream_delivers_done_while_title_is_still_pending(self):
         future = Future()
 
@@ -380,6 +393,30 @@ class ChatTests(unittest.TestCase):
         self.call("DELETE", path, expected=204, params={"team_id": key})
         self.assertEqual(self.call("GET", "/chat/sessions", params={"team_id": key}), [])
         self.ask(key, expected=404)
+
+    def test_history_recovers_same_body_revision_but_hides_changed_evidence(self):
+        team = self.team["id"]
+        result = self.ask(team)
+        history = lambda: self.call("GET", "/chat/sessions", params={"team_id": team})[0]["turns"][0]
+        self.call("PATCH", f"/space/items/{self.source}/rename", expected=204, json={"title": "新资料.md"})
+        while self.store.process_next():
+            pass
+        while self.qa.retriever.index_next():
+            pass
+        turn = history()
+        self.assertEqual(turn["reply"]["answer"], result["answer"])
+        current = turn["reply"]["citations"][0]["source_id"]
+        self.assertNotEqual(current, self.source)
+        self.call("GET", f"/space/items/{current}")
+        self.call("PUT", f"/space/items/{current}", json={"title": "新资料.md", "content": "当前权重已变更。"})
+        while self.store.process_next():
+            pass
+        while self.qa.retriever.index_next():
+            pass
+        hidden = history()
+        self.assertEqual(hidden["question"], turn["question"])
+        self.assertIn("重新提问", hidden["reply"]["answer"])
+        self.assertEqual(hidden["reply"]["citations"], [])
 
     def test_team_revocation_denies_history_and_inflight_id_cannot_be_reused(self):
         key = self.team["id"]

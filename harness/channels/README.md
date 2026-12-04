@@ -52,6 +52,8 @@ python -B -m harness.channels.feishu_live \
 
 Worker 按绑定群接收 `im.message.receive_v1`。普通文本追加到群记录，通过写侧异步切分和索引。首个附件闭环验收 UTF-8 Markdown 或纯文本。专属群按绑定归档，协作群仅在配置的项目范围内做归属和分段。成员提到 Bot 才触发回答。收到文件尚未完成索引时，明确索要该文件可获得处理状态。单项目原文件回传前会重新核对群成员和读取权。
 
+答复投递优先核验专属群绑定。仅使用该项目全员可见资料的答复可以直接回群，即使群名单尚未全部映射。附加来源权限的资料和协作群答复仍核对全员权限。群内不能公开时，Bot 使用原提问者的飞书 `open_id` 发送私信，发前复核本人权限。缺证和澄清留在原群。私信接收人须在测试应用的可用范围内。 [飞书发送消息](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/im-v1/message/create)
+
 测试版需要普通群消息、群成员查看、消息读取、资源上传和机器人发消息权限。测试应用下载消息附件时，飞书返回的可满足权限包括 `im:message.history:readonly`。运行期间可查看 `feishu_events`、`feishu_files` 和 `feishu_deliveries` 的处理状态，回复发出后保留飞书消息回执。配置使用预先绑定的演示身份。 [消息权限](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/im-v1/guide/faq) · [群成员接口](https://open.feishu.cn/document/server-docs/group/chat-member/get)
 
 ### 项目主群进群授权
@@ -59,3 +61,13 @@ Worker 按绑定群接收 `im.message.receive_v1`。普通文本追加到群记�
 进群事件 `im.chat.member.user.added_v1` 会走同一条持久化事件队列。Worker 核对主群绑定、站内身份映射和完整群成员名单，给事件里的已入团队成员补上对应项目的 `member` 权限。Demo 预先用显式 `shared` 成员关系表示已加入团队。重复事件去重，已有项目角色继续按数据库读取。当前演练用模拟回调和群名单，通过实际资料列表、原文和问答接口验收。真实回调需在飞书测试版订阅用户进群事件。 [飞书进群事件示例](https://open.feishu.cn/community/articles/7309039319054106652) · [群成员接口](https://open.feishu.cn/document/server-docs/group/chat-member/get)
 
 对新版 Team 项目，专属群绑定由该团队负责人或管理员管理，进群账号须已加入对应团队。可在启动命令后加 `--verify-only` 检查真实飞书群名单并退出。对于绑定前已经进群的成员，可用 `--sync-member CHAT_ID OPEN_ID` 从官方名单补同步一次。同一账号仍须匹配本地预绑定表，且群名单须完整；这两个操作均无需调用大模型。
+
+### 项目的额外飞书群来源
+
+把 Bot 已加入的独立协作群用真实 `chat_id` 登记为项目额外来源。Team 接口 `PUT /api/v1/teams/{team_id}/projects/{project_id}/data-sources` 接收完整的来源列表。如果协作群尚未登记，在同一请求中通过 `new_external_groups` 添加飞书群记录，令 `data_sources` 中 `kind=group_chat`、`provider=feishu` 的配置以 `externalRefId` 指向这个群 ID。
+
+Worker 收到该群的普通文本后读取当前数据来源配置，使用现有群名单核验、原文归档及项目索引。真机试跑时，连接操作员需要在该群中、有对应项目写权限和团队管理权限，群名单须可核验并映射为站内账号。Space 显示飞书来源和实际发送人。移除来源后停止处理该群新消息，对应项目也失去对该群已有资料的访问。只有专属主群的进群事件授予项目成员权限。
+
+部署时在 Web API 的服务端环境配置 `HARNESS_FEISHU_TEAM_ID`、`HARNESS_FEISHU_TENANT` 和该飞书应用的凭据。服务启动后预同步 Bot 的群和成员名单，每轮完成后约 15 秒再同步。Team 管理员凭已验证的飞书身份访问 `GET /api/v1/teams/{team_id}/feishu/groups`，接口从最近的名单筛选该管理员和 Bot 都在的群。还没有可用名单时返回 `ready: false`。Team 的主群和额外来源选择器使用同一群列表。
+
+选中的主群和额外来源回填原表单。飞书项目可通过 `POST /api/v1/teams/{team_id}/project-requests` 提交，服务保存请求后立即返回 202，后台用飞书接口重新核验。提交者通过 `GET /api/v1/teams/{team_id}/project-requests/{request_id}` 读取状态，核验成功后才创建真实项目和初始授权。新主群收到首条适用事件时由 Worker 按项目绑定自动加载。Space 读取已归档消息时使用记录里的发送时间及成员姓名。

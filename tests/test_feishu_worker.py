@@ -8,6 +8,9 @@ from fastapi.testclient import TestClient
 
 from harness.backend import create_app
 from harness.backend.feishu import FeishuWorker
+from harness.backend.feishu_setup import FeishuSetup
+from harness.backend.team_api import ProjectInput, SourcesInput
+from harness.backend.teams import TeamService
 from harness.backend.store import StoreError
 from harness.channels import FeishuAdapter
 
@@ -130,6 +133,244 @@ class FeishuWorkerTests(unittest.TestCase):
         event, = self.adapter.parse_inbound(json.dumps(payload).encode())
         return event
 
+    def test_team_picker_verifies_group_and_new_primary_accepts_messages(self):
+        team = TeamService(self.store).create(self.admin, "飞书接入", "")
+        with self.store.database.connect(write=True) as conn:
+            conn.execute("INSERT INTO team_feishu_identities VALUES (?,?,?,?,?)",
+                         (team["id"], self.admin["id"], "app", "tenant", "ou_owner"))
+        self.worker.members["ou_owner"] = self.admin["id"]
+        self.transport.members = ["ou_owner"]
+
+        def directory_transport(request):
+            if request.path == "/open-apis/im/v1/chats":
+                return {"code": 0, "data": {"has_more": False, "items": [
+                    {"chat_id": "oc_new_project", "name": "新品项目群"},
+                    {"chat_id": "oc_hidden", "name": "其他团队讨论"},
+                ]}}
+            if request.path.endswith("/oc_hidden/members"):
+                return {"code": 0, "data": {"has_more": False, "member_total": 1,
+                                           "items": [{"member_id": "ou_other"}]}}
+            if request.path == "/open-apis/im/v1/chats/oc_new_project":
+                return {"code": 0, "data": {"chat_mode": "group", "external": False, "tenant_key": "tenant"}}
+            return self.transport(request)
+
+        directory = FeishuSetup(team["id"], FeishuAdapter(workspace_id="tenant", application_id="app",
+                                transport=directory_transport, verify_ingress=lambda *_: False))
+        app = create_app(self.store.database.path.parent, qa_model=AnswerModel(), embedder=Embeddings(),
+                         feishu_setup=directory)
+        admin = {"Authorization": "Bearer " + self.store.login(self.admin["email"], "sample-password")}
+        member = {"Authorization": "Bearer " + self.store.login(self.reader["email"], "sample-password")}
+        with TestClient(app) as client:
+            base = f"/api/v1/teams/{team['id']}"
+            client.post("/api/v1/teams/join", headers=member, json={"invite_code": team["inviteCode"]}).raise_for_status()
+            self.assertEqual(client.get(base + "/feishu/groups", headers=member).status_code, 403)
+            directory.refresh_groups()
+            listing = client.get(base + "/feishu/groups", headers=admin).raise_for_status().json()
+            self.assertTrue(listing["ready"])
+            group, = listing["groups"]
+            self.assertEqual(group["id"], "oc_new_project")
+            project = client.post(base + "/projects", headers=admin, json={
+                "name": group["groupName"], "bound_group_ids": [group["id"]],
+                "new_external_groups": [{"id": group["id"], "groupName": group["groupName"],
+                                         "platform": "feishu", "platformLabel": "飞书", "isMultiProject": False}],
+            }).raise_for_status().json()
+            self.assertTrue(self.worker.accept(self.event("new-project-note", text="新品周四校验。",
+                                                          chat=group["id"], sender="ou_owner")))
+            self.drain()
+            self.index()
+            items = client.get("/api/v1/space/items", headers=admin,
+                               params={"team_id": team["id"]}).raise_for_status().json()
+            self.assertTrue(any(row["content"] == "新品周四校验。" and row["projectId"] == project["id"] for row in items))
+
+    def test_async_feishu_project_keeps_unverified_groups_out_of_the_workspace(self):
+        team = TeamService(self.store).create(self.admin, "项目接入", "")
+        with self.store.database.connect(write=True) as conn:
+            conn.execute("INSERT INTO team_feishu_identities VALUES (?,?,?,?,?)",
+                         (team["id"], self.admin["id"], "app", "tenant", "ou_owner"))
+        directory = FeishuSetup(team["id"], self.adapter)
+        service = TeamService(self.store, directory)
+
+        def request(chat):
+            return ProjectInput(name=chat, bound_group_ids=[chat], new_external_groups=[{
+                "id": chat, "groupName": chat, "platform": "feishu", "platformLabel": "飞书",
+                "isMultiProject": False,
+            }])
+
+        with patch.object(directory, "verify_group") as verify:
+            pending = service.queue_project(self.admin, team["id"], request("oc_pending"))
+            verify.assert_not_called()
+            self.assertEqual(pending["status"], "pending")
+            self.assertEqual(service.list(self.admin)[0]["projects"], [])
+            self.assertTrue(service.process_project_request())
+            verify.assert_called_once_with("oc_pending", "ou_owner")
+        completed = service.project_request(self.admin, team["id"], pending["id"])
+        self.assertEqual(completed["status"], "ready")
+        self.assertEqual(len(service.list(self.admin)[0]["projects"]), 1)
+
+        with patch.object(directory, "verify_group", side_effect=StoreError(404, "feishu_group_not_verified")):
+            rejected = service.queue_project(self.admin, team["id"], request("oc_rejected"))
+            self.assertTrue(service.process_project_request())
+        rejected = service.project_request(self.admin, team["id"], rejected["id"])
+        self.assertEqual(rejected["status"], "failed")
+        self.assertEqual(rejected["error"], "feishu_group_not_verified")
+        self.assertEqual(len(service.list(self.admin)[0]["projects"]), 1)
+
+    def test_queued_sources_append_to_latest_project_configuration_after_verification(self):
+        team = TeamService(self.store).create(self.admin, "后台添加来源", "")
+        with self.store.database.connect(write=True) as conn:
+            conn.execute("INSERT INTO team_feishu_identities VALUES (?,?,?,?,?)",
+                         (team["id"], self.admin["id"], "app", "tenant", "ou_owner"))
+        project = TeamService(self.store).create_project(self.admin, team["id"], ProjectInput(
+            name="结算项目", bound_group_ids=["main"], new_external_groups=[{
+                "id": "main", "groupName": "主群", "platform": "internal",
+                "platformLabel": "内部", "isMultiProject": False,
+            }]))
+        directory = FeishuSetup(team["id"], self.adapter)
+        service = TeamService(self.store, directory)
+        added = SourcesInput(new_external_groups=[{
+            "id": "oc_source", "groupName": "协作群", "platform": "feishu",
+            "platformLabel": "飞书", "isMultiProject": True,
+        }], data_sources=[{
+            "id": "ds_group", "name": "协作群", "kind": "group_chat", "provider": "feishu",
+            "providerLabel": "飞书", "externalRefId": "oc_source",
+        }])
+        with patch.object(directory, "verify_group") as verify:
+            job = service.queue_project(self.admin, team["id"], added, target_project_id=project["id"])
+            self.assertEqual(job["status"], "pending")
+            verify.assert_not_called()
+            self.assertEqual(service.list(self.admin)[0]["projects"][0]["dataSources"], [])
+            service.update_project(self.admin, team["id"], project["id"], "sources", SourcesInput(data_sources=[{
+                "id": "ds_doc", "name": "新补充文档", "kind": "document",
+                "provider": "internal", "providerLabel": "内部",
+            }]))
+            self.assertTrue(service.process_project_request())
+            verify.assert_called_once_with("oc_source", "ou_owner")
+        self.assertEqual(service.project_request(self.admin, team["id"], job["id"])["status"], "ready")
+        self.assertEqual([source["id"] for source in service.list(self.admin)[0]["projects"][0]["dataSources"]],
+                         ["ds_doc", "ds_group"])
+
+    def test_archived_feishu_main_group_can_be_reused_without_inheriting_messages(self):
+        teams = TeamService(self.store)
+        team = teams.create(self.admin, "复用项目群", "")
+        self.worker.members["ou_owner"] = self.admin["id"]
+        self.transport.members = ["ou_owner"]
+        chat = "oc_reusable"
+
+        def create(name):
+            return teams.create_project(self.admin, team["id"], ProjectInput(
+                name=name, bound_group_ids=[chat], new_external_groups=[{
+                    "id": chat, "groupName": "原飞书群", "platform": "feishu",
+                    "platformLabel": "飞书", "isMultiProject": False,
+                }],
+            ))
+
+        first = create("旧项目")
+        old_room = self.worker.bind_room(chat, "原飞书群", [first["id"]])
+        self.worker.sync_member(old_room, chat, "ou_owner")
+        old_event = self.event("old-note", text="旧项目的原始群消息。", chat=chat, sender="ou_owner")
+        self.assertTrue(self.worker.accept(old_event))
+        self.drain()
+        self.index()
+        # Reproduce rows archived by a version that kept their live channel binding.
+        with self.store.database.connect(write=True) as conn:
+            conn.execute("UPDATE team_projects SET archived_at = 1 WHERE project_id = ?", (first["id"],))
+            conn.execute("DELETE FROM memberships WHERE project_id = ?", (first["id"],))
+        second = create("新项目")
+        new_room = self.worker.bind_room(chat, "原飞书群", [second["id"]])
+        self.assertNotEqual(old_room, new_room)
+        self.assertFalse(self.worker.accept(old_event))
+        self.worker.sync_member(new_room, chat, "ou_owner")
+        self.assertTrue(self.worker.accept(self.event("new-note", text="新项目的原始群消息。", chat=chat,
+                                                      sender="ou_owner")))
+        self.drain()
+        self.index()
+        admin = {"Authorization": "Bearer " + self.store.login(self.admin["email"], "sample-password")}
+        with TestClient(self.app) as client:
+            space = client.get("/api/v1/space/items", headers=admin,
+                               params={"team_id": team["id"]}).raise_for_status().json()
+        self.assertEqual([(row["content"], row["projectId"]) for row in space],
+                         [("新项目的原始群消息。", second["id"])])
+        with self.store.database.connect() as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM room_messages WHERE room_id = ?",
+                                          (old_room,)).fetchone()[0], 1)
+        teams.update_project(self.admin, team["id"], second["id"], "archive")
+        with self.store.database.connect() as conn:
+            self.assertIsNone(conn.execute("SELECT 1 FROM feishu_rooms WHERE chat_id = ?", (chat,)).fetchone())
+
+    def test_saved_feishu_source_collects_messages_without_granting_project_access(self):
+        self.worker.operator_id = self.admin["id"]
+        admin = {"Authorization": "Bearer " + self.store.login(self.admin["email"], "sample-password")}
+        def group(chat, name, collaboration=False):
+            return {"id": chat, "groupName": name, "platform": "feishu",
+                    "platformLabel": "飞书", "isMultiProject": collaboration}
+
+        with TestClient(self.app) as client:
+            base = "/api/v1/teams"
+            team = client.post(base, headers=admin, json={"name": "报表协作"}).raise_for_status().json()
+            project = client.post(f"{base}/{team['id']}/projects", headers=admin, json={
+                "name": "结算报表", "bound_group_ids": ["oc_main"],
+                "new_external_groups": [group("oc_main", "结算专属群")],
+            }).raise_for_status().json()
+            self.worker.members["ou_operator"] = self.admin["id"]
+            project_member = {"Authorization": "Bearer " + self.store.login(self.other["email"], "sample-password")}
+            client.post(f"{base}/join", headers=project_member,
+                        json={"invite_code": team["inviteCode"]}).raise_for_status()
+            self.transport.members = ["ou_operator", "ou_other"]
+            main_room = self.worker.bind_room("oc_main", "结算专属群", [project["id"]])
+            self.worker.sync_member(main_room, "oc_main", "ou_operator")
+            self.worker.sync_member(main_room, "oc_main", "ou_other")
+            self.transport.members = ["ou_operator", "ou_reader"]
+            self.assertFalse(self.worker.accept(self.event("before", text="还未授权", chat="oc_source")))
+            source_url = f"{base}/{team['id']}/projects/{project['id']}/data-sources"
+            client.put(source_url, headers=admin, json={
+                "new_external_groups": [group("oc_source", "报表协作群", True)],
+                "data_sources": [{"id": "ds_source", "kind": "group_chat", "name": "报表协作群",
+                                  "provider": "feishu", "providerLabel": "飞书", "externalRefId": "oc_source"}],
+            }).raise_for_status()
+            self.assertFalse(self.worker.accept(self.join_event("source-join", chat="oc_source", member="ou_reader")))
+            message = self.event("report-submit", text="结算报表每周四提交。", chat="oc_source")
+            self.assertTrue(self.worker.accept(message))
+            self.assertFalse(self.worker.accept(message))
+            self.drain()
+            self.index()
+            space_url = "/api/v1/space/items"
+            listing = client.get(space_url, headers=admin, params={"team_id": team["id"]}).raise_for_status().json()
+            item, = [row for row in listing if row["content"] == "结算报表每周四提交。"]
+            self.assertEqual(item["authorName"], "飞书群同步")
+            self.assertEqual(item["sourceDetail"], "飞书群同步 · reader")
+            with self.store.database.connect() as conn:
+                self.assertFalse(conn.execute("SELECT 1 FROM memberships WHERE user_id=? AND project_id=?",
+                                              (self.reader["id"], project["id"])).fetchone())
+            hits, _ = self.app.state.qa.retriever.search(self.admin, [project["id"]], "结算报表什么时候提交？")
+            self.assertIn(item["id"], {hit["source_id"] for hit in hits})
+            self.assertEqual(client.get(f"{space_url}/{item['id']}", headers=project_member).status_code, 404)
+            hits, _ = self.app.state.qa.retriever.search(self.other, [project["id"]], "结算报表什么时候提交？")
+            self.assertEqual(hits, [])
+            revision_url = "/api/v1/space/revision"
+            revision = client.get(revision_url, headers=admin, params={"team_id": team["id"]}).json()["revision"]
+            with patch.object(self.app.state.qa.model, "complete_json", return_value=({"results": [{
+                "id": "report-chatter", "parts": [{"quote": None, "kind": "noise", "project_ids": []}],
+            }]}, {})):
+                self.assertTrue(self.worker.accept(self.event("report-chatter", text="nice!", chat="oc_source")))
+                self.drain()
+                self.index()
+            self.assertGreater(client.get(revision_url, headers=admin,
+                                          params={"team_id": team["id"]}).json()["revision"], revision)
+            listing = client.get(space_url, headers=admin, params={"team_id": team["id"]}).raise_for_status().json()
+            raw, = [record for record in listing if record["content"] == "nice!"]
+            self.assertEqual(raw["sourceIds"], [])
+            self.assertEqual(raw["sourceDetail"], "飞书群同步 · reader")
+            self.assertEqual(raw["messageHeader"]["author"], "reader")
+            self.assertTrue(raw["messageHeader"]["sentAt"])
+            self.assertEqual(client.get(f"{space_url}/{raw['id']}", headers=admin).raise_for_status().json(), raw)
+            self.assertEqual(client.get(f"{space_url}/{raw['id']}", headers=project_member).status_code, 404)
+            client.put(source_url, headers=admin, json={"data_sources": []}).raise_for_status()
+            self.assertEqual(client.get(f"{space_url}/{item['id']}", headers=admin).status_code, 404)
+            self.assertEqual(client.get(f"{space_url}/{raw['id']}", headers=admin).status_code, 404)
+            hits, _ = self.app.state.qa.retriever.search(self.admin, [project["id"]], "结算报表什么时候提交？")
+            self.assertEqual(hits, [])
+            self.assertFalse(self.worker.accept(self.event("after", text="来源已移除", chat="oc_source")))
+
     def test_team_onboarding_grants_only_verified_dedicated_group(self):
         def headers(actor):
             return {"Authorization": f"Bearer {self.store.login(actor['email'], 'sample-password')}"}
@@ -210,17 +451,30 @@ class FeishuWorkerTests(unittest.TestCase):
             rows = request("GET", f"/space/items?team_id={team['id']}", employee, 200)
             message = next(row for row in rows if row["type"] == "group_chat")
             self.assertEqual(message["sourceKind"], "external_auto")
+            self.assertEqual(message["authorName"], "飞书群同步")
+            self.assertIn("飞书群同步", message["sourceDetail"])
             self.assertEqual(message["content"], raw_note)
             after = ask("after-event", message["id"])
             self.assertIn(raw_note, after["answer"])
             self.assertEqual([row["source_id"] for row in after["citations"]], [message["id"]])
             self.assertEqual(message["tags"], ["618专项"])
+            self.assertEqual(message["originScopeTag"], "618专项")
             self.assertFalse(message["editable"])
             self.assertTrue(message["assignable"])
+            self.assertTrue(self.worker.accept(self.event("joined-demo-file", file="专项资料.md",
+                                                          chat="oc_campaign", sender="ou_other")))
+            self.drain()
+            self.index()
+            files = request("GET", f"/space/items?team_id={team['id']}", employee, 200)
+            attachment = next(row for row in files if row["title"] == "专项资料.md")
+            self.assertEqual(attachment["sourceKind"], "external_auto")
+            self.assertEqual(attachment["authorName"], "飞书群文件")
+            self.assertIn("飞书群文件", attachment["sourceDetail"])
             message_path = f"/space/items/{message['id']}"
             request("PATCH", message_path + "/tags", employee, 204, {"tags": ["618专项", "通用"]})
             shared = request("GET", message_path, employee, 200)
             self.assertEqual(set(shared["tags"]), {"618专项", "通用"})
+            self.assertEqual(shared["originScopeTag"], "618专项")
             self.assertEqual(shared["content"], message["content"])
             request("PUT", message_path, employee, 403, {"title": "改写记录", "content": "伪造内容"})
             reader = headers(self.reader)
@@ -234,6 +488,7 @@ class FeishuWorkerTests(unittest.TestCase):
             self.index()
             rows = request("GET", f"/space/items?team_id={team['id']}", employee, 200)
             note = next(row for row in rows if row["type"] == "meeting")
+            self.assertEqual(note["originScopeTag"], "618专项")
             note_path = f"/space/items/{note['id']}"
             request("PATCH", note_path + "/tags", employee, 204, {"tags": ["通用"]})
             self.assertEqual(request("GET", note_path, employee, 200)["tags"], ["通用"])
@@ -339,6 +594,47 @@ class FeishuWorkerTests(unittest.TestCase):
         with self.store.database.connect() as conn:
             self.assertTrue(all(row["status"] == "sent" and row["receipt"] for row in
                                 conn.execute("SELECT status, receipt FROM feishu_deliveries")))
+
+    def test_no_evidence_is_answered_in_the_original_group(self):
+        self.worker.accept(self.event("no-evidence", text="报表什么时候提交？", ask=True))
+        self.drain()
+        self.assertTrue(self.transport.sent[-1].path.endswith("/no-evidence/reply"))
+        self.assertIn("资料不足", self.transport.sent[-1].body["content"])
+
+    def test_dedicated_group_answers_with_unmapped_members_but_collaboration_group_uses_dm(self):
+        self.store.queue_import(self.admin, self.project, "项目统一口径.md", self.transport.content.decode(),
+                                [], "project", "project-policy")
+        self.index()
+        other_project = self.store.create_project(self.admin, "协作专项")["id"]
+        self.worker.bind_room("mixed", "跨项目协作群", [self.project, other_project])
+        self.transport.members.append("ou_unbound")
+        self.transport.roster_complete = False
+        self.worker.accept(self.event("dedicated", text="报表什么时候提交？", ask=True))
+        self.drain()
+        # The provider returns the asker and an unmapped member in the collaboration group.
+        self.transport.roster_complete = True
+        self.worker.accept(self.event("mixed-ask", text="报表什么时候提交？", ask=True, chat="mixed"))
+        self.drain()
+        dedicated, private = self.transport.sent
+        self.assertTrue(dedicated.path.endswith("/dedicated/reply"))
+        self.assertIn("报表每周四提交", dedicated.body["content"])
+        self.assertEqual(private.query["receive_id_type"], "open_id")
+        self.assertEqual(private.body["receive_id"], "ou_reader")
+        self.assertIn("报表每周四提交", private.body["content"])
+
+    def test_restricted_answer_goes_to_the_authenticated_asker_in_feishu(self):
+        self.worker.accept(self.event("upload-restricted", file="报表.md"))
+        self.drain()
+        self.index()
+        self.worker.accept(self.event("private", text="报表什么时候提交？", ask=True))
+        self.worker.process_next()
+        self.transport.members.append("ou_other")
+        self.drain()
+        private = [row for row in self.transport.sent if row.query.get("receive_id_type") == "open_id"]
+        self.assertEqual(len(private), 1)
+        self.assertEqual(private[0].body["receive_id"], "ou_reader")
+        self.assertIn("报表每周四提交", private[0].body["content"])
+        self.assertFalse(any(row.path.endswith("/private/reply") for row in self.transport.sent))
 
     def test_file_delivery_rechecks_group_membership_before_upload(self):
         self.worker.accept(self.event("upload", file="报表.md"))

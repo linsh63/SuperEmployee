@@ -125,11 +125,60 @@ class Chat:
             names.append(origin.get("container_name") or source["name"])
         return list(dict.fromkeys(names))
 
-    def _reply(self, conn, actor, record):
+    def _reply(self, conn, actor, record, replacements=None):
+        replacements = replacements or {}
         answer = _public_answer(record, conn, self.store.blobs,
-                                source_names=lambda keys: self._source_names(actor, keys))
+                                source_names=lambda keys: self._source_names(
+                                    actor, [replacements.get(key, key) for key in keys]))
+        for citation in answer["citations"]:
+            citation["source_id"] = replacements.get(citation["source_id"], citation["source_id"])
         self._citation_display(actor, answer["citations"])
         return answer
+
+    def _history_reply(self, conn, actor, team_id, record, version_cache):
+        try:
+            self.qa._validate_record(conn, actor, record)
+        except StoreError as error:
+            if error.status != 404:
+                raise
+        else:
+            return self._reply(conn, actor, record)
+
+        def current(source_id):
+            if source_id not in version_cache:
+                match = conn.execute("""
+                    SELECT active.source_id
+                    FROM space_sources old JOIN space_items item ON item.id = old.item_id
+                    JOIN sources original ON original.id = old.source_id
+                    JOIN space_sources active ON active.item_id = item.id AND active.version = item.active_version
+                    JOIN sources replacement ON replacement.id = active.source_id
+                    WHERE old.source_id = ? AND item.team_id = ? AND item.deleted_at IS NULL
+                        AND old.version != active.version AND replacement.status = 'ready'
+                        AND replacement.project_id = original.project_id
+                        AND replacement.digest = original.digest AND replacement.visibility = original.visibility
+                """, (source_id, team_id)).fetchone()
+                version_cache[source_id] = match["source_id"] if match else source_id
+            return version_cache[source_id]
+
+        def evidence(ref):
+            return {**ref, "source_id": current(ref["source_id"])}
+
+        # Recheck everything the answer model saw. Search candidates that never
+        # entered its context remain protected by the separate run/audit API.
+        validated = {**record, "context_refs": [evidence(ref) for ref in record["context_refs"]],
+                     "retrieval": []}
+        try:
+            self.qa._validate_record(conn, actor, validated)
+        except StoreError as error:
+            if error.status != 404:
+                raise
+        else:
+            citations = [evidence(ref) for ref in record["citations"]]
+            if not citations or self.qa.retriever.evidence_visible(conn, actor, record["projects"], citations):
+                # Keep the original chunk IDs for saved snippets and inline citation positions.
+                return self._reply(conn, actor, record, version_cache)
+        return {"run_id": record["run_id"], "status": "insufficient_evidence", "citations": [],
+                "answer": "这条历史答复的引用资料已更新或不可访问，请重新提问。"}
 
     def _citation_display(self, actor, citations):
         by_source = {}
@@ -168,8 +217,10 @@ class Chat:
             row = self._session(conn, actor, session_id, team_id)
             if row["lease_until"] is not None and row["lease_until"] > now:
                 raise StoreError(409, "chat_turn_in_progress")
-            conn.execute("UPDATE chat_sessions SET lease_token = ?, lease_until = ? WHERE conversation_id = ?",
-                         (lease, now + 900, row["conversation_id"]))
+            conn.execute("""
+                UPDATE chat_sessions SET lease_token = ?, lease_until = ?, updated_at = ?
+                WHERE conversation_id = ?
+            """, (lease, now + 900, now, row["conversation_id"]))
             projects = _team_projects(conn, team_id)
             initial = conn.execute("SELECT 1 FROM qa_runs WHERE conversation_id = ? AND actor_id = ? LIMIT 1",
                                    (row["conversation_id"], actor["id"])).fetchone() is None
@@ -178,9 +229,9 @@ class Chat:
         finally:
             with self.store.database.connect(write=True) as conn:
                 conn.execute("""
-                    UPDATE chat_sessions SET lease_token = NULL, lease_until = NULL, updated_at = ?
+                    UPDATE chat_sessions SET lease_token = NULL, lease_until = NULL
                     WHERE conversation_id = ? AND lease_token = ?
-                """, (time(), row["conversation_id"], lease))
+                """, (row["conversation_id"], lease))
 
     def _generate_title(self, generate, actor, team_id, session_id, question):
         try:
@@ -328,21 +379,17 @@ class Chat:
                 ORDER BY updated_at DESC, id
             """, (actor["id"], team_id)).fetchall()
             response = []
+            version_cache = {}
             for session in sessions:
                 turns = []
                 for row in conn.execute("""
-                    SELECT id, created_at FROM qa_runs WHERE actor_id = ? AND conversation_id = ?
+                    SELECT record, created_at FROM qa_runs WHERE actor_id = ? AND conversation_id = ?
                     ORDER BY created_at, id
                 """, (actor["id"], session["conversation_id"])):
-                    try:
-                        record = self.qa._run(conn, actor, row["id"])
-                    except StoreError as error:
-                        if error.status != 404:
-                            raise
-                        continue
+                    record = json.loads(row["record"])
                     if record["status"] != "failed":
                         turns.append({"question": record["question"], "created_at": row["created_at"],
-                                      "reply": self._reply(conn, actor, record)})
+                                      "reply": self._history_reply(conn, actor, team_id, record, version_cache)})
                 response.append({"id": session["id"], "title": session["title"],
                                  "updated_at": session["updated_at"], "turns": turns})
             return response

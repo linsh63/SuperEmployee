@@ -100,13 +100,13 @@ class InboundAck(_Contract):
 
 
 class OutboundMessage(_Contract):
-    """Group delivery supplied by business code after recipient authorization."""
+    """Delivery supplied by business code after recipient authorization."""
 
     workspace_id: Identifier
     application_id: Identifier
     conversation_id: Identifier
     delivery_id: Identifier
-    destination_kind: Literal["group"] = "group"
+    destination_kind: Literal["group", "direct"] = "group"
     text: Annotated[str, Field(min_length=1, max_length=16_000)] | None = None
     file_key: Identifier | None = None
     thread_id: Identifier | None = None
@@ -117,6 +117,8 @@ class OutboundMessage(_Contract):
 
     @model_validator(mode="after")
     def _message_content(self):
+        if self.destination_kind == "direct" and (self.reply_to or self.thread_id or self.reply_handle):
+            raise ValueError("direct delivery cannot reply into a group conversation")
         if self.file_key is None and self.text is None:
             raise ValueError("text is required for a non-file message")
         if self.file_key is not None and (self.text is not None or self.card is not None):
@@ -232,6 +234,8 @@ class ChannelAdapter(ABC):
             raise ChannelInputError("outbound destination belongs to a different channel binding")
         if message.file_key is not None and self.provider != "feishu":
             raise ChannelCapabilityError("file delivery unavailable for this provider")
+        if message.destination_kind == "direct" and self.provider != "feishu":
+            raise ChannelCapabilityError("direct delivery unavailable for this provider")
 
     def build_outbound(self, message: OutboundMessage) -> WireRequest:
         raise ChannelCapabilityError("outbound group messages unsupported")

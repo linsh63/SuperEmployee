@@ -21,7 +21,7 @@ def read_file(root, relative, digests):
     return raw
 
 
-def load_seeds(v3: Path, v4_root: Path):
+def load_seeds(v3: Path, v4_root: Path, *, reuse=False):
     v3 = v3.resolve()
     v4 = (v4_root.resolve() / "dev").resolve()
     if BLIND_DIRS.intersection((*v3.parts, *v4.parts)) or v4.parent != v4_root.resolve() or v4.name != "dev":
@@ -55,16 +55,24 @@ def load_seeds(v3: Path, v4_root: Path):
     for container in runtime["containers"]:
         for record in container["records"]:
             key = record["id"]
-            if key not in wanted:
+            label = labels.get(key)
+            reusable = reuse and label and label["classification"] == "fact" and label["project_ids"] in (
+                ["campaign-618"], ["campaign-flagship"],
+            )
+            if key not in wanted and not reusable:
                 continue
-            project_id, classification = wanted[key]
+            project_id, classification = wanted[key] if key in wanted else (label["project_ids"][0], "fact")
             if labels[key]["project_ids"] != [project_id] or labels[key]["classification"] != classification:
                 raise ValueError(f"unexpected curated seed label for {key}")
             raw = read_file(v4, container["path"], digests["v4_dev"])
+            body = raw[record["byte_start"]:record["byte_end"]].decode("utf-8")
+            if reusable and (CONTACT.search(body) or re.search(r"预算执行率.{0,30}权重|权重.{0,30}预算执行率", body)):
+                continue
             passages[key] = {
-                "text": raw[record["byte_start"]:record["byte_end"]].decode("utf-8"),
+                "text": body,
                 "path": container["path"], "origin": "v4_dev_synthetic", "classification": classification,
                 "project_id": project_id, "source_id": container["id"], "seed_locator": key,
+                "source_kind": container["kind"], "source_title": container.get("title", container["id"]),
             }
     if not wanted.keys() <= passages.keys():
         raise ValueError("the expected Dev timeline is incomplete")

@@ -89,7 +89,14 @@ def main():
         worker = FeishuWorker(app=app, adapter=adapter, operator_id=operator, members=members,
                               bot_open_id=config.bot_open_id, resources=sdk)
         rooms = {}
+        with app.state.store.database.connect() as conn:
+            archived_projects = {row[0] for row in conn.execute(
+                "SELECT project_id FROM team_projects WHERE archived_at IS NOT NULL",
+            )}
         for room in config.rooms:
+            if set(room.project_ids) & archived_projects:
+                logger.info("feishu_group_skipped reason=project_archived")
+                continue
             rooms[room.chat_id] = worker.bind_room(room.chat_id, room.name, room.project_ids)
             logger.info("feishu_group_bound project_count=%s", len(room.project_ids))
     except StoreError as error:
@@ -130,10 +137,6 @@ def main():
                     stop.wait(0.35)
 
     def receive(payload):
-        event_data = payload.get("event") or {}
-        chat_id = (event_data.get("message") or {}).get("chat_id") or event_data.get("chat_id")
-        if chat_id not in rooms:
-            return
         try:
             for event in adapter.parse_inbound(json.dumps(payload, ensure_ascii=False).encode()):
                 if worker.accept(event):

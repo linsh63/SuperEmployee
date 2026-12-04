@@ -76,6 +76,10 @@ def team_routes(teams, current_user):
     def list_teams(actor: Actor):
         return teams.list(actor)
 
+    @router.get("/{team_id}/feishu/groups")
+    def feishu_groups(team_id: str, actor: Actor):
+        return teams.feishu_groups(actor, team_id)
+
     @router.post("", status_code=201)
     def create_team(body: TeamInput, actor: Actor):
         return teams.create(actor, body.name, body.description)
@@ -102,6 +106,18 @@ def team_routes(teams, current_user):
     @router.post("/{team_id}/projects", status_code=201)
     def create_project(team_id: str, body: ProjectInput, actor: Actor):
         return teams.create_project(actor, team_id, body)
+
+    @router.post("/{team_id}/project-requests", status_code=202)
+    def queue_project(team_id: str, body: ProjectInput, actor: Actor):
+        return teams.queue_project(actor, team_id, body)
+
+    @router.get("/{team_id}/project-requests/{request_id}")
+    def project_request(team_id: str, request_id: Key, actor: Actor):
+        return teams.project_request(actor, team_id, request_id)
+
+    @router.post("/{team_id}/projects/{project_id}/source-requests", status_code=202)
+    def queue_sources(team_id: str, project_id: str, body: SourcesInput, actor: Actor):
+        return teams.queue_project(actor, team_id, body, target_project_id=project_id)
 
     @router.patch("/{team_id}/projects/{project_id}", status_code=204)
     def update_project(team_id: str, project_id: str, body: ProjectMetadataInput, actor: Actor):

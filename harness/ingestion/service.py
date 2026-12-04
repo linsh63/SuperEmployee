@@ -120,6 +120,14 @@ class MixedIngestion:
         row = connection.execute(f"""
             SELECT c.* FROM containers AS c JOIN container_readers AS a ON a.container_id = c.id
             WHERE c.id = ? AND a.user_id = ? AND {CONTAINER_READER_ACCESS}
+              AND NOT EXISTS (
+                SELECT 1 FROM room_messages m JOIN feishu_source_rooms room ON room.room_id = m.room_id
+                JOIN container_projects p ON p.container_id = m.container_id
+                WHERE m.container_id = c.id AND NOT EXISTS (
+                    SELECT 1 FROM team_feishu_sources active WHERE active.team_id = room.team_id
+                        AND active.chat_id = room.chat_id AND active.project_id = p.project_id
+                )
+              )
         """, (container_id, actor["id"])).fetchone()
         roles = self.store._project_roles(connection, actor)
         projects = {item["project_id"] for item in connection.execute(
@@ -286,6 +294,11 @@ class MixedIngestion:
                     lease_until = NULL, lease_token = NULL WHERE id = ?
             """, (next_status, recorded_error, round((perf_counter() - started) * 1000, 3),
                   calls, job["id"]))
+            if not requeue and not any(digests) and connection.execute("""
+                SELECT 1 FROM room_messages m JOIN feishu_rooms f ON f.room_id = m.room_id
+                WHERE m.container_id = ?
+            """, (job["id"],)).fetchone():
+                self.store.database.bump_revision(connection)
 
     def process_next(self):
         job = self._claim()

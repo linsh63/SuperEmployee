@@ -22,6 +22,11 @@ CREATE TABLE IF NOT EXISTS feishu_events (
     lease_until REAL,
     error TEXT
 );
+CREATE TABLE IF NOT EXISTS feishu_source_rooms (
+    room_id TEXT PRIMARY KEY REFERENCES feishu_rooms(room_id),
+    team_id TEXT NOT NULL REFERENCES teams(id),
+    chat_id TEXT NOT NULL REFERENCES team_groups(id)
+);
 CREATE INDEX IF NOT EXISTS feishu_events_queue ON feishu_events(status, received_at);
 CREATE TABLE IF NOT EXISTS feishu_files (
     event_id TEXT PRIMARY KEY REFERENCES feishu_events(id),

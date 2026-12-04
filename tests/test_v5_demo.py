@@ -10,7 +10,9 @@ from contextlib import redirect_stdout
 from evaluation.m5_mixed.replay import _render_raw
 from harness.synthesis.v5_demo.catalog import HISTORY, LIVE, PROJECTS, SHARED
 from harness.synthesis.v4_mixed.checkpoints import Checkpoints
-from harness.synthesis.v5_demo.pipeline import _canonical, generate, generate_project, plan, slots_for, validate_batch
+from harness.synthesis.v5_demo.pipeline import (
+    _canonical, generate, generate_project, plan, reuse_existing, slots_for, validate_batch,
+)
 from harness.synthesis.v5_demo.seeds import load_seeds
 
 
@@ -64,12 +66,27 @@ def fixture_seeds(root):
     (v4 / "dev" / "mixed.txt").write_bytes(raw)
     meta = {"split": "dev", "dataset_id": "corp-ops-v4-mixed"}
     (v4 / "dev" / "runtime.json").write_text(json.dumps({**meta, "containers": [{"id": "mixed", "path": "mixed.txt",
+                                                                              "kind": "meeting",
                                                                               "records": records}]}))
     (v4 / "dev" / "gold.json").write_text(json.dumps({**meta, "records": gold}))
     return v3, v4
 
 
 class DemoSynthesisTests(unittest.TestCase):
+    def test_reuse_uses_source_only_without_provider(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            paths = fixture_seeds(root)
+            passages, digests = load_seeds(*paths, reuse=True)
+            output = root / "output"
+            output.mkdir()
+            inventory = reuse_existing(output, root / "calls", passages, digests)
+            manifest = json.loads((output / "manifest.json").read_text())
+            self.assertEqual(inventory["projects"], len(PROJECTS))
+            self.assertEqual(manifest["invocation"]["calls"], 0)
+            self.assertTrue((output / "live/feishu-update.json").is_file())
+            self.assertFalse(any("飞书拍板专用记录" in path.read_text() for path in (output / "containers").glob("*.txt")))
+
     def test_full_inventory_provenance_and_live_isolation(self):
         with TemporaryDirectory() as temp:
             root = Path(temp)
@@ -87,6 +104,13 @@ class DemoSynthesisTests(unittest.TestCase):
             self.assertEqual(plan(False)["projects"], 20)
             self.assertEqual(plan(False)["chat_messages"], 1280)
             self.assertEqual(json.loads((repeated / "manifest.json").read_text())["invocation"]["calls"], 0)
+            reused = root / "reused"
+            reused.mkdir()
+            reuse_existing(reused, root / "calls", passages, digests, writer, judge)
+            reused_manifest = json.loads((reused / "manifest.json").read_text())
+            self.assertEqual(reused_manifest["invocation"], {
+                "calls": 0, "reused_approved_rows": sum(len(slots_for(project)) for project in PROJECTS),
+            })
             for name, digest in manifest["sha256"].items():
                 self.assertEqual(sha256((output / name).read_bytes()).hexdigest(), digest)
             runtime = json.loads((output / "runtime.json").read_text())
@@ -157,7 +181,35 @@ class DemoSynthesisTests(unittest.TestCase):
             self.assertEqual(report["approved_records"], 11)
             self.assertEqual(set(report["gaps"]), {"campaign-618"})
             writer.fail = False
+            generate(output, root / "calls", passages, digests, writer, reviewer, pilot=True, max_calls=4)
+            self.assertTrue((output / "manifest.json").exists())
+
+    def test_resume_repairs_only_the_rejected_record_in_a_batch(self):
+        class OneRejection(FixtureModel):
+            def complete_json(self, task, instructions, payload, *, max_tokens):
+                if task == "review" and not payload["slots"][0]["id"].startswith("campaign-flagship-") and len(payload["slots"]) > 1:
+                    return {"rejected": [{"id": payload["slots"][-1]["id"], "reason": "needs one revision"}]}, {}
+                return super().complete_json(task, instructions, payload, max_tokens=max_tokens)
+
+        class CaptureRepair(FixtureModel):
+            repaired = []
+
+            def complete_json(self, task, instructions, payload, *, max_tokens):
+                if "recent_accepted" in payload:
+                    self.repaired.append([slot["id"] for slot in payload["slots"]])
+                return super().complete_json(task, instructions, payload, max_tokens=max_tokens)
+
+        with TemporaryDirectory() as temp, redirect_stdout(io.StringIO()):
+            root = Path(temp)
+            passages, digests = load_seeds(*fixture_seeds(root))
+            output = root / "output"
+            output.mkdir()
+            reviewer = OneRejection("judge")
+            writer = CaptureRepair("writer")
+            with self.assertRaisesRegex(ValueError, "records still pending"):
+                generate(output, root / "calls", passages, digests, writer, reviewer, pilot=True)
             generate(output, root / "calls", passages, digests, writer, reviewer, pilot=True, max_calls=2)
+            self.assertEqual(writer.repaired, [[slots_for(PROJECTS[0], pilot=True)[-1]["id"]]])
             self.assertTrue((output / "manifest.json").exists())
 
     def test_review_rejection_can_resume_from_last_draft(self):

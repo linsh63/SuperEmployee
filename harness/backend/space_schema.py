@@ -1,6 +1,19 @@
 """Space document revisions and per-member labels."""
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS space_source_profiles (
+    source_id TEXT PRIMARY KEY REFERENCES sources(id) ON DELETE CASCADE,
+    label TEXT NOT NULL,
+    avatar_color TEXT NOT NULL,
+    detail TEXT NOT NULL,
+    recorded_at REAL
+);
+CREATE TABLE IF NOT EXISTS space_source_speakers (
+    source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+    speaker_key TEXT NOT NULL,
+    user_id TEXT NOT NULL REFERENCES users(id),
+    PRIMARY KEY (source_id, speaker_key)
+);
 CREATE TABLE IF NOT EXISTS space_items (
     id TEXT PRIMARY KEY,
     team_id TEXT NOT NULL REFERENCES teams(id),

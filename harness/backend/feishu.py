@@ -13,9 +13,8 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from harness.channels import InboundEvent, OutboundMessage
 from harness.channels.base import digest
 
-from .group_answers import GROUP_PRIVATE_NOTICE
 from .store import SHARED_PROJECT, StoreError, filename, identifier
-from .teams import grant_feishu_member, managed_project, verify_room_binding
+from .teams import grant_feishu_member, managed_project, team_role, verify_room_binding
 
 
 logger = logging.getLogger(__name__)
@@ -89,12 +88,16 @@ class FeishuWorker:
                 return bound["room_id"]
             if primary and conn.execute("SELECT 1 FROM feishu_rooms WHERE primary_project_id = ?", (primary,)).fetchone():
                 raise StoreError(409, "project_main_group_already_bound")
-            room_id = self.mixed._enqueue(
-                conn, operator, filename(name), "chat", self.store.blobs.put(b'{"messages":[]}'),
-                digest(["feishu-room", app_id, tenant, chat_id]), projects, [operator["id"]], {}, {}, "feishu-bind",
-            )
-            conn.execute("UPDATE containers SET status = 'classified' WHERE id = ?", (room_id,))
-            conn.execute("INSERT INTO feishu_rooms VALUES (?, ?, ?, ?, ?)", (app_id, tenant, chat_id, room_id, primary))
+            return self._create_room(conn, operator, chat_id, name, projects, primary)
+
+    def _create_room(self, conn, operator, chat_id, name, projects, primary):
+        app_id, tenant = self.adapter.application_id, self.adapter.workspace_id
+        room_id = self.mixed._enqueue(
+            conn, operator, filename(name), "chat", self.store.blobs.put(b'{"messages":[]}'),
+            digest(["feishu-room", app_id, tenant, chat_id, projects]), projects, [operator["id"]], {}, {}, "feishu-bind",
+        )
+        conn.execute("UPDATE containers SET status = 'classified' WHERE id = ?", (room_id,))
+        conn.execute("INSERT INTO feishu_rooms VALUES (?, ?, ?, ?, ?)", (app_id, tenant, chat_id, room_id, primary))
         return room_id
 
     def accept(self, event):
@@ -115,16 +118,64 @@ class FeishuWorker:
             question = self._mentioned_question(event)
         with self.store.database.connect(write=True) as conn:
             room = conn.execute("""
-                SELECT room_id, primary_project_id FROM feishu_rooms
-                WHERE app_id = ? AND tenant_id = ? AND chat_id = ?
+                SELECT f.room_id, f.primary_project_id, source.team_id AS source_team
+                FROM feishu_rooms f LEFT JOIN feishu_source_rooms source ON source.room_id = f.room_id
+                WHERE f.app_id = ? AND f.tenant_id = ? AND f.chat_id = ?
             """, (event.application_id, event.workspace_id, event.conversation_id)).fetchone()
+            if room is None:
+                room = self._bind_configured_main(conn, event.conversation_id)
+            if room is None and event.kind == "group_message" and event.text and not event.file:
+                room = self._bind_configured_source(conn, event.conversation_id)
             if not room or (event.kind == "member_joined" and not room["primary_project_id"]):
                 return False
+            if room["source_team"]:
+                if event.file or not event.text or not conn.execute("""
+                    SELECT 1 FROM team_feishu_sources WHERE team_id = ? AND chat_id = ?
+                """, (room["source_team"], event.conversation_id)).fetchone():
+                    return False
+                question = None
             return conn.execute("""
                 INSERT OR IGNORE INTO feishu_events
                     (id, room_id, actor_id, payload, question, received_at, status)
                 VALUES (?, ?, ?, ?, ?, ?, 'queued')
             """, (key, room["room_id"], actor_id, event.model_dump_json(), question or None, time())).rowcount == 1
+
+    def _bind_configured_main(self, conn, chat_id):
+        row = conn.execute("""
+            SELECT p.project_id, g.name, p.team_id FROM team_projects p
+            JOIN team_groups g ON g.id = p.main_group_id AND g.team_id = p.team_id
+            WHERE g.id = ? AND g.platform = 'feishu' AND p.archived_at IS NULL
+        """, (chat_id,)).fetchone()
+        if not row or team_role(conn, row["team_id"], self.operator_id) not in {"owner", "admin"}:
+            return None
+        primary = row["project_id"]
+        operator = self.store.actor_by_id(conn, self.operator_id)
+        room_id = self._create_room(conn, operator, chat_id, row["name"], [primary], primary)
+        return {"room_id": room_id, "primary_project_id": primary, "source_team": None}
+
+    def _bind_configured_source(self, conn, chat_id):
+        target = conn.execute("""
+            SELECT team_id, name FROM team_feishu_sources WHERE chat_id = ? LIMIT 1
+        """, (chat_id,)).fetchone()
+        if not target or conn.execute("""
+            SELECT 1 FROM team_projects WHERE main_group_id = ? AND archived_at IS NULL
+        """, (chat_id,)).fetchone():
+            return None
+        team_id = target["team_id"]
+        if team_role(conn, team_id, self.operator_id) not in {"owner", "admin"}:
+            return None
+        operator = self.store.actor_by_id(conn, self.operator_id)
+        # The collaboration room is kept separately from the projects' authorization groups.
+        room_id = self.mixed._enqueue(
+            conn, operator, filename(target["name"]), "chat", self.store.blobs.put(b'{"messages":[]}'),
+            digest(["feishu-source-room", self.adapter.application_id, self.adapter.workspace_id, chat_id]),
+            [], [operator["id"]], {}, {}, "feishu-source-bind",
+        )
+        conn.execute("UPDATE containers SET status = 'classified' WHERE id = ?", (room_id,))
+        conn.execute("INSERT INTO feishu_rooms VALUES (?, ?, ?, ?, NULL)",
+                     (self.adapter.application_id, self.adapter.workspace_id, chat_id, room_id))
+        conn.execute("INSERT INTO feishu_source_rooms VALUES (?, ?, ?)", (room_id, team_id, chat_id))
+        return {"room_id": room_id, "primary_project_id": None, "source_team": team_id}
 
     def _mentioned_question(self, event):
         question = event.text
@@ -156,14 +207,19 @@ class FeishuWorker:
         with self.store.database.connect(write=True) as conn:
             admin = self.store.actor_by_id(conn, self.operator_id)
             room = conn.execute("""
-                SELECT primary_project_id FROM feishu_rooms
-                WHERE room_id = ? AND chat_id = ? AND app_id = ? AND tenant_id = ?
+                SELECT f.primary_project_id, source.team_id AS source_team
+                FROM feishu_rooms f LEFT JOIN feishu_source_rooms source ON source.room_id = f.room_id
+                WHERE f.room_id = ? AND f.chat_id = ? AND f.app_id = ? AND f.tenant_id = ?
             """, (room_id, chat_id, self.adapter.application_id, self.adapter.workspace_id)).fetchone()
             project = managed_project(conn, room["primary_project_id"]) if room and room["primary_project_id"] else None
             if project:
                 verify_room_binding(conn, project, admin, chat_id)
                 self.group._save_audience(conn, room_id, sorted(set(users)), complete and bool(users))
-        if not project:
+            elif room and room["source_team"]:
+                if team_role(conn, room["source_team"], admin["id"]) not in {"owner", "admin"}:
+                    raise StoreError(403, "group_management_required")
+                self.group._save_audience(conn, room_id, sorted(set(users)), complete and bool(users))
+        if not project and not (room and room["source_team"]):
             self.group.set_audience(admin, room_id, users, complete and bool(users))
         if roster.reason == "transport_failed":
             raise OSError("Feishu roster temporarily unavailable")
@@ -238,25 +294,46 @@ class FeishuWorker:
         event = InboundEvent.model_validate_json(job["payload"])
         if event.kind == "member_joined" and (not event.actor or self._member(event.actor) != job["actor_id"]):
             raise StoreError(404, "feishu_member_not_verified")
-        members, complete = self._refresh_audience(job["room_id"], event.conversation_id)
-        if job["actor_id"] not in members:
+        with self.store.database.connect() as conn:
+            primary = self._primary_project(conn, job["room_id"], event.conversation_id)
+        dedicated_question = bool(primary and job["question"])
+        try:
+            members, complete = self._refresh_audience(job["room_id"], event.conversation_id)
+        except OSError:
+            if not dedicated_question:
+                raise
+            members, complete = [], False
+        if job["actor_id"] not in members and (complete or not dedicated_question):
             raise StoreError(404, "feishu_member_not_verified")
         if event.kind == "member_joined":
             self._grant_joined_member(job, complete, event.actor.id)
             return
         with self.store.database.connect() as conn:
             actor = self.store.actor_by_id(conn, job["actor_id"])
-            room = conn.execute("SELECT primary_project_id FROM feishu_rooms WHERE room_id = ?",
-                                (job["room_id"],)).fetchone()
+            additional = conn.execute("SELECT 1 FROM feishu_source_rooms WHERE room_id = ?", (job["room_id"],)).fetchone()
         if not complete and not job["question"]:
             raise StoreError(409, "group_audience_not_confirmed")
         if event.file:
-            self._import_file(job, event, actor, room["primary_project_id"], members)
+            self._import_file(job, event, actor, primary, members)
         elif not job["question"]:
             self.group.post_message(actor, job["room_id"], event.message_id, event.text, job["id"],
-                                    occurred_at=event.occurred_at.timestamp() if event.occurred_at else None)
+                                    occurred_at=event.occurred_at.timestamp() if event.occurred_at else None,
+                                    source_operator_id=self.operator_id if additional else None)
         else:
-            self._answer(job, actor, members, complete)
+            self._answer(job, actor, members, complete, primary)
+
+    def _primary_project(self, conn, room_id, chat_id):
+        room = conn.execute("""
+            SELECT primary_project_id FROM feishu_rooms
+            WHERE room_id = ? AND chat_id = ? AND app_id = ? AND tenant_id = ?
+        """, (room_id, chat_id, self.adapter.application_id, self.adapter.workspace_id)).fetchone()
+        if room is None:
+            raise StoreError(404, "not_found")
+        primary = room["primary_project_id"]
+        if primary and (project := managed_project(conn, primary)):
+            operator = self.store.actor_by_id(conn, self.operator_id)
+            verify_room_binding(conn, project, operator, chat_id)
+        return primary
 
     def _grant_joined_member(self, job, complete, open_id):
         if not complete:
@@ -366,7 +443,7 @@ class FeishuWorker:
             return FileIntent(kind="answer", file_id=intent.file_id)
         return intent
 
-    def _answer(self, job, actor, members, complete):
+    def _answer(self, job, actor, members, complete, primary):
         with self.store.database.connect() as conn:
             if conn.execute("SELECT 1 FROM feishu_deliveries WHERE event_id = ?", (job["id"],)).fetchone():
                 return
@@ -393,28 +470,16 @@ class FeishuWorker:
             else:
                 text = "找到了这份文件。"
         else:
-            scope = self.group.scope(actor, job["room_id"], None)
+            scope = ({"kind": "projects", "project_ids": [primary]} if primary
+                     else self.group.scope(actor, job["room_id"], None))
             result = self.qa.answer(actor, job["question"], scope, request_id=job["id"],
                                     search_first=True, evidence_mode="records")
-            public = self.group.reply(actor, job["room_id"], result)
-            text = public["answer"]
-            if public["status"] != "private_delivery":
-                run_id = result["run_id"]
-                with self.store.database.connect() as conn:
-                    sources = list(dict.fromkeys(
-                        self.store._source(conn, actor, citation["source_id"])["name"]
-                        for citation in public["citations"]
-                    ))
-                if sources:
-                    text += "\n\n来源：" + "、".join(sources)
-            if result["status"] == "insufficient_evidence" and any(
-                item["state"] == "processing" for item in files.values()
-            ) and public["status"] != "private_delivery":
-                text += "\n群里有文件正在处理，处理完成后可以再问一次。"
+            run_id = result["run_id"]
+            text = result["answer"]
         with self.store.database.connect(write=True) as conn:
             self._delivery(conn, job["id"], run_id, text=text)
-            if intent.kind != "answer" and file and file["state"] == "ready" and text != GROUP_PRIVATE_NOTICE:
-                self._delivery(conn, job["id"], run_id, source_id=file["source_id"])
+            if intent.kind != "answer" and file and file["state"] == "ready":
+                self._delivery(conn, job["id"], None, source_id=file["source_id"])
 
     @staticmethod
     def _delivery(conn, event_id, run_id, *, text=None, source_id=None):
@@ -429,19 +494,18 @@ class FeishuWorker:
             row = conn.execute("SELECT * FROM feishu_events WHERE id = ?", (job["event_id"],)).fetchone()
         event = InboundEvent.model_validate_json(row["payload"])
         text, file_key = job["text"], job["upload_key"]
-        if job["source_id"] or job["run_id"]:
+        destination, recipient, reply_to = "group", event.conversation_id, event.message_id
+        if job["run_id"] and not job["source_id"]:
+            text, direct = self._answer_delivery(job["run_id"], row, event)
+            if direct:
+                destination, recipient, reply_to = "direct", event.actor.id, None
+        if job["source_id"]:
             members, complete = self._refresh_audience(row["room_id"], event.conversation_id)
             if not complete or row["actor_id"] not in members:
                 raise StoreError(403, "feishu_audience_unverified")
             with self.store.database.connect() as conn:
-                actor = self.store.actor_by_id(conn, row["actor_id"])
-                if job["run_id"]:
-                    record = self.qa._run(conn, actor, job["run_id"])
-                    if not self.group._public(conn, record, members):
-                        raise StoreError(403, "feishu_reply_access_revoked")
-                if job["source_id"]:
-                    source = self._authorized_file(conn, members, job["source_id"])
-            if job["source_id"] and file_key is None:
+                source = self._authorized_file(conn, members, job["source_id"])
+            if file_key is None:
                 with self.store.blobs.path(source["digest"]).open("rb") as stream:
                     file_key = self.resources.upload(source["name"], stream)
                 with self.store.database.connect(write=True) as conn:
@@ -452,14 +516,62 @@ class FeishuWorker:
                     raise StoreError(403, "feishu_audience_unverified")
                 with self.store.database.connect() as conn:
                     self._authorized_file(conn, members, job["source_id"])
+        with self.store.database.connect() as conn:
+            self._primary_project(conn, row["room_id"], event.conversation_id)
         delivered = self.adapter.send(OutboundMessage(
             workspace_id=event.workspace_id, application_id=event.application_id,
-            conversation_id=event.conversation_id, delivery_id=job["id"], reply_to=event.message_id,
+            conversation_id=recipient, destination_kind=destination, delivery_id=job["id"], reply_to=reply_to,
             text=text, file_key=file_key,
         ))
         if delivered.status != "accepted":
             raise StoreError(503, "feishu_unavailable" if delivered.status == "unknown" else "feishu_send_rejected")
         return delivered.provider_receipt_id
+
+    def _answer_delivery(self, run_id, job, event):
+        # The recipient comes from the verified inbound event, never from model output.
+        if not event.actor or event.actor.namespace != "open_id" or self._member(event.actor) != job["actor_id"]:
+            raise StoreError(404, "feishu_member_not_verified")
+        with self.store.database.connect() as conn:
+            actor = self.store.actor_by_id(conn, job["actor_id"])
+            primary = self._primary_project(conn, job["room_id"], event.conversation_id)
+            record = self.qa._run(conn, actor, run_id)
+            if record["status"] == "clarify" and (record["context_refs"] or not primary):
+                return "请补充你想问的项目或具体事项。", False
+            if not record["context_refs"]:
+                text = ("现有资料不足以确定答案。" if record["status"] == "insufficient_evidence"
+                        else record["answer"])
+                return text, False
+            if self._dedicated_public(conn, primary, record):
+                return self._answer_text(conn, actor, record), False
+        try:
+            members, complete = self._refresh_audience(job["room_id"], event.conversation_id)
+        except OSError:
+            members, complete = [], False
+        with self.store.database.connect() as conn:
+            record = self.qa._run(conn, actor, run_id)
+            public = complete and actor["id"] in members and self.group._public(conn, record, members)
+            return self._answer_text(conn, actor, record), not public
+
+    @staticmethod
+    def _dedicated_public(conn, primary, record):
+        if not primary or set(record["projects"]) != {primary}:
+            return False
+        source_ids = {ref["source_id"] for ref in record["context_refs"]}
+        visible = conn.execute("""
+            SELECT count(*) FROM sources AS s
+            WHERE s.id IN (SELECT value FROM json_each(?))
+              AND s.project_id = ? AND s.visibility = 'project' AND s.status = 'ready'
+              AND NOT EXISTS (SELECT 1 FROM source_projections AS p WHERE p.source_id = s.id)
+              AND NOT EXISTS (SELECT 1 FROM room_source_grants AS g WHERE g.source_id = s.id)
+        """, (json.dumps(sorted(source_ids)), primary)).fetchone()[0]
+        return visible == len(source_ids)
+
+    def _answer_text(self, conn, actor, record):
+        sources = list(dict.fromkeys(
+            self.store._source(conn, actor, citation["source_id"])["name"]
+            for citation in record["citations"]
+        ))
+        return record["answer"] + ("\n\n来源：" + "、".join(sources) if sources else "")
 
     def _authorized_file(self, conn, members, source_id):
         source = None

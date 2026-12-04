@@ -139,7 +139,11 @@ class FeishuAdapter(ChannelAdapter):
             "uuid": message.delivery_id,
         }
         query = {}
-        if message.reply_to:
+        if message.destination_kind == "direct":
+            path = "/open-apis/im/v1/messages"
+            query["receive_id_type"] = "open_id"
+            body["receive_id"] = message.conversation_id
+        elif message.reply_to:
             path = f"/open-apis/im/v1/messages/{quote(message.reply_to, safe='')}/reply"
             body["reply_in_thread"] = message.thread_id is not None
         else:

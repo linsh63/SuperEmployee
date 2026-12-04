@@ -1,6 +1,7 @@
 """FastAPI routes for accounts, project membership and manual ingestion."""
 
 from contextlib import asynccontextmanager
+import asyncio
 import logging
 from pathlib import Path, PurePosixPath
 import sqlite3
@@ -17,6 +18,7 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, EmailStr, Field, Secr
 
 from .chat import Chat
 from .chat_api import chat_routes
+from .feishu_setup import configured_feishu_setup
 from .group_answers import GroupAnswers
 from .inbox import InboxService
 from .knowledge import ChangeService
@@ -28,7 +30,7 @@ from .space_api import space_routes
 from .store import BackendStore, StoreError
 from .tasks import TaskService
 from .team_api import team_routes
-from .teams import TeamService
+from .teams import TeamService, directory_profile
 
 
 logger = logging.getLogger(__name__)
@@ -191,7 +193,7 @@ class DeliveryInput(BaseModel):
     recipient_id: str = Field(min_length=1, max_length=256)
 
 
-def create_app(data_dir: Path, *, rate_limit=60, qa_model=None, embedder=None, knowledge_clock=None):
+def create_app(data_dir: Path, *, rate_limit=60, qa_model=None, embedder=None, knowledge_clock=None, feishu_setup=None):
     from harness.ingestion.service import MixedIngestion
     from harness.qa.providers import AnswerOutputError, ChatModel, LocalBGE, RunFailure, configured_model
     from harness.qa.service import AnswerService
@@ -207,11 +209,35 @@ def create_app(data_dir: Path, *, rate_limit=60, qa_model=None, embedder=None, k
     mixed = MixedIngestion(store, qa.model, knowledge_clock=knowledge_clock)
     group_answers = GroupAnswers(mixed, qa, inbox)
     matters = MatterService(store, qa.model, inbox=inbox)
+    setup = feishu_setup or configured_feishu_setup()
+    teams = TeamService(store, setup)
+
+    async def run_feishu_task(task, interval):
+        while True:
+            try:
+                work = await asyncio.to_thread(task)
+            except StoreError as error:
+                logger.warning("feishu_setup_task_failed code=%s", error.code)
+            except Exception:
+                logger.exception("feishu_setup_task_failed")
+            else:
+                if work:
+                    continue
+            await asyncio.sleep(interval)
+
     @asynccontextmanager
     async def lifespan(app):
+        feishu_tasks = [
+            asyncio.create_task(run_feishu_task(setup.refresh_groups, 15)),
+            asyncio.create_task(run_feishu_task(teams.process_project_request, 0.5)),
+        ] if setup else []
         try:
             yield
         finally:
+            for task in feishu_tasks:
+                task.cancel()
+            if feishu_tasks:
+                await asyncio.gather(*feishu_tasks, return_exceptions=True)
             if qa_model is None and isinstance(qa.model, ChatModel):
                 qa.model.close()
 
@@ -302,7 +328,9 @@ def create_app(data_dir: Path, *, rate_limit=60, qa_model=None, embedder=None, k
 
     @api.get("/auth/me")
     def me(actor: Actor):
-        return actor
+        with store.database.connect() as conn:
+            profile = directory_profile(conn, actor["id"])
+        return {**actor, "displayName": profile["display_name"]} if profile else actor
 
     @api.post("/auth/logout", status_code=204, dependencies=[Depends(current_user)])
     def logout(credentials: Annotated[HTTPAuthorizationCredentials, Depends(bearer)]):
@@ -549,7 +577,7 @@ def create_app(data_dir: Path, *, rate_limit=60, qa_model=None, embedder=None, k
             response.status_code = 503
         return result
 
-    api.include_router(team_routes(TeamService(store), current_user))
+    api.include_router(team_routes(teams, current_user))
     api.include_router(space_routes(Space(store), current_user))
     api.include_router(chat_routes(Chat(store, qa), current_user))
     app.include_router(api)

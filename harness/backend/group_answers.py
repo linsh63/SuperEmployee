@@ -7,6 +7,7 @@ from time import time
 from harness.ingestion.schema import CONTAINER_READER_ACCESS
 
 from .store import SHARED_PROJECT, StoreError
+from .teams import team_role
 
 
 GROUP_PRIVATE_NOTICE = "这个问题请在站内收件箱查看。"
@@ -54,7 +55,8 @@ class GroupAnswers:
             raise StoreError(404, "not_found")
         return members, bool(room["complete"])
 
-    def post_message(self, actor, room_id, event_id, text, request_id, *, occurred_at=None):
+    def post_message(self, actor, room_id, event_id, text, request_id, *, occurred_at=None,
+                     source_operator_id=None):
         text = text.strip()
         if not text or "\x00" in text:
             raise StoreError(422, "invalid_container_content")
@@ -79,17 +81,30 @@ class GroupAnswers:
                 if prior["digest"] != digest:
                     raise StoreError(409, "operation_id_reused")
                 return {"id": prior["id"], "event_id": event_id, "status": prior["status"]}
-            roles = self.store._project_roles(connection, actor)
+            ingestor = actor
+            if source_operator_id:
+                source = connection.execute("SELECT team_id, chat_id FROM feishu_source_rooms WHERE room_id = ?",
+                                            (room_id,)).fetchone()
+                if (not source or source_operator_id not in members or
+                        team_role(connection, source["team_id"], source_operator_id) not in {"owner", "admin"}):
+                    raise StoreError(403, "feishu_source_operator_not_verified")
+                ingestor = self.store.actor_by_id(connection, source_operator_id)
+            roles = self.store._project_roles(connection, ingestor)
             writable = self.store._writable_projects(connection, roles)
-            bound = {row["project_id"]: json.loads(row["aliases"]) for row in connection.execute(
-                "SELECT project_id, aliases FROM container_projects WHERE container_id = ?", (room_id,),
-            ) if row["project_id"] in writable}
+            if source_operator_id:
+                bound = {row["project_id"]: [] for row in connection.execute("""
+                    SELECT project_id FROM team_feishu_sources WHERE team_id = ? AND chat_id = ?
+                """, (source["team_id"], source["chat_id"])) if row["project_id"] in writable}
+            else:
+                bound = {row["project_id"]: json.loads(row["aliases"]) for row in connection.execute(
+                    "SELECT project_id, aliases FROM container_projects WHERE container_id = ?", (room_id,),
+                ) if row["project_id"] in writable}
             if not bound:
                 raise StoreError(404, "not_found")
             fingerprint = sha256(json.dumps([room_id, event_id, digest]).encode()).hexdigest()
             now = self.mixed.knowledge_clock().timestamp() if self.mixed.knowledge_clock else time()
             recorded_at = now if occurred_at is None else min(now, occurred_at)
-            container = self.mixed._enqueue(connection, actor, "群消息.json", "chat", self.store.blobs.put(raw),
+            container = self.mixed._enqueue(connection, ingestor, "群消息.json", "chat", self.store.blobs.put(raw),
                                             fingerprint, sorted(bound), members, bound,
                                             {event_id: (actor["id"], recorded_at)}, request_id)
             connection.execute("INSERT INTO room_messages VALUES (?, ?, ?, ?)",
