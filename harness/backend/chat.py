@@ -1,12 +1,24 @@
 """Chat session lifecycle and team boundary for the existing answer service."""
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from time import time
+import json
+import re
+from time import perf_counter, time
 
 from harness.qa.providers import RunFailure
 
+from .space import Space
 from .store import StoreError, identifier
 from .teams import team_role
+
+
+_title_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="chat-title")
+
+
+def _summary_numbers(text):
+    return {value.replace(" ", "").replace("％", "%")
+            for value in re.findall(r"\d+(?:\.\d+)?(?: *[%％])?", text)}
 
 
 def _check_team(conn, actor, team_id):
@@ -21,16 +33,119 @@ def _team_projects(conn, team_id):
     """, (team_id, team_id)))
 
 
-def _public_answer(record):
+def _terms(text):
+    chinese = re.findall(r"[\u4e00-\u9fff]+", text)
+    return {word[i:i+2] for word in chinese for i in range(len(word)-1)} | set(re.findall(
+        r"[a-z]+|\d+(?:\.\d+)?", text.casefold(),
+    ))
+
+
+def _evidence_line(span, question, answer):
+    lines = [line.strip() for line in span.splitlines() if len(line.strip()) >= 10]
+    assertions = [line for line in lines if re.search(r"\b(?:andExpect|assert\w*)\s*\(", line)]
+    if assertions:
+        return next((line for line in assertions if line.strip(".(); ") in answer), assertions[0])
+    asked, answered = _terms(question), _terms(answer)
+
+    def score(line):
+        terms = _terms(line)
+        return 2 * len(terms & asked) + len(terms & answered)
+
+    return max(lines, key=score) if lines and max(map(score, lines)) > 0 else span
+
+
+def _public_answer(record, conn, blobs, *, source_names=None):
     fields = ("status", "answer", "run_id", "citations", "timeline", "processing_steps")
     answer = {key: record[key] for key in fields if key in record}
+    if source_names and "processing_steps" in answer:
+        allowed = {ref["source_id"] for ref in record["context_refs"]}
+        steps = []
+        for step in answer["processing_steps"]:
+            if step["stage"] == "reading_sources":
+                keys = [key for key in step["source_ids"] if key in allowed]
+                if names := source_names(keys):
+                    steps.append({"stage": "reading_sources", "status": "completed", "source_names": names})
+            else:
+                steps.append(step)
+        answer["processing_steps"] = steps
     answer["elapsed_ms"] = record.get("timings_ms", {}).get("total")
+    if record.get("summary"):
+        answer["summary"] = record["summary"]
+    if answer["elapsed_ms"] is not None:
+        answer["elapsed_ms"] += record.get("summary_elapsed_ms", 0)
+    parts = record.get("answer_parts") or []
+    if parts and "\n\n".join(part["text"] for part in parts) == record["answer"]:
+        citation_ids = {citation["id"] for citation in record["citations"]}
+        answer["answer_parts"] = [
+            {"text": part["text"], "citation_ids": [key for key in part["citation_ids"] if key in citation_ids],
+             **({"presentation_role": part["presentation_role"]} if part.get("presentation_role") else {})}
+            for part in parts
+        ]
+    answer["citations"] = _with_snippets(conn, blobs, record["citations"], record["question"], record["answer"])
     return answer
+
+
+def _with_snippets(conn, blobs, refs, question, answer):
+    citations = []
+    for citation in refs:
+        citation = dict(citation)
+        found = conn.execute("""
+            SELECT c.char_start, c.char_end, s.digest FROM qa_chunks c
+            JOIN sources s ON s.id = c.source_id WHERE c.id = ? AND c.source_id = ?
+        """, (citation["id"], citation["source_id"])).fetchone()
+        if found and found["char_start"] is not None and found["char_end"] is not None:
+            try:
+                original = blobs.path(found["digest"]).read_text(encoding="utf-8")
+            except (OSError, UnicodeError):
+                original = ""
+            start, end = found["char_start"], found["char_end"]
+            if 0 <= start < end <= len(original):
+                snippet = _evidence_line(original[start:end].strip(), question, answer or "")
+                if snippet:
+                    citation["snippet"] = snippet
+        citations.append(citation)
+    return citations
 
 
 class Chat:
     def __init__(self, store, qa):
         self.store, self.qa = store, qa
+        self.space = Space(store)
+
+    def _source_names(self, actor, keys):
+        names = []
+        for key in keys:
+            try:
+                source = self.store.source_info(actor, key)
+            except StoreError as error:
+                if error.status != 404:
+                    raise
+                continue
+            origin = source.get("origin", {})
+            names.append(origin.get("container_name") or source["name"])
+        return list(dict.fromkeys(names))
+
+    def _reply(self, conn, actor, record):
+        answer = _public_answer(record, conn, self.store.blobs,
+                                source_names=lambda keys: self._source_names(actor, keys))
+        self._citation_display(actor, answer["citations"])
+        return answer
+
+    def _citation_display(self, actor, citations):
+        by_source = {}
+        for citation in citations:
+            key = citation["source_id"]
+            if key not in by_source:
+                try:
+                    item = self.space.detail(actor, key, include_content=False)
+                except StoreError as error:
+                    if error.status != 404:
+                        raise
+                    by_source[key] = None
+                else:
+                    by_source[key] = {"title": item["title"], "kind": item["type"],
+                                      "project_name": next(iter(item["tags"]), None)}
+            citation["display"] = by_source[key]
 
     @staticmethod
     def _session(conn, actor, session_id, team_id):
@@ -41,15 +156,15 @@ class Chat:
         return row
 
     @contextmanager
-    def _turn(self, actor, team_id, session_id, question):
+    def _turn(self, actor, team_id, session_id, question, *, generate_title):
         lease, now = identifier(), time()
         with self.store.database.connect(write=True) as conn:
             _check_team(conn, actor, team_id)
-            conn.execute("""
-                INSERT INTO chat_sessions(id, actor_id, team_id, conversation_id, title, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(actor_id, id) DO NOTHING
+            created = conn.execute("""
+                INSERT INTO chat_sessions(id, actor_id, team_id, conversation_id, title, updated_at, title_pending)
+                VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(actor_id, id) DO NOTHING
             """, (session_id, actor["id"], team_id, "chat:" + identifier(),
-                  question[:36], now))
+                  question[:36], now, int(generate_title))).rowcount == 1
             row = self._session(conn, actor, session_id, team_id)
             if row["lease_until"] is not None and row["lease_until"] > now:
                 raise StoreError(409, "chat_turn_in_progress")
@@ -59,7 +174,7 @@ class Chat:
             initial = conn.execute("SELECT 1 FROM qa_runs WHERE conversation_id = ? AND actor_id = ? LIMIT 1",
                                    (row["conversation_id"], actor["id"])).fetchone() is None
         try:
-            yield row["conversation_id"], projects, initial
+            yield row["conversation_id"], projects, initial, created
         finally:
             with self.store.database.connect(write=True) as conn:
                 conn.execute("""
@@ -67,15 +182,75 @@ class Chat:
                     WHERE conversation_id = ? AND lease_token = ?
                 """, (time(), row["conversation_id"], lease))
 
-    def ask(self, actor, team_id, session_id, question, request_id):
+    def _generate_title(self, generate, actor, team_id, session_id, question):
+        try:
+            candidate = generate(question)
+        except StoreError:
+            candidate = None
+        title = " ".join(candidate.split()) if isinstance(candidate, str) else ""
+        with self.store.database.connect(write=True) as conn:
+            try:
+                _check_team(conn, actor, team_id)
+                row = self._session(conn, actor, session_id, team_id)
+            except StoreError:
+                return None
+            if not row["title_pending"]:
+                return None
+            title = title if 0 < len(title) <= 60 else row["title"]
+            conn.execute("UPDATE chat_sessions SET title = ?, title_pending = 0 WHERE conversation_id = ?",
+                         (title, row["conversation_id"]))
+        return title
+
+    def ask(self, actor, team_id, session_id, question, request_id, *, on_event=None,
+            on_title_task=None, include_timeline=False):
         question = question.strip()
         if not question:
             raise StoreError(422, "invalid_question")
-        with self._turn(actor, team_id, session_id, question) as (conversation, projects, initial):
+        generate = getattr(self.qa.model, "generate_title", None)
+        with self._turn(actor, team_id, session_id, question, generate_title=callable(generate)) as (
+            conversation, projects, initial, created,
+        ):
+            if created and callable(generate):
+                task = _title_pool.submit(self._generate_title, generate, actor, team_id, session_id, question)
+                if on_title_task:
+                    on_title_task(task)
+            defer_parts = False
+            hold_for_summary = False
+            summarizer = getattr(self.qa.model, "summarize_answer", None)
+
+            def progress(kind, data):
+                nonlocal defer_parts, hold_for_summary
+                with self.store.database.connect() as conn:
+                    actor_now = self.store.actor_by_id(conn, actor["id"])
+                    _check_team(conn, actor_now, team_id)
+                    self._session(conn, actor_now, session_id, team_id)
+                if kind == "reading":
+                    hold_for_summary = callable(summarizer)
+                    data = {"stage": "reading_sources", "status": "completed",
+                            "source_names": self._source_names(actor_now, data["source_ids"])}
+                    kind = "progress"
+                elif kind == "reset":
+                    defer_parts = False
+                elif kind == "part":
+                    if defer_parts or hold_for_summary:
+                        return
+                    with self.store.database.connect() as conn:
+                        citations = _with_snippets(conn, self.store.blobs, data["citations"], data["question"], data["text"])
+                    self._citation_display(actor_now, citations)
+                    if any(citation["display"] is None for citation in citations):
+                        defer_parts = True
+                        return
+                    data = {"text": data["text"], "citation_ids": data["citation_ids"], "citations": citations,
+                            **({"presentation_role": data["presentation_role"]} if data.get("presentation_role") else {})}
+                elif kind == "delta" and hold_for_summary:
+                    return
+                on_event(kind, data)
+
             try:
                 result = self.qa.answer(actor, question, None, conversation_id=conversation, request_id=request_id,
                                         search_first=True, evidence_mode="records", include_steps=True,
-                                        include_timeline=True, allowed_projects=projects, initial_turn=initial)
+                                        include_timeline=include_timeline, allowed_projects=projects, initial_turn=initial,
+                                        on_event=progress if on_event else None)
             except RunFailure as error:
                 with self.store.database.connect() as conn:
                     _check_team(conn, actor, team_id)
@@ -86,7 +261,63 @@ class Chat:
             with self.store.database.connect() as conn:
                 _check_team(conn, actor, team_id)
                 self._session(conn, actor, session_id, team_id)
-                return _public_answer(self.qa._run(conn, actor, result["run_id"]))
+                record = self.qa._run(conn, actor, result["run_id"])
+            if callable(summarizer) and record["status"] == "answered" and record["citations"]:
+                if on_event:
+                    progress("progress", {"stage": "summarizing", "status": "running"})
+                started = perf_counter()
+                summary = self._summarize(summarizer, record)
+                elapsed = round((perf_counter() - started) * 1000)
+                step = {"stage": "summarizing", "status": "completed" if summary else "unavailable"}
+                with self.store.database.connect(write=True) as conn:
+                    _check_team(conn, actor, team_id)
+                    self._session(conn, actor, session_id, team_id)
+                    record = self.qa._run(conn, actor, result["run_id"])
+                    record["processing_steps"] = [*record.get("processing_steps", []), step]
+                    record["summary_elapsed_ms"] = elapsed
+                    if summary:
+                        record["summary"] = summary
+                    conn.execute("UPDATE qa_runs SET record = ? WHERE id = ? AND actor_id = ?",
+                                 (json.dumps(record, ensure_ascii=False), result["run_id"], actor["id"]))
+                if on_event:
+                    progress("progress", step)
+            with self.store.database.connect() as conn:
+                _check_team(conn, actor, team_id)
+                self._session(conn, actor, session_id, team_id)
+                answer = self._reply(conn, actor, self.qa._run(conn, actor, result["run_id"]))
+            if on_event and hold_for_summary:
+                self._emit_final_parts(answer, on_event)
+            return answer
+
+    @staticmethod
+    def _summarize(summarizer, record):
+        try:
+            summary = summarizer(record["question"], record["answer"])
+        except StoreError:
+            summary = None
+        if isinstance(summary, str):
+            summary = summary.strip()
+            if (0 < len(summary) <= 72 and "\n" not in summary and "\r" not in summary
+                    and _summary_numbers(summary) <= _summary_numbers(record["answer"])):
+                return summary
+        # An existing complete sentence can be reused verbatim when condensation fails.
+        first = re.match(r"[^\n。！？]+[。！？]", record["answer"].strip())
+        if first and len(first[0]) <= 72 and not first[0].startswith(("#", "-", "*", ">")):
+            return first[0]
+        return None
+
+    @staticmethod
+    def _emit_final_parts(answer, on_event):
+        if summary := answer.get("summary"):
+            on_event("summary", {"text": summary})
+        parts = answer.get("answer_parts", [])
+        if not parts and answer.get("answer"):
+            on_event("delta", {"text": answer["answer"]})
+            return
+        citations = {item["id"]: item for item in answer["citations"] if item.get("display")}
+        for part in parts:
+            ids = [key for key in part["citation_ids"] if key in citations]
+            on_event("part", {**part, "citation_ids": ids, "citations": [citations[key] for key in ids], "finalized": True})
 
     def list(self, actor, team_id):
         with self.store.database.connect() as conn:
@@ -111,7 +342,7 @@ class Chat:
                         continue
                     if record["status"] != "failed":
                         turns.append({"question": record["question"], "created_at": row["created_at"],
-                                      "reply": _public_answer(record)})
+                                      "reply": self._reply(conn, actor, record)})
                 response.append({"id": session["id"], "title": session["title"],
                                  "updated_at": session["updated_at"], "turns": turns})
             return response
@@ -126,5 +357,5 @@ class Chat:
             else:
                 if not title.strip():
                     raise StoreError(422, "invalid_name")
-                conn.execute("UPDATE chat_sessions SET title = ? WHERE conversation_id = ?",
+                conn.execute("UPDATE chat_sessions SET title = ?, title_pending = 0 WHERE conversation_id = ?",
                              (title.strip(), row["conversation_id"]))

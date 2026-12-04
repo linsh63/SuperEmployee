@@ -308,9 +308,28 @@ Owner 可以在 `/changes/{id}/publish` 的显式确认请求中附带 `followup
 
 | 方法及路径 | 用途 |
 | --- | --- |
-| `POST /chat/ask` | 提交 `team_id`、`session_id` 和 `content`。首次创建会话，后续问答沿用同一上下文。返回回答状态、引用、处理步骤、时间线和耗时。 |
+| `POST /chat/ask` | 提交 `team_id`、`session_id` 和 `content`。首次创建会话，后续问答沿用同一上下文。返回回答状态、引用、处理步骤和耗时。传 `include_timeline: true` 时另外返回时间线。 |
+| `POST /chat/ask/stream` | 请求字段与 `/chat/ask` 相同，通过 SSE 发送实时进度、回答增量和最终结果。 |
 | `GET /chat/sessions?team_id=…` | 列出本人的会话及目前仍有权读取的问答记录。 |
 | `PATCH /chat/sessions/{id}?team_id=…` | 更新标题。 |
 | `DELETE /chat/sessions/{id}?team_id=…` | 从 Chat 历史移除该会话，已有运行记录继续按审计权限保存。 |
 
 同一会话的上一轮仍在执行时返回 409。前端通过 Space API 打开当前可见的来源。团队问答与现有 `/qa/ask` 复用同一编排，浏览器会话 ID 不作为旧接口的会话入口。
+
+浏览器回答和历史中的引用可带 `snippet`，取自该引用对应的已授权索引片段的原文，用于 Space 中的定位。旧引用可能没有定位片段。
+
+当答复保留了校验后的分段关系时，返回 `answer_parts`。每段包含 `text` 和属于该段的 `citation_ids`，用于在正文后放编号引用。编号对应可见引用，点开后仍通过 Sources 面板读取原文及 Space 位置。
+
+浏览器有据回答的最终 `answer_parts` 保持原问答链的内容和顺序。配置了总结能力时，Chat 用一次独立调用从校验后的正文生成简短 `summary`，通过同名事件先发给浏览器，再依次发送带引用的最终正文 `part`。会话历史返回同一条摘要；旧记录可以仍有 `presentation_role`。
+
+最终答复和历史引用带有 `display`，其中包含经过 Space 授权的标题、资料类型和项目名，前端可同时呈现正文和链接。当前在 Space 不可见的资料返回 `null`。
+
+流式响应的每条 `data:` 都是 JSON。事件 `progress` 提供阶段与状态，读取资料时可带当前可见的 `source_names`。事件 `delta` 的 `text` 是待核对正文，补搜或重试时 `reset` 清除草稿。事件 `done` 的 `answer` 是最终保存的答复，含已核对的引用。事件 `error` 结束请求并返回安全错误码。模型的内部推理文本和逐步草稿正文不进入历史。
+
+新会话用首条问题并行生成标题。事件 `title` 携带已保存的标题，可在 `done` 前后到达。客户端收到 `done` 即可展示最终答复。生成失败时保留首问摘录，手动改名优先。
+
+有证据的 Chat Completions 回答通过 `part` 逐段发送，每段同时携带 `text`、`citation_ids` 和带显示信息的 `citations`。该事件只引用本轮授权证据，整轮仍以核对后的 `done` 为准。`reset` 同时清除草稿的文字和引用。
+
+最终答复和会话历史均返回 `processing_steps`。新版会话保存本轮实际使用的来源，回读时重新核验权限并解析文件名。
+
+参考事件设计与上游传输。 [AI SDK UI 流协议](https://github.com/vercel/ai/blob/main/content/docs/04-ai-sdk-ui/50-stream-protocol.mdx) · [DeepSeek Chat Completions](https://api-docs.deepseek.com/api/create-chat-completion/)

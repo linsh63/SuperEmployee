@@ -132,14 +132,14 @@ class Space:
             "editable": editable, "assignable": assignable,
         }
 
-    def _original(self, conn, actor, team, roles, labels, names, row):
+    def _original(self, conn, actor, team, roles, labels, names, row, *, include_content=True):
         title = row["name"]
         if row["container_id"] and all(project[0] in roles for project in conn.execute(
             "SELECT project_id FROM container_projects WHERE container_id = ?", (row["container_id"],),
         )):
             title = row["container_name"] or title
         kind = {"meeting": "meeting", "chat": "group_chat"}.get(row["container_kind"], "document")
-        content = self._read_text(row["digest"])
+        content = self._read_text(row["digest"]) if include_content else ""
         author = row["email"].split("@", 1)[0]
         editable = self._collaborative_source(conn, row["id"])
         record = kind in {"meeting", "group_chat"} and row["visibility"] == "project"
@@ -246,14 +246,15 @@ class Space:
             team, _, _ = self._item(conn, actor, key)
             return team["id"]
 
-    def detail(self, actor, key):
+    def detail(self, actor, key, *, include_content=True):
         with self.store.database.connect() as conn:
             team, current, item = self._item(conn, actor, key)
             if item is not None and key == item["id"]:
-                return self._read_manual(conn, actor, team, current["id"])
+                return self._read_manual(conn, actor, team, current["id"], include_content=include_content)
             row = current["record"] if item is None else conn.execute(f"{SOURCE_FIELDS} WHERE s.id = ?", (key,)).fetchone()
             return self._original(conn, actor, team, self.store._project_roles(conn, actor),
-                                  self._item_tags(conn, actor, team), self._projects(conn, team), row)
+                                  self._item_tags(conn, actor, team), self._projects(conn, team), row,
+                                  include_content=include_content)
 
     @staticmethod
     def _audit(conn, actor, key, version, action, previous, scopes, request_id):
@@ -353,12 +354,13 @@ class Space:
             self._set_tags(conn, actor, team, key, body.personal_tags)
             return self._read_manual(conn, actor, team, key), task
 
-    def _read_manual(self, conn, actor, team, key):
+    def _read_manual(self, conn, actor, team, key, *, include_content=True):
         item = conn.execute("""
             SELECT item.*, u.email FROM space_items item JOIN users u ON u.id = item.author_id WHERE item.id = ?
         """, (key,)).fetchone()
         return self._manual(conn, actor, team, self.store._project_roles(conn, actor),
-                            self._item_tags(conn, actor, team), self._projects(conn, team), item)
+                            self._item_tags(conn, actor, team), self._projects(conn, team), item,
+                            content=include_content)
 
     def change(self, actor, key, operation, body, request_id):
         with self.store.database.connect(write=True) as conn:

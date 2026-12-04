@@ -7,6 +7,7 @@ CREATE TABLE IF NOT EXISTS chat_sessions (
     team_id TEXT NOT NULL REFERENCES teams(id),
     conversation_id TEXT NOT NULL UNIQUE,
     title TEXT NOT NULL,
+    title_pending INTEGER NOT NULL DEFAULT 0,
     updated_at REAL NOT NULL,
     deleted_at REAL,
     lease_token TEXT,

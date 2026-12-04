@@ -4,6 +4,7 @@ import json
 import logging
 import re
 from collections import Counter
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from time import perf_counter, time
 from typing import Annotated, Literal, TypedDict
@@ -215,6 +216,12 @@ class AnswerPart(BaseModel):
     text: str = Field(min_length=1)
     citation_ids: IdentifierList = Field(default_factory=list)
     time_quote: TimeQuote = None
+    presentation_role: Literal["conclusion", "point", "analysis"] | None = None
+
+    @field_validator("presentation_role", mode="before")
+    @classmethod
+    def _known_presentation_role(cls, value):
+        return value if value in ("conclusion", "point", "analysis") else None
 
     @field_validator("text", mode="before")
     @classmethod
@@ -275,7 +282,12 @@ class ModelMetrics(TypedDict):
     usage: dict[str, int]
 
 
+def _progress_source_ids(evidence):
+    return list(dict.fromkeys(row["source_id"] for row in evidence))[:4]
+
+
 class Turn(TypedDict, total=False):
+    on_event: Callable[[str, dict], None]
     allowed_projects: frozenset[str]
     actor: dict
     mode: str
@@ -391,6 +403,10 @@ class AnswerService:
             if "processing_steps" not in state:
                 return node(state)
 
+            emit = state.get("on_event")
+            active_stage = "supplemental_retrieval" if stage == "evidence_retrieval" and state["retried"] else stage
+            if emit:
+                emit("progress", {"stage": active_stage, "status": "running"})
             calls_before = state["model_metrics"]["calls"]
             update = node(state)
             step = {"stage": stage, "status": "completed"}
@@ -427,7 +443,13 @@ class AnswerService:
                 step["needs_clarification"] = True
             if stage == "request_classification" and state.get("intake_message_count"):
                 step["history_message_count"] = state["intake_message_count"]
-            return {**update, "processing_steps": [*state["processing_steps"], step]}
+            if emit:
+                emit("progress", step)
+            steps = state["processing_steps"]
+            if emit and stage == "answer_generation" and step["status"] == "completed" and state["evidence"]:
+                steps = [*steps, {"stage": "reading_sources", "status": "completed",
+                                  "source_ids": _progress_source_ids(state["evidence"])}]
+            return {**update, "processing_steps": [*steps, step]}
 
         return run
 
@@ -469,15 +491,21 @@ class AnswerService:
         return [{"question": row["question"], "answer": row["answer"], "projects": row["projects"]}
                 for row in history]
 
-    def _complete(self, state, task, payload):
+    def _complete(self, state, task, payload, *, on_delta=None, on_part=None):
         metrics = state["model_metrics"]
         metrics["calls"] += 1
         complete_with_usage = getattr(self.model, "complete_with_usage", None)
-        if not callable(complete_with_usage):
+        stream = getattr(self.model, "stream_answer_with_usage", None)
+        stream_parts = getattr(self.model, "stream_answer_parts_with_usage", None)
+        if on_part is not None and callable(stream_parts):
+            response, usage = stream_parts(task, payload, on_part)
+        elif on_delta is not None and callable(stream):
+            response, usage = stream(task, payload, on_delta)
+        elif callable(complete_with_usage):
+            response, usage = complete_with_usage(task, payload)
+        else:
             with measure("llm"):
                 return self.model.complete(task, payload)
-
-        response, usage = complete_with_usage(task, payload)
         if isinstance(usage, dict):
             for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
                 count = usage.get(key)
@@ -1212,11 +1240,14 @@ class AnswerService:
                 if state.get("include_timeline"):
                     payload["include_timeline"] = True
         task = "direct" if mode == "direct" else "respond"
-        known = {item["id"] for item in evidence}
+        evidence_by_id = {item["id"]: item for item in evidence}
+        known = set(evidence_by_id)
         repair = state.get("response_repair")
         attempts = 2 if state["search_first"] and not state["retried"] and not repair else 1
         role_ceiling = state.get("role_ceiling")
-        for attempt in range(1, attempts + 1):
+        emit = state.get("on_event")
+
+        def verify_context():
             with measure("auth"), self.store.database.connect() as connection:
                 self._require_projects(connection, state["actor"], (*state["selected"], *candidates),
                                        role_ceiling=role_ceiling)
@@ -1225,11 +1256,55 @@ class AnswerService:
                     role_ceiling=role_ceiling,
                 ):
                     raise StoreError(404, "not_found")
+
+        for attempt in range(1, attempts + 1):
+            verify_context()
+            if emit and evidence:
+                emit("reading", {"source_ids": _progress_source_ids(evidence)})
+            buffered = ""
+            sent_at = None
+            sent_part = False
+
+            def send_delta(text, *, flush=False):
+                nonlocal buffered, sent_at
+                buffered += text
+                now = perf_counter()
+                if buffered and (flush or sent_at is None or now - sent_at >= 0.12):
+                    verify_context()
+                    emit("delta", {"text": buffered})
+                    sent_at = now
+                    buffered = ""
+
+            def send_part(value):
+                nonlocal sent_part
+                try:
+                    if not isinstance(value.get("citation_ids"), list):
+                        raise ValueError("expected citation_ids")
+                    part = AnswerPart.model_validate(value)
+                    part.text.encode("utf-8")
+                except ValueError:
+                    raise AnswerOutputError(task, "stream_part_validation") from None
+                if not set(part.citation_ids) <= known:
+                    raise AnswerOutputError(task, "citation")
+                verify_context()
+                citation_ids = list(dict.fromkeys(part.citation_ids))
+                emit("part", {"text": part.text, "citation_ids": citation_ids, "question": question,
+                              **({"presentation_role": part.presentation_role} if part.presentation_role else {}),
+                              "citations": [{"id": key, "source_id": evidence_by_id[key]["source_id"]}
+                                            for key in citation_ids]})
+                sent_part = True
+
             try:
-                draft = self._response_draft(state, task, payload, required, known)
+                draft = self._response_draft(state, task, payload, required, known,
+                                             on_delta=send_delta if emit else None,
+                                             on_part=send_part if emit and evidence else None)
+                if emit:
+                    send_delta("", flush=True)
                 return {**supplemental, "draft": draft, "history": history,
                         **({"response_repair": repair} if repair else {})}
             except RunFailure as error:
+                if emit and (sent_at is not None or sent_part):
+                    emit("reset", {})
                 if issue and issue["reason"] == "evidence_conflict":
                     names = "、".join(project["name"] for project in payload["candidate_projects"])
                     draft = Draft(status="clarify", answer=f"这个问题涉及多个可能的项目。请确认你问的是哪一个：{names}？",
@@ -1246,10 +1321,10 @@ class AnswerService:
                 return {**supplemental, "failure": error, "history": history,
                         **({"response_repair": repair} if repair else {})}
 
-    def _response_draft(self, state, task, payload, required, known):
+    def _response_draft(self, state, task, payload, required, known, *, on_delta=None, on_part=None):
         mode = state["mode"]
         try:
-            draft = Draft.model_validate(self._complete(state, task, payload))
+            draft = Draft.model_validate(self._complete(state, task, payload, on_delta=on_delta, on_part=on_part))
         except ValidationError as error:
             _warn_validation(task, Draft, error)
             raise AnswerOutputError(task, "validation") from None
@@ -1364,7 +1439,7 @@ class AnswerService:
             result = CitationReview.model_validate(self._complete(state, "review_answer_citations", {
                 "question": latest_question, "intent": state["intent"], "status": draft.status,
                 "knowledge_at_cst": _cst_time(state["snapshot"][1]),
-                "parts": [part.model_dump(exclude={"time_quote"}) for part in draft.answer_parts],
+                "parts": [part.model_dump(exclude={"time_quote"}, exclude_none=True) for part in draft.answer_parts],
                 "evidence": self._response_evidence(state, evidence.values()),
                 **({"question_parts": spans} if (spans := self._question_spans(
                     latest_question, state.get("question_parts", []),
@@ -1486,6 +1561,8 @@ class AnswerService:
         return "end"
 
     def _prepare_retry(self, state):
+        if emit := state.get("on_event"):
+            emit("reset", {})
         missing = self._retry_query(state, state.get("unanswered_question_parts", []))
         update = {"query": missing or self._retry_query(state, [state["draft"].followup_query]),
                   "retried": True, "retry_from_status": state["draft"].status}
@@ -1497,7 +1574,7 @@ class AnswerService:
     def answer(self, actor, question, scope, *, conversation_id=None, mode="harness", request_id=None,
                knowledge_at=None, snapshot_revision=None, search_first=False,
                evidence_mode: Literal["governed", "records"] = "governed", include_steps=False,
-               include_timeline=False, allowed_projects=None, initial_turn=False):
+               include_timeline=False, allowed_projects=None, initial_turn=False, on_event=None):
         if conversation_id and conversation_id.startswith("chat:") and allowed_projects is None:
             raise StoreError(404, "not_found")
         started = request_started_at.get()
@@ -1507,7 +1584,7 @@ class AnswerService:
         try:
             return self._answer(actor, question, scope, conversation_id, mode, request_id,
                                 knowledge_at, snapshot_revision, started, search_first, evidence_mode, include_steps,
-                                include_timeline, allowed_projects, initial_turn)
+                                include_timeline, allowed_projects, initial_turn, on_event)
         finally:
             if token is not None:
                 timings.reset(token)
@@ -1539,7 +1616,7 @@ class AnswerService:
 
     def _answer(self, actor, question, scope, conversation_id, mode, request_id,
                 knowledge_at, snapshot_revision, started, search_first, evidence_mode, include_steps, include_timeline,
-                allowed_projects, initial_turn):
+                allowed_projects, initial_turn, on_event):
         question = question.strip()
         if not question or len(question) > 4000:
             raise StoreError(422, "invalid_question")
@@ -1569,7 +1646,9 @@ class AnswerService:
             state["allowed_projects"] = allowed_projects
         if mode == "harness" and include_timeline:
             state["include_timeline"] = True
-        if mode == "harness" and include_steps:
+        if on_event is not None:
+            state["on_event"] = on_event
+        if mode == "harness" and (include_steps or on_event is not None):
             state["processing_steps"] = []
         if classify:
             intake_id = None if initial_turn else conversation_id
@@ -1676,7 +1755,8 @@ class AnswerService:
             if evidence_mode == "records":
                 record["evidence_mode"] = evidence_mode
             if draft and draft.answer_parts:
-                record["answer_parts"] = [part.model_dump(exclude={"time_quote"}) for part in draft.answer_parts]
+                record["answer_parts"] = [part.model_dump(exclude={"time_quote"}, exclude_none=True)
+                                          for part in draft.answer_parts]
         if failure:
             record["failure"] = {"code": failure.code, "stage": failure.task, "attempts": failure.attempts,
                                  "retry_count": max(0, failure.attempts - 1)}
