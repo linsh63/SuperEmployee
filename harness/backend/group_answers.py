@@ -94,8 +94,9 @@ class GroupAnswers:
                     WHERE f.room_id = ?
                 """, (room_id,)).fetchone()
                 source_only = bool(source and source["source_only"])
+                operator_role = team_role(connection, source["team_id"], source_operator_id) if source and source["team_id"] else None
                 verified = (source and source["team_id"] and source_operator_id in members and
-                            team_role(connection, source["team_id"], source_operator_id) in {"owner", "admin"})
+                            (operator_role in {"owner", "admin"} or (source_only and operator_role == "member")))
                 if source_only and not verified:
                     raise StoreError(403, "feishu_source_operator_not_verified")
                 if verified:

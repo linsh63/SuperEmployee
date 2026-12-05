@@ -39,7 +39,7 @@ class FeishuCalendarTests(unittest.TestCase):
             conn.execute("INSERT INTO team_feishu_identities VALUES (?, ?, ?, ?, ?)",
                          (self.setup.team_id, self.owner["id"], "app", "tenant", "ou_owner"))
 
-    def test_only_verified_team_managers_can_list_calendar_meetings(self):
+    def test_calendar_directory_requires_team_membership_and_bound_identity(self):
         for headers, status in ((self.reader_auth, 403), (self.other_auth, 404), (self.owner_auth, 403)):
             self.assertEqual(self.client.get(self.path, headers=headers).status_code, status)
         self.wire.assert_not_called()

@@ -313,6 +313,20 @@ class FeishuWorker:
         with self.store.database.connect() as conn:
             actor = self.store.actor_by_id(conn, job["actor_id"])
             additional = conn.execute("SELECT 1 FROM feishu_source_rooms WHERE room_id = ?", (job["room_id"],)).fetchone()
+            source_operator = self.operator_id if primary else None
+            if additional:
+                contributor = conn.execute("""
+                    SELECT m.user_id FROM feishu_source_rooms extra
+                    JOIN feishu_rooms f ON f.room_id = extra.room_id
+                    JOIN team_feishu_sources s ON s.team_id = extra.team_id AND s.chat_id = f.chat_id
+                    JOIN memberships m ON m.project_id = s.project_id
+                    JOIN team_members tm ON tm.team_id = s.team_id AND tm.user_id = m.user_id
+                    WHERE extra.room_id = ? AND m.user_id IN (SELECT value FROM json_each(?))
+                    GROUP BY m.user_id ORDER BY m.user_id != ?, count(*) DESC, m.user_id LIMIT 1
+                """, (job["room_id"], json.dumps(members), self.operator_id)).fetchone()
+                if contributor is None:
+                    raise StoreError(403, "feishu_source_operator_not_verified")
+                source_operator = contributor["user_id"]
         if not complete and not job["question"]:
             raise StoreError(409, "group_audience_not_confirmed")
         if event.file:
@@ -322,7 +336,7 @@ class FeishuWorker:
         elif not job["question"]:
             self.group.post_message(actor, job["room_id"], event.message_id, event.text, job["id"],
                                     occurred_at=event.occurred_at.timestamp() if event.occurred_at else None,
-                                    source_operator_id=self.operator_id if additional or primary else None)
+                                    source_operator_id=source_operator)
         else:
             self._answer(job, actor, members, complete, primary)
 

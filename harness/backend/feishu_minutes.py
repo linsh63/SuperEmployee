@@ -93,7 +93,7 @@ class FeishuMeetingImport:
             SELECT identity.open_id FROM team_projects p
             JOIN team_members member ON member.team_id = p.team_id AND member.user_id = ?
             JOIN team_feishu_identities identity ON identity.team_id = member.team_id AND identity.user_id = member.user_id
-            WHERE p.project_id = ? AND p.team_id = ? AND p.archived_at IS NULL AND member.role IN ('owner', 'admin')
+            WHERE p.project_id = ? AND p.team_id = ? AND p.archived_at IS NULL
               AND identity.tenant_id = ? AND identity.app_id = ?
         """, (actor["id"], job["project_id"], self.setup.team_id,
               self.setup.adapter.workspace_id, self.setup.adapter.application_id)).fetchone()

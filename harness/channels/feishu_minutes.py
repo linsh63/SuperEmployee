@@ -65,7 +65,7 @@ class FeishuMinutesClient:
             raise MinutesError("feishu_minutes_not_found")
         raise MinutesError("feishu_minutes_unavailable", retryable=True)
 
-    def read(self, link, actor_open_id):
+    def verify_access(self, link, actor_open_id):
         path = f"/open-apis/minutes/v1/minutes/{link.token}"
         minute = self._get(path, user_id_type="open_id").get("minute")
         if not isinstance(minute, dict) or not isinstance(title := minute.get("title"), str) or not title.strip():
@@ -91,6 +91,12 @@ class FeishuMinutesClient:
             direct[owner] = "full_access"
         if direct.get(actor_open_id) not in ("full_access", "edit"):
             raise MinutesError("feishu_minutes_importer_not_verified")
+        return minute, direct
+
+    def read(self, link, actor_open_id):
+        minute, direct = self.verify_access(link, actor_open_id)
+        title = minute["title"]
+        path = f"/open-apis/minutes/v1/minutes/{link.token}"
         artifacts = self._get(path + "/artifacts")
         transcript = artifacts.get("transcript")
         if not isinstance(transcript, str) or not transcript.strip():

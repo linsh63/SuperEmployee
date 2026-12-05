@@ -209,9 +209,12 @@ class FeishuMinutesTests(unittest.TestCase):
 
     def test_rejects_non_feishu_url_and_unauthorized_binding(self):
         self.bind(f"https://demo.feishu.cn.example.com/minutes/{TOKEN}", status=422)
+        self.assertEqual(self.wire.requests, [])
         self.bind(actor=self.reader, status=403)
         self.assertFalse(self.app.state.feishu_minutes.process_next())
-        self.assertEqual(self.wire.requests, [])
+        self.assertFalse(any(request.path.endswith("/artifacts") for request in self.wire.requests))
+        with self.store.database.connect() as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM feishu_meeting_imports").fetchone()[0], 0)
 
     def test_waits_for_artifact_and_fails_closed_on_provider_denial(self):
         self.bind()

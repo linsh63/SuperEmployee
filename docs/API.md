@@ -281,12 +281,19 @@ Owner 可以在 `/changes/{id}/publish` 的显式确认请求中附带 `followup
 | `POST /teams`、`POST /teams/join` | 创建团队，或凭 `invite_code` 加入团队。加入立即获得本团队通用资料访问权。 |
 | `PATCH /teams/{team_id}`、`PATCH/DELETE /teams/{team_id}/members/{user_id}` | 团队管理员可修改名称。团队负责人可调整管理员角色或移除非负责人成员。 |
 | `POST /teams/{team_id}/projects`、`PATCH/DELETE /teams/{team_id}/projects/{project_id}` | 新建、修改或归档项目。新建时 `bound_group_ids` 含一个专属群 ID。 |
-| `PUT /teams/{team_id}/projects/{project_id}/groups`、`PUT /teams/{team_id}/projects/{project_id}/data-sources` | 分别保存专属群和额外资料来源。请求可用 `new_external_groups` 登记新的群目录项。 |
-| `GET /teams/{team_id}/projects/{project_id}/feishu-minutes/{source_id}` | 发起导入的管理员查看飞书妙记收录状态。`source_id` 是 Team 数据来源 ID。返回 `status`、`container_id` 和安全 `error`。 |
+| `PUT /teams/{team_id}/projects/{project_id}/groups` | 团队负责人或管理员保存专属群。请求可用 `new_external_groups` 登记新的群目录项。 |
+| `PUT /teams/{team_id}/projects/{project_id}/data-sources` | 管理员保存来源配置；普通项目成员可以保留全部已有来源并追加经过核验的飞书来源，不能修改或移除已有来源。 |
+| `POST /teams/{team_id}/projects/{project_id}/source-requests` | 项目成员提交新增来源进入后台核验，核验后追加到最新配置；不会覆盖等待期间其他人添加的来源。通过原 `project-requests/{request_id}` 接口查询自己发起的任务，执行和查询都会复核项目权限。 |
+| `GET /teams/{team_id}/feishu/groups` | 已绑定飞书身份的团队成员查看本人实际加入且机器人可读的群。 |
+| `GET /teams/{team_id}/projects/{project_id}/feishu-minutes/{source_id}` | 发起导入且仍有项目权限的成员查看飞书妙记收录状态。`source_id` 是 Team 数据来源 ID。返回 `status`、`container_id` 和安全 `error`。 |
 | `GET /teams/{team_id}/feishu/meetings` | 查看当前登录者邀请的会议。返回会议状态、摘要、归档容器 ID 和安全错误码。项目归档的读取沿用当前项目权限和来源绑定。 |
-| `GET /teams/{team_id}/feishu/calendar-meetings` | 已绑定飞书身份的团队管理员查看未来 30 天可绑定的视频会议。返回 `status`、`meetings`，列表项含 `meetingNumber`、`name` 和 `startsAt`。 |
+| `GET /teams/{team_id}/feishu/calendar-meetings` | 已绑定飞书身份的团队成员查看现有可读日历链路中未来 30 天可绑定的视频会议。返回 `status`、`meetings`，列表项含 `meetingNumber`、`name` 和 `startsAt`。 |
 
 日历选择器使用应用身份权限 `calendar:calendar:read` 与 `calendar:calendar.event:read`，也可用 `calendar:calendar:readonly`。`HARNESS_FEISHU_CALENDAR_IDS` 配置为逗号分隔的已授权共享日历 ID。未配置时查询应用拥有的日历。选择器仅返回可读日历中的飞书视频会议，跳过私密及已取消日程。同一会议号只显示最近一场，选中后沿用现有项目会议绑定。`status` 为 `ready`、`permission_required`、`calendar_access_required` 或 `unavailable`，保留手动粘贴入口。 [飞书权限列表](https://open.larkoffice.com/document/ukTMukTMukTM/uYTM5UjL2ETO14iNxkTN/scope-list) · [日程视图](https://open.feishu.cn/document/server-docs/calendar-v4/calendar-event/instance_view)
+
+普通成员新增群聊来源时，后端直接重查其群成员资格；新增飞书会议时，会议号必须仍在当前日历选择器返回的列表中。手填 ID、旧的选择器缓存或其他成员曾添加的会议均不能替代核验。追加来源只保存来源关联，不会授予项目成员资格或发布权限。普通成员移除或修改既有来源返回 `403 source_add_only`；未通过可见性检查的会议返回 `404 source_not_visible`。管理员的项目创建、主群配置和来源管理权限保持原有规则。
+
+额外来源群同步文本时，Worker 选择当前已核验群成员中、对关联项目仍有写入权限的成员作为接入身份，并按该身份的实际项目范围入队。团队管理员无需同时加入该来源群；当群内不再有具备对应项目权限的成员时停止接入。消息原发言者及群读者名单仍保留，来源群本身不授予项目权限。
 
 会议来源为 `feishu_minutes` 时，`externalRefId` 可填 HTTPS 妙记链接。现有表单也可直接在名称框粘贴该链接。保存项目或数据来源后，后台读取飞书产物，重复绑定同一妙记只保留一份。`imported` 表示已写入会议容器，索引状态继续通过 `/containers/{id}` 核对。
 

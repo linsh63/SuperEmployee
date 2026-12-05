@@ -8,6 +8,7 @@ from secrets import token_urlsafe
 from time import time
 
 from harness.channels.feishu_meetings import meeting_number
+from harness.channels.feishu_minutes import FeishuMinutesClient, MinutesError
 
 from .feishu_minutes import meeting_link
 from .store import StoreError, identifier
@@ -47,6 +48,13 @@ def _manage(conn, team_id, actor, *, owner=False):
         raise StoreError(404, "not_found")
     if role not in ({"owner"} if owner else {"owner", "admin"}):
         raise StoreError(403, "team_management_required")
+
+
+def _require_member(conn, team_id, actor):
+    role = team_role(conn, team_id, actor["id"])
+    if role is None:
+        raise StoreError(404, "not_found")
+    return role
 
 
 def _grant(conn, user_id, project_id, role):
@@ -118,7 +126,7 @@ class TeamService:
 
     def feishu_groups(self, actor, team_id):
         with self.store.database.connect() as conn:
-            _manage(conn, team_id, actor)
+            _require_member(conn, team_id, actor)
             open_id = self._feishu_identity(conn, team_id, actor)
             metadata = {row["id"]: bool(row["is_multi_project"]) for row in conn.execute(
                 "SELECT id, is_multi_project FROM team_groups WHERE team_id = ? AND platform = 'feishu'", (team_id,),
@@ -130,9 +138,61 @@ class TeamService:
 
     def feishu_calendar_meetings(self, actor, team_id):
         with self.store.database.connect() as conn:
-            _manage(conn, team_id, actor)
+            _require_member(conn, team_id, actor)
             self._feishu_identity(conn, team_id, actor)
         return self.feishu_setup.calendar.list_meetings()
+
+    def _source_project(self, conn, actor, team_id, project_id):
+        role = _require_member(conn, team_id, actor)
+        project = managed_project(conn, project_id)
+        if project is None or project["team_id"] != team_id or project["archived_at"] is not None:
+            raise StoreError(404, "not_found")
+        if role == "member" and project_id not in self.store._project_roles(conn, actor):
+            raise StoreError(404, "not_found")
+        return project
+
+    @staticmethod
+    def _member_additions(project, body, *, append=False):
+        existing = {source["id"]: source for source in json.loads(project["data_sources"])}
+        incoming = {source.id: source.model_dump(exclude_none=True) for source in body.data_sources}
+        if ((not append and existing.keys() - incoming.keys())
+                or any(incoming[key] != existing[key] for key in incoming.keys() & existing.keys())):
+            raise StoreError(403, "source_add_only")
+        groups = {source.externalRefId for source in body.data_sources
+                  if source.kind == "group_chat" and source.provider == "feishu"}
+        if any(group.id not in groups or group.platform != "feishu" for group in body.new_external_groups):
+            raise StoreError(403, "verified_source_required")
+        return [source for source in body.data_sources if source.id not in existing]
+
+    def _verify_member_sources(self, actor, team_id, sources):
+        if not sources:
+            return
+        with self.store.database.connect() as conn:
+            open_id = self._feishu_identity(conn, team_id, actor)
+        numbers = set()
+        for source in sources:
+            if source.kind == "group_chat" and source.provider == "feishu" and source.externalRefId:
+                self.feishu_setup.verify_group(source.externalRefId, open_id)
+            elif source.kind == "meeting" and source.provider in {"feishu_meeting", "feishu_minutes"}:
+                if number := meeting_number(source.externalRefId or source.name):
+                    numbers.add(number)
+                elif link := meeting_link(source.model_dump(exclude_none=True)):
+                    try:
+                        FeishuMinutesClient(self.feishu_setup.adapter.transport).verify_access(link, open_id)
+                    except MinutesError as error:
+                        raise StoreError(503 if error.retryable else 403, error.code) from None
+                else:
+                    raise StoreError(403, "verified_source_required")
+            else:
+                raise StoreError(403, "verified_source_required")
+        if numbers:
+            directory = self.feishu_setup.calendar.list_meetings()
+            if directory["status"] != "ready":
+                status = directory["status"]
+                raise StoreError(503 if status == "unavailable" else 403, status)
+            visible = {meeting["meetingNumber"] for meeting in directory["meetings"]}
+            if not numbers <= visible:
+                raise StoreError(404, "source_not_visible")
 
     def _verify_feishu_groups(self, actor, team_id, refs, new_groups):
         if not self.feishu_setup:
@@ -154,7 +214,12 @@ class TeamService:
         key = identifier()
         payload = body.model_dump_json()
         with self.store.database.connect(write=True) as conn:
-            _manage(conn, team_id, actor)
+            if target_project_id:
+                project = self._source_project(conn, actor, team_id, target_project_id)
+                if team_role(conn, team_id, actor["id"]) == "member":
+                    self._member_additions(project, body, append=True)
+            else:
+                _manage(conn, team_id, actor)
             self._feishu_identity(conn, team_id, actor)
             if target_project_id and not conn.execute("""
                 SELECT 1 FROM team_projects WHERE team_id = ? AND project_id = ? AND archived_at IS NULL
@@ -181,14 +246,18 @@ class TeamService:
 
     def project_request(self, actor, team_id, key):
         with self.store.database.connect() as conn:
-            _manage(conn, team_id, actor)
+            _require_member(conn, team_id, actor)
             row = conn.execute("""
-                SELECT id, status, project_id, error FROM team_project_creation_requests
+                SELECT id, status, project_id, error, target_project_id FROM team_project_creation_requests
                 WHERE id = ? AND actor_id = ? AND team_id = ?
             """, (key, actor["id"], team_id)).fetchone()
             if row is None:
                 raise StoreError(404, "not_found")
-            return dict(row)
+            if row["target_project_id"]:
+                self._source_project(conn, actor, team_id, row["target_project_id"])
+            else:
+                _manage(conn, team_id, actor)
+            return {key: row[key] for key in ("id", "status", "project_id", "error")}
 
     def process_project_request(self):
         from .team_api import ProjectInput, SourcesInput
@@ -424,7 +493,9 @@ class TeamService:
                 LEFT JOIN feishu_meeting_archives a ON a.container_id = (
                     SELECT f.container_id FROM feishu_meeting_archives f
                     WHERE f.session_id = m.id AND f.active = 1 AND f.project_id IN (SELECT value FROM json_each(?))
-                    ORDER BY f.container_id IS NOT m.container_id, f.project_id LIMIT 1
+                    ORDER BY f.container_id IS NOT (
+                        SELECT original.container_id FROM feishu_live_meetings original WHERE original.id = f.session_id
+                    ), f.project_id LIMIT 1
                 )
                 WHERE m.team_id = ? AND m.actor_id = ? AND (m.container_id IS NULL OR a.container_id IS NOT NULL)
                 ORDER BY m.invited_at DESC, m.id LIMIT 50
@@ -432,7 +503,7 @@ class TeamService:
 
     def meeting_import(self, actor, team_id, project_id, source_id):
         with self.store.database.connect() as conn:
-            _manage(conn, team_id, actor)
+            self._source_project(conn, actor, team_id, project_id)
             row = conn.execute("""
                 SELECT f.status, f.container_id, f.error FROM feishu_meeting_imports f
                 JOIN team_projects p ON p.project_id = f.project_id
@@ -478,23 +549,41 @@ class TeamService:
 
     def update_project(self, actor, team_id, project_id, operation, body=None, *, source_request=None):
         verified = set()
-        if self.feishu_setup and operation in {"sources", "group"}:
+        member_sources = False
+        if operation == "sources" or (self.feishu_setup and operation == "group"):
             with self.store.database.connect() as conn:
-                _manage(conn, team_id, actor)
-                prior = managed_project(conn, project_id)
+                if operation == "sources":
+                    prior = self._source_project(conn, actor, team_id, project_id)
+                    member_sources = team_role(conn, team_id, actor["id"]) == "member"
+                    additions = self._member_additions(prior, body, append=bool(source_request)) if member_sources else []
+                else:
+                    _manage(conn, team_id, actor)
+                    prior = managed_project(conn, project_id)
                 if prior is None or prior["team_id"] != team_id or prior["archived_at"] is not None:
                     raise StoreError(404, "not_found")
-            if operation == "sources":
+            if member_sources:
+                self._verify_member_sources(actor, team_id, additions)
+            elif self.feishu_setup and operation == "sources":
                 existing = {source.get("externalRefId") for source in json.loads(prior["data_sources"])
                             if source["kind"] == "group_chat" and source["provider"] == "feishu"}
                 refs = [source.externalRefId for source in body.data_sources
                         if source.kind == "group_chat" and source.externalRefId not in existing]
-            else:
+                verified = self._verify_feishu_groups(actor, team_id, refs, body.new_external_groups)
+            elif self.feishu_setup:
                 refs = [group for group in body.bound_group_ids if group != prior["main_group_id"]]
-            verified = self._verify_feishu_groups(actor, team_id, refs, body.new_external_groups)
+                verified = self._verify_feishu_groups(actor, team_id, refs, body.new_external_groups)
         with self.store.database.connect(write=True) as conn:
-            _manage(conn, team_id, actor)
-            row = managed_project(conn, project_id)
+            if operation == "sources":
+                row = self._source_project(conn, actor, team_id, project_id)
+                if team_role(conn, team_id, actor["id"]) == "member":
+                    if not member_sources:
+                        raise StoreError(403, "source_permission_changed")
+                    if row["data_sources"] != prior["data_sources"]:
+                        raise StoreError(409, "source_configuration_changed")
+                    self._member_additions(row, body, append=bool(source_request))
+            else:
+                _manage(conn, team_id, actor)
+                row = managed_project(conn, project_id)
             if row is None or row["team_id"] != team_id or row["archived_at"] is not None:
                 raise StoreError(404, "not_found")
             if operation == "metadata":
