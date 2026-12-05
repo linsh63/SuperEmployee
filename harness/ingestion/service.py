@@ -120,14 +120,7 @@ class MixedIngestion:
         row = connection.execute(f"""
             SELECT c.* FROM containers AS c JOIN container_readers AS a ON a.container_id = c.id
             WHERE c.id = ? AND a.user_id = ? AND {CONTAINER_READER_ACCESS}
-              AND NOT EXISTS (
-                SELECT 1 FROM room_messages m JOIN feishu_source_rooms room ON room.room_id = m.room_id
-                JOIN container_projects p ON p.container_id = m.container_id
-                WHERE m.container_id = c.id AND NOT EXISTS (
-                    SELECT 1 FROM team_feishu_sources active WHERE active.team_id = room.team_id
-                        AND active.chat_id = room.chat_id AND active.project_id = p.project_id
-                )
-              )
+              AND NOT EXISTS (SELECT 1 FROM inactive_feishu_message_projects f WHERE f.container_id = c.id)
         """, (container_id, actor["id"])).fetchone()
         roles = self.store._project_roles(connection, actor)
         projects = {item["project_id"] for item in connection.execute(

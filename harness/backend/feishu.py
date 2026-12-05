@@ -322,7 +322,7 @@ class FeishuWorker:
         elif not job["question"]:
             self.group.post_message(actor, job["room_id"], event.message_id, event.text, job["id"],
                                     occurred_at=event.occurred_at.timestamp() if event.occurred_at else None,
-                                    source_operator_id=self.operator_id if additional else None)
+                                    source_operator_id=self.operator_id if additional or primary else None)
         else:
             self._answer(job, actor, members, complete, primary)
 
@@ -455,12 +455,13 @@ class FeishuWorker:
         return intent
 
     def _answer(self, job, actor, members, complete, primary):
+        question = job["question"]
         with self.store.database.connect() as conn:
             if conn.execute("SELECT 1 FROM feishu_deliveries WHERE event_id = ?", (job["id"],)).fetchone():
                 return
-            files = self._files(conn, actor, job["room_id"])
-        intent = self._file_intent(job["question"], files)
-        file = files.get(intent.file_id)
+            files = self._files(conn, actor, job["room_id"]) if FILE_TRANSFER.search(question) else {}
+        intent = self._file_intent(question, files)
+        file = files.get(intent.file_id) if intent.kind != "answer" else None
         if file and complete and file["source_id"]:
             with self.store.database.connect() as conn:
                 try:
@@ -481,10 +482,9 @@ class FeishuWorker:
             else:
                 text = "找到了这份文件。"
         else:
-            scope = ({"kind": "projects", "project_ids": [primary]} if primary
-                     else self.group.scope(actor, job["room_id"], None))
-            result = self.qa.answer(actor, job["question"], scope, request_id=job["id"],
-                                    search_first=True, evidence_mode="records")
+            allowed_projects = [primary] if primary else self.group.scope(actor, job["room_id"], None)["project_ids"]
+            result = self.qa.answer(actor, question, None, request_id=job["id"],
+                                    search_first=True, evidence_mode="records", allowed_projects=allowed_projects)
             run_id = result["run_id"]
             text = result["answer"]
         with self.store.database.connect(write=True) as conn:
@@ -546,6 +546,8 @@ class FeishuWorker:
             actor = self.store.actor_by_id(conn, job["actor_id"])
             primary = self._primary_project(conn, job["room_id"], event.conversation_id)
             record = self.qa._run(conn, actor, run_id)
+            if record.get("request_type") == "clarify" and not record["context_refs"]:
+                return record["answer"], False
             if record["status"] == "clarify" and (record["context_refs"] or not primary):
                 return "请补充你想问的项目或具体事项。", False
             if not record["context_refs"]:

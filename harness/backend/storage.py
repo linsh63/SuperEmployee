@@ -14,7 +14,7 @@ from .feishu_schema import SCHEMA as FEISHU_SCHEMA
 from .matter_schema import SCHEMA as MATTER_SCHEMA
 from .runtime import measure
 from .space_schema import SCHEMA as SPACE_SCHEMA
-from .team_schema import SCHEMA as TEAM_SCHEMA
+from .team_schema import MEETING_ARCHIVES_VIEW, SCHEMA as TEAM_SCHEMA
 
 
 OUTBOX_TABLE = """
@@ -236,6 +236,10 @@ class Database:
             with connection:
                 connection.execute("BEGIN IMMEDIATE")
                 self._ensure_outbox(connection)
+                view = connection.execute("SELECT sql FROM sqlite_master WHERE name = 'feishu_meeting_archives'").fetchone()
+                if view and "feishu_live_meeting_projects" not in view[0]:
+                    connection.execute("DROP VIEW feishu_meeting_archives")
+                connection.execute(MEETING_ARCHIVES_VIEW)
                 additions = {
                     "team_project_creation_requests": {"target_project_id": "TEXT REFERENCES projects(id)"},
                     "chat_sessions": {"title_pending": "INTEGER NOT NULL DEFAULT 0"},

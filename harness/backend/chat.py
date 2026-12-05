@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from functools import cache, partial
 import json
 import re
 from time import perf_counter, time
@@ -112,37 +113,37 @@ class Chat:
         self.store, self.qa = store, qa
         self.space = Space(store)
 
-    def _source_names(self, actor, keys):
-        names = []
-        for key in keys:
-            try:
-                source = self.store.source_info(actor, key)
-            except StoreError as error:
-                if error.status != 404:
-                    raise
-                continue
-            origin = source.get("origin", {})
-            names.append(origin.get("container_name") or source["name"])
-        return list(dict.fromkeys(names))
+    def _source_name(self, actor, key):
+        try:
+            source = self.store.source_info(actor, key)
+        except StoreError as error:
+            if error.status != 404:
+                raise
+            return None
+        return source.get("origin", {}).get("container_name") or source["name"]
 
-    def _reply(self, conn, actor, record, replacements=None):
+    def _source_names(self, actor, keys, name_of=None):
+        name_of = name_of or partial(self._source_name, actor)
+        return list(dict.fromkeys(name for key in keys if (name := name_of(key))))
+
+    def _reply(self, conn, actor, record, replacements=None, *, name_of=None, display_of=None):
         replacements = replacements or {}
         answer = _public_answer(record, conn, self.store.blobs,
                                 source_names=lambda keys: self._source_names(
-                                    actor, [replacements.get(key, key) for key in keys]))
+                                    actor, [replacements.get(key, key) for key in keys], name_of))
         for citation in answer["citations"]:
             citation["source_id"] = replacements.get(citation["source_id"], citation["source_id"])
-        self._citation_display(actor, answer["citations"])
+        self._citation_display(actor, answer["citations"], display_of)
         return answer
 
-    def _history_reply(self, conn, actor, team_id, record, version_cache):
+    def _history_reply(self, conn, actor, team_id, record, version_cache, reply):
         try:
             self.qa._validate_record(conn, actor, record)
         except StoreError as error:
             if error.status != 404:
                 raise
         else:
-            return self._reply(conn, actor, record)
+            return reply(record)
 
         def current(source_id):
             if source_id not in version_cache:
@@ -176,25 +177,23 @@ class Chat:
             citations = [evidence(ref) for ref in record["citations"]]
             if not citations or self.qa.retriever.evidence_visible(conn, actor, record["projects"], citations):
                 # Keep the original chunk IDs for saved snippets and inline citation positions.
-                return self._reply(conn, actor, record, version_cache)
+                return reply(record, version_cache)
         return {"run_id": record["run_id"], "status": "insufficient_evidence", "citations": [],
                 "answer": "这条历史答复的引用资料已更新或不可访问，请重新提问。"}
 
-    def _citation_display(self, actor, citations):
-        by_source = {}
+    def _citation_metadata(self, actor, key):
+        try:
+            item = self.space.detail(actor, key, include_content=False)
+        except StoreError as error:
+            if error.status != 404:
+                raise
+            return None
+        return {"title": item["title"], "kind": item["type"], "project_name": next(iter(item["tags"]), None)}
+
+    def _citation_display(self, actor, citations, display_of=None):
+        display_of = display_of or cache(partial(self._citation_metadata, actor))
         for citation in citations:
-            key = citation["source_id"]
-            if key not in by_source:
-                try:
-                    item = self.space.detail(actor, key, include_content=False)
-                except StoreError as error:
-                    if error.status != 404:
-                        raise
-                    by_source[key] = None
-                else:
-                    by_source[key] = {"title": item["title"], "kind": item["type"],
-                                      "project_name": next(iter(item["tags"]), None)}
-            citation["display"] = by_source[key]
+            citation["display"] = display_of(citation["source_id"])
 
     @staticmethod
     def _session(conn, actor, session_id, team_id):
@@ -373,6 +372,9 @@ class Chat:
     def list(self, actor, team_id):
         with self.store.database.connect() as conn:
             _check_team(conn, actor, team_id)
+            # Deduplicate presentation lookups within this request. Each turn still validates its evidence.
+            reply = partial(self._reply, conn, actor, name_of=cache(partial(self._source_name, actor)),
+                            display_of=cache(partial(self._citation_metadata, actor)))
             sessions = conn.execute("""
                 SELECT id, title, conversation_id, updated_at FROM chat_sessions
                 WHERE actor_id = ? AND team_id = ? AND deleted_at IS NULL
@@ -389,7 +391,7 @@ class Chat:
                     record = json.loads(row["record"])
                     if record["status"] != "failed":
                         turns.append({"question": record["question"], "created_at": row["created_at"],
-                                      "reply": self._history_reply(conn, actor, team_id, record, version_cache)})
+                                      "reply": self._history_reply(conn, actor, team_id, record, version_cache, reply)})
                 response.append({"id": session["id"], "title": session["title"],
                                  "updated_at": session["updated_at"], "turns": turns})
             return response

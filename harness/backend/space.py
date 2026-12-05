@@ -282,16 +282,13 @@ class Space:
             WHERE COALESCE(extra.team_id, main.team_id) = :team
                 AND (:key IS NULL OR c.id = :key)
                 AND {CONTAINER_READER_ACCESS}
+                AND NOT EXISTS (SELECT 1 FROM inactive_feishu_message_projects inactive WHERE inactive.container_id = c.id)
                 AND EXISTS (SELECT 1 FROM container_projects p WHERE p.container_id = c.id)
                 AND NOT EXISTS (
                     SELECT 1 FROM container_projects p LEFT JOIN team_projects project
                         ON project.project_id = p.project_id AND project.team_id = :team AND project.archived_at IS NULL
                     WHERE p.container_id = c.id AND (
                         project.project_id IS NULL OR p.project_id NOT IN (SELECT value FROM json_each(:roles))
-                        OR (extra.room_id IS NOT NULL AND NOT EXISTS (
-                            SELECT 1 FROM team_feishu_sources active WHERE active.team_id = :team
-                                AND active.chat_id = f.chat_id AND active.project_id = p.project_id
-                        ))
                     )
                 )
                 AND (:key IS NOT NULL OR NOT EXISTS (

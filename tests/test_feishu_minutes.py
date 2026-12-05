@@ -30,6 +30,7 @@ class MinutesWire:
         if request.path.endswith("/members"):
             return {"code": self.collaborators_code, "data": {"items": [
                 {"member_id": "ou_reader", "member_type": "openid", "perm": "view"},
+                {"member_id": "ou_reader_adjacent", "member_type": "openid", "perm": "view"},
                 {"member_id": "ou_unshared", "member_type": "openid", "perm": "view", "external_label": True},
             ]}}
         if request.path.endswith("/artifacts"):
@@ -172,6 +173,39 @@ class FeishuMinutesTests(unittest.TestCase):
         self.assertEqual(self.call("GET", self.space, self.reader), [])
         self.assertEqual(qa.search(self.reader, [self.project], "验收日期")[0], [])
         self.call("GET", f"/containers/{imported['container_id']}/raw", self.reader, 404)
+
+    def test_same_minutes_can_be_imported_into_two_projects_with_separate_access(self):
+        paths = f"/teams/{self.team['id']}/projects"
+        second = self.call("POST", paths, self.owner, 201, {
+            "name": "交付", "bound_group_ids": ["delivery"], "new_external_groups": [{
+                "id": "delivery", "platform": "internal", "platformLabel": "站内",
+                "groupName": "交付", "isMultiProject": False,
+            }],
+        })["id"]
+        with self.store.database.connect(write=True) as conn:
+            conn.executemany("INSERT INTO memberships VALUES (?, ?, 'member')", [
+                (self.owner["id"], second), (self.adjacent["id"], second), (self.unshared["id"], second),
+            ])
+        second_path = f"{paths}/{second}/data-sources"
+        self.bind()
+        self.call("PUT", second_path, self.owner, 204, {"data_sources": [{
+            "id": "meeting-2", "kind": "meeting", "provider": "feishu_minutes", "providerLabel": "飞书妙记",
+            "name": "飞书妙记", "externalRefId": URL,
+        }]})
+        self.assertTrue(self.app.state.feishu_minutes.process_next())
+        self.assertTrue(self.app.state.feishu_minutes.process_next())
+        self.assertFalse(self.app.state.feishu_minutes.process_next())
+        self.assertEqual(len(self.wire.requests), 6)
+        self.drain()
+        first_item, = self.call("GET", self.space, self.reader)
+        second_item, = self.call("GET", self.space, self.adjacent)
+        self.assertEqual((first_item["projectId"], second_item["projectId"]), (self.project, second))
+        self.call("GET", f"/space/items/{first_item['id']}", self.adjacent, 404)
+        self.call("GET", f"/space/items/{second_item['id']}", self.unshared, 404)
+        self.call("PUT", self.path + "/data-sources", self.owner, 204, {"data_sources": []})
+        self.assertEqual(self.call("GET", self.space, self.reader), [])
+        remaining, = self.call("GET", self.space, self.adjacent)
+        self.assertEqual(remaining["id"], second_item["id"])
 
     def test_rejects_non_feishu_url_and_unauthorized_binding(self):
         self.bind(f"https://demo.feishu.cn.example.com/minutes/{TOKEN}", status=422)

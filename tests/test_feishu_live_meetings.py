@@ -65,10 +65,18 @@ class LiveMeetingsTests(unittest.TestCase):
         self.assertEqual(response.status_code, expected, response.text)
         return response.json() if response.content else None
 
-    def binding(self, *, enabled=True):
+    def binding(self, *, enabled=True, project=None):
         sources = [{"id": "upcoming", "kind": "meeting", "provider": "feishu_minutes", "providerLabel": "飞书妙记",
                     "name": "https://vc.feishu.cn/j/123456789"}] if enabled else []
-        self.request("PUT", self.source_path, 204, {"data_sources": sources})
+        path = f"{self.project_path}/{project}/data-sources" if project else self.source_path
+        self.request("PUT", path, 204, {"data_sources": sources})
+
+    def project(self, name, group):
+        return self.request("POST", self.project_path, 201, {
+            "name": name, "bound_group_ids": [group], "new_external_groups": [
+                {"id": group, "platform": "internal", "platformLabel": "站内", "groupName": name, "isMultiProject": False},
+            ],
+        })["id"]
 
     def payload(self, name, body, *, event_id="event-1", timestamp=None, tenant=TENANT):
         stamp = self.now * 1000 if timestamp is None else timestamp
@@ -151,6 +159,55 @@ class LiveMeetingsTests(unittest.TestCase):
         for caption in ("运营周五交接。", "下周安排联调。"):
             self.assertEqual(sum(caption in item["content"] for item in items), 1)
         self.assertEqual(self.request("GET", space, reader=True), [])
+
+    def test_shared_meeting_joins_once_and_archives_independently_for_bound_projects(self):
+        second = self.project("运营项目", "operations")
+        later = self.project("仅下场生效", "later")
+        unverified = self.project("未授权项目", "unverified")
+        with self.store.database.connect(write=True) as conn:
+            conn.executemany("INSERT INTO memberships VALUES (?, ?, 'member')", [
+                (self.owner["id"], second), (self.owner["id"], later), (self.reader["id"], second),
+            ])
+        for project in (self.project_id, second, unverified):
+            self.binding(project=project)
+        self.worker.auto_join_bound_meetings = True
+        self.assertTrue(self.worker.accept(self.enterprise()))
+        self.assertFalse(self.worker.accept(self.enterprise()))
+        self.binding(project=later)
+        self.assertTrue(self.worker.process_next())
+        self.assertTrue(self.worker.accept(self.enterprise("ended")))
+        self.transport.return_value = {"code": 0, "data": {"events": [{
+            "event_id": "caption", "payload": {"activity_event_type": "transcript_received", "meeting": {"id": MEETING},
+            "transcript_received_items": [{"sentence_id": "s1", "text": "两个项目周五交接。"}]},
+        }]}}
+        self.assertTrue(self.worker.process_next())
+        self.now += 10
+        self.assertTrue(self.worker.process_next())
+        self.assertEqual(sum(call.args[0].path.endswith('/bots/join') for call in self.transport.call_args_list), 1)
+        self.model.complete_json.assert_called_once()
+        space = f"/space/items?team_id={self.team_id}"
+        items = self.request("GET", space)
+        self.assertEqual({item["projectId"] for item in items}, {self.project_id, second})
+        self.assertTrue(all("两个项目周五交接。" in item["content"] for item in items))
+        self.assertEqual(self.request("GET", space, reader=True), [])
+        while self.app.state.mixed.process_next():
+            pass
+        while self.store.process_next():
+            pass
+        while self.app.state.qa.retriever.index_next():
+            pass
+        primary, = self.request("GET", self.sessions_path)
+        by_project = {item["projectId"]: item for item in self.request("GET", space)}
+        self.assertTrue(all(item["sourceIds"] for item in by_project.values()))
+        self.binding(project=primary["project_id"], enabled=False)
+        surviving, = self.request("GET", space)
+        session, = self.request("GET", self.sessions_path)
+        self.assertEqual(session["container_id"], surviving["id"])
+        self.assertNotEqual(surviving["projectId"], primary["project_id"])
+        for source in by_project[primary["project_id"]]["sourceIds"]:
+            self.request("GET", f"/sources/{source}/raw", 404)
+        evidence, _ = self.app.state.qa.retriever.search(self.owner, [surviving["projectId"]], "周五交接")
+        self.assertTrue(any("两个项目周五交接。" in item["text"] for item in evidence))
 
     def test_feishu_clock_with_host_skew_accepts_fresh_event_and_rejects_replay(self):
         self.binding()

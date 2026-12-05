@@ -284,12 +284,15 @@ Owner 可以在 `/changes/{id}/publish` 的显式确认请求中附带 `followup
 | `PUT /teams/{team_id}/projects/{project_id}/groups`、`PUT /teams/{team_id}/projects/{project_id}/data-sources` | 分别保存专属群和额外资料来源。请求可用 `new_external_groups` 登记新的群目录项。 |
 | `GET /teams/{team_id}/projects/{project_id}/feishu-minutes/{source_id}` | 发起导入的管理员查看飞书妙记收录状态。`source_id` 是 Team 数据来源 ID。返回 `status`、`container_id` 和安全 `error`。 |
 | `GET /teams/{team_id}/feishu/meetings` | 查看当前登录者邀请的会议。返回会议状态、摘要、归档容器 ID 和安全错误码。项目归档的读取沿用当前项目权限和来源绑定。 |
+| `GET /teams/{team_id}/feishu/calendar-meetings` | 已绑定飞书身份的团队管理员查看未来 30 天可绑定的视频会议。返回 `status`、`meetings`，列表项含 `meetingNumber`、`name` 和 `startsAt`。 |
+
+日历选择器使用应用身份权限 `calendar:calendar:read` 与 `calendar:calendar.event:read`，也可用 `calendar:calendar:readonly`。`HARNESS_FEISHU_CALENDAR_IDS` 配置为逗号分隔的已授权共享日历 ID。未配置时查询应用拥有的日历。选择器仅返回可读日历中的飞书视频会议，跳过私密及已取消日程。同一会议号只显示最近一场，选中后沿用现有项目会议绑定。`status` 为 `ready`、`permission_required`、`calendar_access_required` 或 `unavailable`，保留手动粘贴入口。 [飞书权限列表](https://open.larkoffice.com/document/ukTMukTMukTM/uYTM5UjL2ETO14iNxkTN/scope-list) · [日程视图](https://open.feishu.cn/document/server-docs/calendar-v4/calendar-event/instance_view)
 
 会议来源为 `feishu_minutes` 时，`externalRefId` 可填 HTTPS 妙记链接。现有表单也可直接在名称框粘贴该链接。保存项目或数据来源后，后台读取飞书产物，重复绑定同一妙记只保留一份。`imported` 表示已写入会议容器，索引状态继续通过 `/containers/{id}` 核对。
 
 收录者须有项目访问权，且其绑定的飞书身份是妙记所有者或直接可编辑协作者。资料可读范围取飞书直接协作者核验结果和站内项目权限的交集。若飞书允许应用读取妙记，却因分享权限拒绝列出协作者，只有已绑定且通过核验的妙记所有者可以收录和读取。解除来源绑定立即撤下 Space 资料和检索引用。首版保存导入时的协作者名单。 [飞书妙记产物](https://github.com/larksuite/cli/blob/main/skills/lark-meeting/references/lark-minutes-detail.md) · [飞书妙记权限设置](https://www.feishu.cn/hc/zh-CN/articles/821155971912-设置妙记权限)
 
-现有飞书会议来源输入框也接受九位会议号或官方会议链接，并保存为 `feishu_meeting`。同一团队内的一个会议号归属一个项目。打开飞书 Worker 的 `--meeting-team-id` 后，它在同一长连接上接收 `vc.bot.meeting_invited_v1`，核验主持人的飞书绑定和团队角色，入会后主动轮询字幕，散会后自动整理摘要。绑定项目的会议进入 Space，先仅对已核验的邀请者开放。未绑定的会议摘要保留在邀请者的会议记录中。 [飞书会议频道](https://github.com/larksuite/channel-sdk-python/blob/main/docs/meeting-channel.md)
+现有飞书会议来源输入框也接受九位会议号或官方会议链接，并保存为 `feishu_meeting`。同一团队内的多个项目可以绑定同一个会议号或妙记链接，每个项目单独校验读者和解绑。打开飞书 Worker 的 `--meeting-team-id` 后，它在同一长连接上接收 `vc.bot.meeting_invited_v1`，核验主持人的飞书绑定和团队角色，入会后主动轮询字幕，散会后自动整理摘要。同场会议只入会和生成一次摘要，按主持人有权且开始时已绑定的项目分别归档。归档前再次核验绑定和权限。绑定项目的会议进入 Space，先仅对已核验的邀请者或主持人开放。未绑定的会议摘要保留在邀请者的会议记录中。 [飞书会议频道](https://github.com/larksuite/channel-sdk-python/blob/main/docs/meeting-channel.md)
 
 项目专属群可用 `@SuperEmployee 加入会议 <九位会议号或官方会议链接>` 发起相同任务。仅接受该项目内已验证的团队负责人或管理员发出的显式指令。机器人在群中确认请求已受理，会议内容仍沿用前述归档范围。
 
@@ -297,7 +300,9 @@ Owner 可以在 `/changes/{id}/publish` 的显式确认请求中附带 `followup
 
 当测试应用未订阅会议事件时，可在现有 Worker 命令上追加 `--meeting-team-id <team-id> --join-meeting <九位会议号或链接>`。现有配置中的 `operator_email` 必须对应已绑定的团队负责人或管理员。该命令显式启动一场会议的 Bot 入会与字幕轮询，按游标和事件 ID 去重，Bot 离开或会议结束后归档实际收到的字幕。 [飞书会中事件查询](https://github.com/larksuite/cli/blob/main/skills/lark-meeting/references/lark-vc-meeting-events.md)
 
-群目录项只保存配置。飞书 Worker 依据已配置的应用、租户、群 ID、预绑定账号及完整成员名单核验进群事件，之后才为已经加入团队的账号授予项目权限。额外数据源登记不触发成员授权。已连接的专属飞书群换绑返回 409，以便先处理渠道解绑。
+群目录项只保存配置。飞书 Worker 依据已配置的应用、租户、群 ID、预绑定账号及完整成员名单核验进群事件，之后才为已经加入团队的账号授予项目权限。专属群可以添加为团队其他项目的数据来源，新增文本按当前配置归属，读取仍须同时满足群受众和项目权限。额外数据源登记不触发成员授权，解除关联后该项目的来源片段即时失效。已连接的专属飞书群换绑返回 409，以便先处理渠道解绑。
+
+飞书群内 `@SuperEmployee` 的文本答复复用网页版 Chat 的意图分流。寒暄直接回应，工作问题使用当前群和提问者授权的项目范围检索。显式索取文件时沿用飞书发送流程，也可在同一轮提问并索取原件。上传和发送前检查群成员名单及文件可见权限。
 
 ## 11. Space 资料与个人标签
 

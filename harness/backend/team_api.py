@@ -80,6 +80,10 @@ def team_routes(teams, current_user):
     def feishu_groups(team_id: str, actor: Actor):
         return teams.feishu_groups(actor, team_id)
 
+    @router.get("/{team_id}/feishu/calendar-meetings")
+    def feishu_calendar_meetings(team_id: str, actor: Actor):
+        return teams.feishu_calendar_meetings(actor, team_id)
+
     @router.get("/{team_id}/feishu/meetings")
     def feishu_meetings(team_id: str, actor: Actor):
         return teams.live_meetings(actor, team_id)

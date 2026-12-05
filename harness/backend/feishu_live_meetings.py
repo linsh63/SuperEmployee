@@ -89,16 +89,25 @@ class FeishuLiveMeetings:
         actor = self._inviter(conn, session["inviter_open_id"])
         return actor is not None and actor["user_id"] == session["actor_id"]
 
-    def _binding(self, conn, number, actor_id):
-        rows = conn.execute("""
+    def _bound_projects(self, conn, number):
+        return tuple(row["project_id"] for row in conn.execute("""
             SELECT DISTINCT b.project_id FROM team_feishu_meeting_bindings b
-            WHERE b.team_id = ? AND b.meeting_no = ?
-        """, (self.identity[2], number)).fetchall()
-        if len(rows) != 1:
-            return None
-        project = rows[0]["project_id"]
+            WHERE b.team_id = ? AND b.meeting_no = ? ORDER BY b.project_id
+        """, (self.identity[2], number)))
+
+    def _allowed_projects(self, conn, number, actor_id):
         actor = self.store.actor_by_id(conn, actor_id)
-        return project if project in self.store._project_roles(conn, actor) else None
+        roles = self.store._project_roles(conn, actor)
+        return tuple(project for project in self._bound_projects(conn, number) if project in roles)
+
+    def _session_projects(self, conn, session):
+        # The session's primary project also covers rows created before the project snapshot existed.
+        snapshot = {row[0] for row in conn.execute(
+            "SELECT project_id FROM feishu_live_meeting_projects WHERE session_id = ?", (session["id"],),
+        )}
+        snapshot.add(session["project_id"])
+        return tuple(project for project in self._allowed_projects(conn, session["meeting_no"], session["actor_id"])
+                     if project in snapshot)
 
     def queue_number(self, actor_id, value, *, request_id=None, project_id=None):
         number = meeting_number(value)
@@ -121,9 +130,8 @@ class FeishuLiveMeetings:
                 current = self.store.actor_by_id(conn, actor_id)
                 if not managed or project_id not in self.store._project_roles(conn, current):
                     raise StoreError(403, "meeting_project_unverified")
-                if conn.execute("""
-                    SELECT 1 FROM team_feishu_meeting_bindings WHERE team_id = ? AND meeting_no = ? AND project_id != ?
-                """, (team, number, project_id)).fetchone():
+                bound = self._bound_projects(conn, number)
+                if bound and project_id not in bound:
                     raise StoreError(409, "meeting_bound_elsewhere")
             key = sha256(f"feishu-meeting:{app}:{tenant}:{team}:{request_id}".encode()).hexdigest()[:32] if request_id else identifier()
             if request_id and conn.execute("""
@@ -205,9 +213,6 @@ class FeishuLiveMeetings:
         if actor is None:
             logger.info("feishu_auto_join_skipped reason=host_unverified")
             return False
-        if not self._binding(conn, number, actor["user_id"]):
-            logger.info("feishu_auto_join_skipped reason=project_binding_unverified")
-            return False
         return self._queue_push(conn, meeting, meeting_id, number, actor["user_id"], host, stamp, now, auto=True)
 
     def _accept_invite(self, conn, body, stamp):
@@ -229,6 +234,10 @@ class FeishuLiveMeetings:
                                 call_id=_text(body.get("call_id"), 256) or None)
 
     def _queue_push(self, conn, meeting, meeting_id, number, actor_id, open_id, stamp, now, *, call_id=None, auto=False):
+        projects = self._allowed_projects(conn, number, actor_id)
+        if auto and not projects:
+            logger.info("feishu_auto_join_skipped reason=project_binding_unverified")
+            return False
         if conn.execute("""
             SELECT 1 FROM feishu_live_meetings m
             WHERE m.app_id = ? AND m.tenant_id = ? AND m.team_id = ? AND m.meeting_no = ?
@@ -238,22 +247,28 @@ class FeishuLiveMeetings:
         key = identifier()
         queued = self._enqueue(conn, key, meeting_id, number, actor_id, open_id,
                                _text(meeting.get("topic"), 200) or "飞书会议", call_id,
-                               stamp / 1000, now)
+                               stamp / 1000, now, projects=projects)
         if queued and (auto or self.poll_invites):
             conn.execute("INSERT INTO feishu_live_polls(session_id) VALUES (?)", (key,))
         if queued and auto:
             conn.execute("INSERT INTO feishu_live_auto_joins(session_id) VALUES (?)", (key,))
         return queued
 
-    def _enqueue(self, conn, key, meeting_id, number, actor_id, inviter, title, call_id, invited_at, now):
-        return bool(conn.execute("""
+    def _enqueue(self, conn, key, meeting_id, number, actor_id, inviter, title, call_id, invited_at, now, *, projects=None):
+        if projects is None:
+            projects = self._allowed_projects(conn, number, actor_id)
+        queued = conn.execute("""
             INSERT INTO feishu_live_meetings
                 (id, app_id, tenant_id, team_id, meeting_id, meeting_no, actor_id, inviter_open_id,
                  project_id, title, call_id, invited_at, available_at, status)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued')
             ON CONFLICT(app_id, tenant_id, meeting_id) DO NOTHING
-        """, (key, *self.identity, meeting_id, number, actor_id, inviter, self._binding(conn, number, actor_id),
-              title, call_id, invited_at, now)).rowcount)
+        """, (key, *self.identity, meeting_id, number, actor_id, inviter, projects[0] if projects else None,
+              title, call_id, invited_at, now)).rowcount != 0
+        if queued:
+            conn.executemany("INSERT INTO feishu_live_meeting_projects(session_id, project_id) VALUES (?, ?)",
+                             ((key, project) for project in projects))
+        return queued
 
     def _accept_captions(self, conn, body, stamp, *, poll_session=None):
         activities = body.get("meeting_activity_items")
@@ -342,8 +357,7 @@ class FeishuLiveMeetings:
             if not self._matches_inviter(conn, session):
                 error = "meeting_access_revoked"
             if conn.execute("SELECT 1 FROM feishu_live_auto_joins WHERE session_id = ?", (session["id"],)).fetchone() and (
-                not self.auto_join_bound_meetings or not session["project_id"]
-                or session["project_id"] != self._binding(conn, session["meeting_no"], session["actor_id"])
+                not self.auto_join_bound_meetings or not self._session_projects(conn, session)
             ):
                 error = error or "meeting_project_unverified"
             if not conn.execute("SELECT 1 FROM feishu_live_meetings WHERE id = ? AND lease_token = ?",
@@ -516,8 +530,7 @@ class FeishuLiveMeetings:
             error = session["error"]
         if len(records) < len(captions) or len(captions) == MAX_CAPTIONS:
             summary = "原文归档达到容量上限，保留可索引的前段发言。\n\n" + summary
-        project_id = session["project_id"]
-        if project_id:
+        if session["project_id"]:
             content = json.dumps({"minutes": records, "summary": summary}, ensure_ascii=False).encode("utf-8")
             digest = self.store.blobs.put(content)
         with self.store.database.connect(write=True) as conn:
@@ -527,16 +540,24 @@ class FeishuLiveMeetings:
             if not self._matches_inviter(conn, session):
                 self._update(conn, session, "failed", "meeting_access_revoked")
                 return
-            current = self._binding(conn, session["meeting_no"], session["actor_id"])
-            if not project_id or project_id != current:
+            projects = self._session_projects(conn, session)
+            if not projects:
                 self._update(conn, session, "private", error, summary=summary)
                 return
             title = re.sub(r"[\\/\x00-\x1f]+", " ", session["title"]).strip()[:140] or "飞书会议"
             actor = self.store.actor_by_id(conn, session["actor_id"])
-            fingerprint = sha256(f"feishu-live-meeting:{session['id']}:{digest}".encode()).hexdigest()
-            container = self.mixed._enqueue(conn, actor, title + ".json", "meeting", digest, fingerprint,
-                                            [project_id], [actor["id"]], {}, {}, session["id"])
-            self._update(conn, session, "archived", error, summary=summary, project_id=project_id, container_id=container)
+            containers = []
+            for project in projects:
+                fingerprint = sha256(f"feishu-live-meeting:{session['id']}:{project}:{digest}".encode()).hexdigest()
+                container = self.mixed._enqueue(conn, actor, title + ".json", "meeting", digest, fingerprint,
+                                                [project], [actor["id"]], {}, {}, session["id"])
+                conn.execute("""
+                    INSERT INTO feishu_live_meeting_projects VALUES (?, ?, ?)
+                    ON CONFLICT(session_id, project_id) DO UPDATE SET container_id = excluded.container_id
+                """, (session["id"], project, container))
+                containers.append(container)
+            self._update(conn, session, "archived", error, summary=summary,
+                         project_id=projects[0], container_id=containers[0])
 
     def process_next(self, *, session_id=None):
         session = self._claim(session_id)

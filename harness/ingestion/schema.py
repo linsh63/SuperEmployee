@@ -158,15 +158,10 @@ PROJECTION_ACCESS += """ AND NOT EXISTS (
     )
 )"""
 
-# Source-only Feishu rooms are selected per project in Team. Unlinking a group
-# must immediately exclude its projections, including cached citations.
+# Unlinking an additional group source excludes its project projections and citations.
 PROJECTION_ACCESS += """ AND NOT EXISTS (
     SELECT 1 FROM source_projections p
     JOIN segments g ON g.id = p.segment_id
-    JOIN room_messages m ON m.container_id = g.container_id
-    JOIN feishu_source_rooms room ON room.room_id = m.room_id
-    WHERE p.source_id = s.id AND NOT EXISTS (
-        SELECT 1 FROM team_feishu_sources active WHERE active.team_id = room.team_id
-            AND active.chat_id = room.chat_id AND active.project_id = s.project_id
-    )
+    JOIN inactive_feishu_message_projects f ON f.container_id = g.container_id AND f.project_id = s.project_id
+    WHERE p.source_id = s.id
 )"""

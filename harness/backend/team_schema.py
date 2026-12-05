@@ -70,6 +70,17 @@ CREATE VIEW IF NOT EXISTS team_feishu_sources AS
         AND source_group.team_id = project.team_id AND source_group.platform = 'feishu'
     WHERE project.archived_at IS NULL AND json_extract(source.value, '$.kind') = 'group_chat'
         AND json_extract(source.value, '$.provider') = 'feishu';
+CREATE VIEW IF NOT EXISTS inactive_feishu_message_projects AS
+    SELECT m.container_id, p.project_id FROM room_messages m
+    JOIN feishu_rooms f ON f.room_id = m.room_id
+    JOIN container_projects p ON p.container_id = m.container_id
+    LEFT JOIN team_projects main ON main.project_id = f.primary_project_id
+    LEFT JOIN feishu_source_rooms extra ON extra.room_id = f.room_id
+    WHERE COALESCE(extra.team_id, main.team_id) IS NOT NULL AND p.project_id IS NOT f.primary_project_id
+      AND NOT EXISTS (
+        SELECT 1 FROM team_feishu_sources active WHERE active.team_id = COALESCE(extra.team_id, main.team_id)
+          AND active.chat_id = f.chat_id AND active.project_id = p.project_id
+      );
 CREATE INDEX IF NOT EXISTS team_projects_team ON team_projects(team_id);
 CREATE TABLE IF NOT EXISTS team_feishu_identities (
     team_id TEXT NOT NULL,
@@ -148,17 +159,32 @@ CREATE TABLE IF NOT EXISTS feishu_live_polls (
 CREATE TABLE IF NOT EXISTS feishu_live_auto_joins (
     session_id TEXT PRIMARY KEY REFERENCES feishu_live_meetings(id)
 );
+CREATE TABLE IF NOT EXISTS feishu_live_meeting_projects (
+    session_id TEXT NOT NULL REFERENCES feishu_live_meetings(id),
+    project_id TEXT NOT NULL REFERENCES team_projects(project_id),
+    container_id TEXT UNIQUE REFERENCES containers(id),
+    PRIMARY KEY (session_id, project_id)
+);
 CREATE TABLE IF NOT EXISTS feishu_live_polled_events (
     session_id TEXT NOT NULL REFERENCES feishu_live_meetings(id),
     event_id TEXT NOT NULL,
     PRIMARY KEY (session_id, event_id)
 );
+"""
+
+MEETING_ARCHIVES_VIEW = """
 CREATE VIEW IF NOT EXISTS feishu_meeting_archives AS
-    SELECT f.container_id, f.project_id, f.url, f.recorded_at, 'minutes' AS provider, f.active
+    SELECT f.container_id, f.project_id, f.url, f.recorded_at, 'minutes' AS provider, f.active, NULL AS session_id
     FROM feishu_meeting_imports f WHERE f.container_id IS NOT NULL
     UNION ALL
     SELECT m.container_id, m.project_id, NULL, m.invited_at, 'live' AS provider,
         EXISTS (SELECT 1 FROM team_feishu_meeting_bindings b WHERE b.team_id = m.team_id
-                   AND b.project_id = m.project_id AND b.meeting_no = m.meeting_no)
-    FROM feishu_live_meetings m WHERE m.container_id IS NOT NULL;
+                   AND b.project_id = m.project_id AND b.meeting_no = m.meeting_no), m.id
+    FROM feishu_live_meetings m WHERE m.container_id IS NOT NULL
+    UNION ALL
+    SELECT p.container_id, p.project_id, NULL, m.invited_at, 'live' AS provider,
+        EXISTS (SELECT 1 FROM team_feishu_meeting_bindings b WHERE b.team_id = m.team_id
+                   AND b.project_id = p.project_id AND b.meeting_no = m.meeting_no), m.id
+    FROM feishu_live_meeting_projects p JOIN feishu_live_meetings m ON m.id = p.session_id
+    WHERE p.container_id IS NOT NULL AND p.container_id IS NOT m.container_id;
 """
