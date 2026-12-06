@@ -13,7 +13,7 @@
 单机部署由 API、后台 Worker 和可选的飞书监听器组成，无需 Docker。当前后端实测环境为 Linux、Python 3.14，SQLite 需支持 FTS5；完整前端另需 Node.js 22 或更新版本及 npm。CPU 可以运行本地向量编码和重排，GPU 为可选加速。
 
 ```bash
-git clone https://github.com/linsh63/team-pulse.git compose
+git clone https://github.com/linsh63/SuperEmployee.git compose
 cd compose
 python3.14 -m venv .venv
 source .venv/bin/activate
