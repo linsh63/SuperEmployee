@@ -1,10 +1,44 @@
-# SuperEmployee：面向多项目团队的知识问答 Agent Harness
+<p align="center">
+  <img src="docs/images/logo.svg" width="112" alt="SuperEmployee Logo">
+</p>
+
+<h1 align="center">SuperEmployee</h1>
+
+<p align="center">
+  <strong>融入团队协作的知识问答 Agent Harness</strong>
+</p>
+
+<p align="center">
+  自动接入 · 持续维护 · 按项目查证 · 引用直达原文
+</p>
+
+<p align="center">
+  <img src="docs/images/badge-python.svg" alt="Python 3.14">
+  <img src="docs/images/badge-fastapi.svg" alt="FastAPI 后端">
+  <img src="docs/images/badge-react.svg" alt="React 19">
+  <img src="docs/images/badge-langgraph.svg" alt="LangGraph 编排">
+  <img src="docs/images/badge-sqlite.svg" alt="SQLite FTS5">
+</p>
+
+<p align="center">
+  <a href="#本地部署">快速开始</a> ·
+  <a href="#第二章-整体架构">系统架构</a> ·
+  <a href="#摘要">项目报告</a> ·
+  <a href="#测试与样例">测试与样例</a> ·
+  <a href="https://github.com/linsh63/super-employee">前端仓库</a>
+</p>
+
+<p align="center">
+  <img src="docs/images/product-preview.png" width="1200" alt="SuperEmployee 实际工作台：已保存的项目问答与原文引用">
+</p>
+
+<p align="center">
+  <sub>工作台预览：演示资料与已保存的项目问答。</sub>
+</p>
 
 让机器人进入团队已有的协作环境，衔接组织关系，持续接收协作信息，将其组织为可按权限查证、持续更新的团队知识。
 
-本仓库包含后端、知识接入、问答编排、飞书适配和评测工具。[React 前端在独立仓库](https://github.com/linsh63/super-employee)。
-
-[本地部署](#本地部署) · [测试与样例](#测试与样例) · [飞书接入](#飞书接入) · [项目报告](#摘要)
+本仓库包含后端、知识接入、问答编排、飞书适配和评测工具。
 
 ## 本地部署
 

@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="160" height="160" viewBox="0 0 160 160" role="img" aria-labelledby="title desc">
+  <title id="title">SuperEmployee</title>
+  <desc id="desc">A conversation outline connects knowledge nodes, representing collaboration and grounded answers.</desc>
+  <rect width="160" height="160" rx="38" fill="#edf3ff"/>
+  <path d="M43 39h74a10 10 0 0 1 10 10v51a10 10 0 0 1-10 10H83l-24 18v-18H43a10 10 0 0 1-10-10V49a10 10 0 0 1 10-10Z" fill="#fff" stroke="#315ff4" stroke-width="7" stroke-linejoin="round"/>
+  <path d="M54 61h25v28h28M79 61h28M54 89h25" fill="none" stroke="#009f97" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="54" cy="61" r="7" fill="#315ff4"/>
+  <circle cx="107" cy="61" r="7" fill="#009f97"/>
+  <circle cx="54" cy="89" r="7" fill="#009f97"/>
+  <circle cx="107" cy="89" r="7" fill="#315ff4"/>
+</svg>

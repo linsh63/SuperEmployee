@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="88" height="28" role="img" aria-label="React: 19">
+<title>React: 19</title>
+<defs><clipPath id="rounded"><rect width="88" height="28" rx="4"/></clipPath></defs>
+<g clip-path="url(#rounded)"><path fill="#4b5567" d="M0 0h53v28H0z"/><path fill="#1876A2" d="M53 0h35v28H53z"/></g>
+<g fill="#fff" text-anchor="middle" font-family="Verdana,DejaVu Sans,sans-serif" font-size="12"><text x="26.5" y="18.5">React</text><text x="70.5" y="18.5">19</text></g>
+</svg>
