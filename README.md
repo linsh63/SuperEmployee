@@ -28,18 +28,6 @@
   <a href="https://github.com/linsh63/super-employee">前端仓库</a>
 </p>
 
-<p align="center">
-  <img src="docs/images/product-preview.png" width="1200" alt="SuperEmployee 实际工作台：已保存的项目问答与原文引用">
-</p>
-
-<p align="center">
-  <sub>工作台预览：演示资料与已保存的项目问答。</sub>
-</p>
-
-让机器人进入团队已有的协作环境，衔接组织关系，持续接收协作信息，将其组织为可按权限查证、持续更新的团队知识。
-
-本仓库包含后端、知识接入、问答编排、飞书适配和评测工具。
-
 ## 本地部署
 
 ### 1. 环境与安装
