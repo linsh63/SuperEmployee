@@ -59,6 +59,37 @@
   </tr>
 </table>
 
+### 典型问答场景
+
+以下实测案例展示范围不明、证据不足、事项待确认，以及知识更新后的问答处理。点击图片可查看原图。
+
+<table>
+  <tr>
+    <td width="50%" align="center" valign="top">
+      <p><strong>澄清与续答</strong></p>
+      <p><a href="docs/images/1.png"><img src="docs/images/1.png" width="100%" alt="澄清与续答：先询问这个项目的活动起止时间，补充 618 项目名称后，系统承接原问题并引用资料回答"></a></p>
+      <p>项目不明时先澄清，补充项目名后继续回答原问题。</p>
+    </td>
+    <td width="50%" align="center" valign="top">
+      <p><strong>证据不足</strong></p>
+      <p><a href="docs/images/2.png"><img src="docs/images/2.png" width="100%" alt="证据不足：询问 618 实际支出和 ROI，系统区分计划预算与实际数据，并说明证据缺口"></a></p>
+      <p>区分计划预算与实际支出，明确缺少实际花费及 ROI 数据。</p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center" valign="top">
+      <p><strong>待确认事项</strong></p>
+      <p><a href="docs/images/3.png"><img src="docs/images/3.png" width="100%" alt="待确认事项：查询 618 KPI，系统引用会议记录说明权重调整仍为建议，未将活动目标作为正式考核口径"></a></p>
+      <p>依据会议记录识别待确认提议，不将建议当作正式结论。</p>
+    </td>
+    <td width="50%" align="center" valign="top">
+      <p><strong>更新后复问</strong></p>
+      <p><a href="docs/images/4.png"><img src="docs/images/4.png" width="100%" alt="更新后复问：负责人在飞书群将演示安排从 12 月 10 日改至 11 日，成员原样重问后得到更新后的时间"></a></p>
+      <p>改期消息收录后，同一问题从旧安排更新为新安排。</p>
+    </td>
+  </tr>
+</table>
+
 ## 核心设计
 
 整体框架如下：
