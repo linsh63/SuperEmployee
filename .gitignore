@@ -1,3 +1,8 @@
 .local/
 .venv/
 __pycache__/
+
+/AGENTS.md
+/ARCHITECTURE.md
+/ROADMAP.md
+/SDD.md
