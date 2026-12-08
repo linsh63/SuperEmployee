@@ -37,24 +37,24 @@
     <td width="50%" align="center" valign="top">
       <p><strong>飞书群聊</strong></p>
       <p><a href="docs/images/demo-feishu-chat.png"><img src="docs/images/demo-feishu-chat.png" width="100%" alt="飞书群聊：许知夏提问，机器人回答满减券规则并返回活动方案文件"></a></p>
-      <p>依据资料回答问题，用户明确索取时提供原始文件。</p>
+      <p>依据资料回答问题，用户明确索取时提供原始文件</p>
     </td>
     <td width="50%" align="center" valign="top">
       <p><strong>飞书会议</strong></p>
       <p><a href="docs/images/demo-feishu-meeting.png"><img src="docs/images/demo-feishu-meeting.png" width="100%" alt="飞书会议：SuperEmployee 作为参会者加入会议，AI 总结已开启"></a></p>
-      <p>受邀并完成绑定与授权后参会，会后收录总结。</p>
+      <p>受邀并完成绑定与授权后参会，会后收录总结</p>
     </td>
   </tr>
   <tr>
     <td width="50%" align="center" valign="top">
       <p><strong>Chat</strong></p>
       <p><a href="docs/images/demo-chat.png"><img src="docs/images/demo-chat.png" width="100%" alt="Chat：展开实际处理步骤，展示满减券问答与可跳转的原文引用"></a></p>
-      <p>问答：展示思考过程，引用可追溯。</p>
+      <p>问答：展示思考过程，引用可追溯</p>
     </td>
     <td width="50%" align="center" valign="top">
       <p><strong>Space</strong></p>
       <p><a href="docs/images/demo-space.png"><img src="docs/images/demo-space.png" width="100%" alt="Space：618 项目资料列表，包含活动方案、会议和群聊记录及其来源"></a></p>
-      <p>项目数据空间：集中管理文档、会议、群聊记录。</p>
+      <p>项目数据空间：集中管理文档、会议、群聊记录</p>
     </td>
   </tr>
 </table>
@@ -68,24 +68,24 @@
     <td width="50%" align="center" valign="top">
       <p><strong>澄清与续答</strong></p>
       <p><a href="docs/images/1.png"><img src="docs/images/1.png" width="100%" alt="澄清与续答：先询问这个项目的活动起止时间，补充 618 项目名称后，系统承接原问题并引用资料回答"></a></p>
-      <p>项目不明时先澄清，补充项目名后继续回答原问题。</p>
+      <p>项目不明时先追问，补充项目名后继续回答原问题</p>
     </td>
     <td width="50%" align="center" valign="top">
       <p><strong>证据不足</strong></p>
       <p><a href="docs/images/2.png"><img src="docs/images/2.png" width="100%" alt="证据不足：询问 618 实际支出和 ROI，系统区分计划预算与实际数据，并说明证据缺口"></a></p>
-      <p>区分计划预算与实际支出，明确缺少实际花费及 ROI 数据。</p>
+      <p>不胡编乱造，明确缺少实际数据</p>
     </td>
   </tr>
   <tr>
     <td width="50%" align="center" valign="top">
       <p><strong>待确认事项</strong></p>
       <p><a href="docs/images/3.png"><img src="docs/images/3.png" width="100%" alt="待确认事项：查询 618 KPI，系统引用会议记录说明权重调整仍为建议，未将活动目标作为正式考核口径"></a></p>
-      <p>依据会议记录识别待确认提议，不将建议当作正式结论。</p>
+      <p>据会议记录识别待确认提议，不将建议当作正式结论</p>
     </td>
     <td width="50%" align="center" valign="top">
       <p><strong>更新后复问</strong></p>
       <p><a href="docs/images/4.png"><img src="docs/images/4.png" width="100%" alt="更新后复问：负责人在飞书群将演示安排从 12 月 10 日改至 11 日，成员原样重问后得到更新后的时间"></a></p>
-      <p>改期消息收录后，同一问题从旧安排更新为新安排。</p>
+      <p>改期消息收录后，同一问题从旧安排更新为新安排</p>
     </td>
   </tr>
 </table>
