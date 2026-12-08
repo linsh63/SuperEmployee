@@ -40,10 +40,10 @@ cd compose
 python3.14 -m venv .venv
 source .venv/bin/activate
 python -m pip install --upgrade pip
-python -m pip install -r requirements-m2.txt -r requirements-synthesis.txt
+python -m pip install -r requirements.txt
 ```
 
-`requirements-m2.txt` 包含后端、LangGraph、本地检索与重排依赖；`requirements-synthesis.txt` 补充合成和评测所需的校验依赖。
+`requirements.txt` 统一包含后端、LangGraph、本地检索与重排，以及数据合成和评测所需的依赖。
 
 ### 2. 模型与运行配置
 

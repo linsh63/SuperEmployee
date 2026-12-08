@@ -39,7 +39,7 @@ v2 合成管线（`zh-enterprise-overlay-3`）直接复用本地 `Workspace-Benc
 ```bash
 cd /media/data2/linsih/compose
 m2_python=/media/data2/linsih/compose_ref/rag/.m2-venv/bin/python
-"$m2_python" -m pip install -r requirements-synthesis.txt
+"$m2_python" -m pip install -r requirements.txt
 "$m2_python" -B -m harness.synthesis --plan
 ```
 
