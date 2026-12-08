@@ -1,0 +1,258 @@
+# 部署与接入
+
+[返回项目首页](../README.md)
+
+以下命令从后端仓库根目录执行；前端位于单独的仓库。
+
+## 本地部署
+
+### 1. 环境与安装
+
+单机部署由 API、后台 Worker 和可选的飞书监听器组成，无需 Docker。当前后端实测环境为 Linux、Python 3.14，SQLite 需支持 FTS5；完整前端另需 Node.js 22 或更新版本及 npm。CPU 可以运行本地向量编码和重排，GPU 为可选加速。
+
+```bash
+git clone https://github.com/linsh63/SuperEmployee.git compose
+cd compose
+python3.14 -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip
+python -m pip install -r requirements.txt
+```
+
+`requirements.txt` 统一包含后端、LangGraph、本地检索与重排，以及数据合成和评测所需的依赖。
+
+### 2. 模型与运行配置
+
+先在仓库根目录执行 `mkdir -p .local`，再创建 `.local/runtime.env`，填写自己使用的服务和模型名。`.local/` 不受 Git 跟踪，API 与 Worker 启动时都需要加载同一份配置。
+
+```dotenv
+DEEPSEEK_BASE_URL='https://api.deepseek.com'
+DEEPSEEK_MODEL='替换为接口实际支持的模型名'
+DEEPSEEK_API_KEY='替换为自己的API密钥'
+HARNESS_EMBEDDING_CACHE='.local/models'
+HARNESS_RERANK_CACHE='.local/models'
+HARNESS_RERANK_DEVICE='auto'
+```
+
+```bash
+mkdir -p .local
+chmod 600 .local/runtime.env
+set -a
+source .local/runtime.env
+set +a
+```
+
+上面的环境文件需先手动保存并替换占位值，程序不会自动读取它。历史实验记录中的模型别名不保证在任意服务都可用，应以实际接口支持的名称为准。若环境需要代理，在启动进程前配置 `HTTPS_PROXY`，并核对 `NO_PROXY` 是否使模型请求绕过代理。
+
+下载并检查本地模型。首次准备需要访问模型下载服务，之后 API 与 Worker 共用缓存。
+
+```bash
+python -B -m harness.backend --data-dir .local/workspace prepare-embeddings --with-reranker
+```
+
+向量编码使用 `BAAI/bge-small-zh-v1.5`，当前实现运行在 CPU。重排支持 `auto`、`cpu`、`cuda`；GPU 重排还需 GPU 版 ONNX Runtime、匹配的 CUDA 依赖以及 FP16 模型文件。基础依赖锁采用 CPU 版 ONNX Runtime，可先跑通 CPU，再按部署环境切换 GPU 运行时。实际设备与降级以运行记录为准。
+
+### 3. 初始化与启动
+
+先初始化一个管理员账号，密码由终端交互输入，不使用内置账号密码。
+
+```bash
+python -B -m harness.backend --data-dir .local/workspace bootstrap-admin admin@example.com
+```
+
+每个新终端先进入克隆后的仓库根目录。终端一运行 API。
+
+```bash
+source .venv/bin/activate
+set -a
+source .local/runtime.env
+set +a
+python -B -m harness.backend --data-dir .local/workspace serve --host 127.0.0.1 --port 8000
+```
+
+终端二运行后台导入、归属、索引和已入队的后续任务，使用相同工作区。
+
+```bash
+source .venv/bin/activate
+set -a
+source .local/runtime.env
+set +a
+python -B -m harness.backend --data-dir .local/workspace worker --qa-index
+```
+
+API 与 Worker 的命令都在仓库根目录执行，并指向同一个数据目录。
+
+```bash
+curl http://127.0.0.1:8000/healthz
+```
+
+健康检查分别返回 SQLite、Worker 心跳和本地 Embedding 可用状态。模型就绪且 Worker 正常执行后总体应为 `ready`；该接口不验证生成服务的凭据或实际回答质量。API 交互文档位于 <http://127.0.0.1:8000/docs>。
+
+新工作区从空资料开始，可以登录并创建团队。要复现报告中的二十项目场景，需要另外导入演示数据；Git 克隆不会带入本机数据库、模型缓存和账号状态。
+
+### 4. 启动 React 前端
+
+在与后端并列的位置克隆前端，进入其中的 `frontend` 目录。
+
+```bash
+cd ..
+git clone https://github.com/linsh63/super-employee.git
+cd super-employee/frontend
+npm ci
+```
+
+保存以下内容到前端的 `.env.local`。
+
+```dotenv
+VITE_DATA_MODE=api
+VITE_API_PROXY_TARGET=http://127.0.0.1:8000
+```
+
+```bash
+npm run dev -- --host 127.0.0.1 --port 5177 --strictPort
+```
+
+打开 <http://127.0.0.1:5177>，使用初始化账号登录。浏览器经 Vite 将 `/api/v1` 代理到后端。切换环境配置后需重新启动前端开发服务器。
+
+仅预览产品界面与已保存的演示问答时，可在前端目录使用 Mock 模式，无需启动 Python 后端，也不会产生新的模型问答。
+
+```bash
+VITE_DATA_MODE=mock npm run dev -- --host 127.0.0.1 --port 5177 --strictPort
+```
+
+远程服务器部署时，在自己电脑执行端口转发，把 `user@server` 替换为实际服务器账号。
+
+```bash
+ssh -N -L 5177:127.0.0.1:5177 -L 8000:127.0.0.1:8000 user@server
+```
+
+随后仍从本机打开上述地址。当前命令是本地或演示环境的开发启动方式。
+
+## 测试与样例
+
+本节命令均在后端 `compose` 仓库根目录执行。若上一节停留在并列的 `super-employee/frontend`，先运行 `cd ../../compose`，再运行 `source .venv/bin/activate` 并加载 `.local/runtime.env`。
+
+### 不调用模型的检查
+
+以下评测使用仓库自带的固定样例与 Mock 输出，验证评分逻辑，不代表真实模型效果。
+
+```bash
+mkdir -p .local/checks
+python -B -m harness.evaluation \
+  --suite evaluation/m0/zh_cases.json \
+  --mock-replies evaluation/m0/zh_mock_replies.json \
+  --output .local/checks/mock-report.json
+```
+
+可以运行后端接口测试，使用临时数据库及测试替身。
+
+```bash
+python -B -m unittest discover -s tests -p 'test_backend.py' -v
+```
+
+### 真实反馈、发布与回归
+
+加载模型配置并准备好本地模型缓存后，可运行独立后台闭环验收。该命令会创建隔离工作区并调用真实生成模型，保存新的报告，不覆盖在线演示库。
+
+```bash
+python -B -m evaluation.m3.smoke_live --output-root .local/checks
+```
+
+完整问答比较和混合来源评测入口分别见 [问答评测说明](../evaluation/m4/README.md) 与 [混合来源评测说明](../evaluation/m5_mixed/README.md)。它们需要对应的冻结题集，启用独立裁判时还需配置 `JUDGE_BASE_URL`、`JUDGE_MODEL`、`JUDGE_API_KEY` 和模型家族。
+
+### 导入二十项目演示
+
+该步骤需要另行准备演示复用包和完整的中文原始资料目录，它们不包含在默认 Git 工作区中。使用一个尚未创建的新目录导入，避免覆盖已有数据。
+
+```bash
+python -B -m evaluation.m5_mixed.final_demo \
+  --workspace .local/ecommerce-demo seed \
+  --bundle /path/to/ecommerce-618-demo-reuse \
+  --workspace-bench /path/to/task_lite_clean_cn
+```
+
+将两个 `/path/to/` 参数替换为实际材料位置。导入会创建团队、项目、资料和本地演示账号，账号信息存入该工作区的 `accounts.json`。随后将 API 和 Worker 的 `--data-dir` 同时改为 `.local/ecommerce-demo`。主群演示绑定和本地授权推进不等于真实飞书邀请，真实账号和群仍需单独核验。
+
+## 飞书接入
+
+本节也在后端仓库根目录执行，并使用已激活的后端虚拟环境。飞书属于可选外部接入。先在飞书自建应用中启用机器人、长连接和所需权限，再建立站内团队、成员身份映射和主群或额外来源绑定。主群承担参与关系，额外来源提供材料。
+
+官方 SDK 另行安装到本地目录。已核对的 SDK 为 `lark-oapi 1.9.0`，其 WebSocket 依赖范围与后端依赖锁不同，因此使用独立目标目录加载。
+
+```bash
+python -m pip install --target .local/feishu-sdk 'lark-oapi==1.9.0'
+export PYTHONPATH="$PWD/.local/feishu-sdk${PYTHONPATH:+:$PYTHONPATH}"
+```
+
+以下参数由本地环境提供。首次身份核验时先配置 `FEISHU_APP_ID` 和 `FEISHU_APP_SECRET`，团队级自动接入配置在身份同步完成后启用。
+
+| 参数 | 用途 |
+| --- | --- |
+| `FEISHU_APP_ID`、`FEISHU_APP_SECRET` | 应用身份与凭据 |
+| `HARNESS_FEISHU_TEAM_ID`、`HARNESS_FEISHU_TENANT` | API 服务端的团队与租户关联，用于来源选择等能力 |
+| `HARNESS_FEISHU_CALENDAR_IDS` | 可选的已授权共享日历，多个以逗号分隔 |
+
+### 首次建立身份与主群关系
+
+1. 在飞书创建一个真实项目群，加入机器人和操作管理员；群内其他人员先注册站内账号并加入同一团队。首次部署的 API 暂不配置 `HARNESS_FEISHU_TEAM_ID`，先完成下述引导。
+2. 操作管理员在网页创建团队。打开后端 `/docs`，调用 `/api/v1/auth/login` 获取本人的访问令牌，通过页面的 Authorize 授权。调用 `/api/v1/teams/{team_id}/projects`，以真实飞书 `chat_id` 登记首个项目主群，使用下方请求体。团队和项目标识由 API 返回。
+3. 把主群、站内项目和所有群内人员的映射填入 `.local/feishu.json`。`members` 必须包含操作管理员在内的所有非机器人账号，且这些账号均已加入该团队。
+4. 执行名单核验，再逐个执行成员同步。`--verify-only` 只核验名单，不会完成站内飞书身份写入；`--sync-member` 在真实群名单核验后写入成员身份和相应访问关系。
+5. 管理员身份同步成功后，再为 API 配置 `HARNESS_FEISHU_TEAM_ID`、`HARNESS_FEISHU_TENANT`，重启 API。之后即可使用前端群列表创建更多项目、追加来源，并按条件启用会议监听。
+
+首个项目登记请求体如下，使用真实群标识，调用同步的项目创建接口。
+
+```json
+{
+  "name": "首个项目",
+  "bound_group_ids": ["<真实飞书chat_id>"],
+  "new_external_groups": [{
+    "id": "<真实飞书chat_id>",
+    "platform": "feishu",
+    "platformLabel": "飞书",
+    "groupName": "首个项目群",
+    "isMultiProject": false
+  }]
+}
+```
+
+长连接配置文件 `.local/feishu.json` 使用以下结构，将占位符替换为已核验的站内外身份和绑定。
+
+```json
+{
+  "tenant_key": "<飞书租户标识>",
+  "bot_open_id": "<机器人open_id>",
+  "operator_email": "admin@example.com",
+  "members": {
+    "<管理员open_id>": "admin@example.com",
+    "<成员open_id>": "member@example.com"
+  },
+  "rooms": [{
+    "chat_id": "<群chat_id>",
+    "name": "项目群",
+    "project_ids": ["<站内项目ID>"]
+  }]
+}
+```
+
+加载相同模型环境后，先核验群名单，再为管理员和已有成员逐一补同步，最后运行监听器。下面的 `CHAT_ID`、`ADMIN_OPEN_ID`、`MEMBER_OPEN_ID` 需替换为真实值。
+
+```bash
+python -B -m harness.channels.feishu_live \
+  --data-dir .local/workspace --config .local/feishu.json --verify-only
+
+python -B -m harness.channels.feishu_live \
+  --data-dir .local/workspace --config .local/feishu.json \
+  --sync-member CHAT_ID ADMIN_OPEN_ID
+
+python -B -m harness.channels.feishu_live \
+  --data-dir .local/workspace --config .local/feishu.json \
+  --sync-member CHAT_ID MEMBER_OPEN_ID
+
+python -B -m harness.channels.feishu_live \
+  --data-dir .local/workspace --config .local/feishu.json
+```
+
+普通消息经获授权的来源绑定收录，主群成员事件用于相应授权，提及机器人可触发问答。会议自动入会需团队参数、事先绑定、主持授权和相关事件，在连续监听命令上追加 `--meeting-team-id <站内团队ID> --auto-join-bound-meetings`。
+
+API 进程启用飞书来源选择时，也需加载 SDK 的 `PYTHONPATH` 和团队配置。各进程使用同一应用时集中使用一条事件长连接，避免事件被分发到其他测试监听器。详细配置、事件及权限说明见 [飞书渠道文档](../harness/channels/README.md)。
