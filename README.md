@@ -5,7 +5,8 @@
 <h1 align="center">SuperEmployee</h1>
 
 <p align="center">
-  <strong>接入现有协作软件的 Always-on 知识 Agent</strong>
+  <strong>接入现有协作软件的 Always-on 知识 Agent</strong><br>
+  事件接入 · 持续治理 · 项目隔离 · 有据可查
 </p>
 
 <p align="center">
