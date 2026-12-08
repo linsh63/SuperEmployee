@@ -35,8 +35,6 @@
 
 ## 产品演示
 
-点击图片可查看原图。
-
 <table>
   <tr>
     <td width="50%" align="center" valign="top">
