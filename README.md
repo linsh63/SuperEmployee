@@ -35,17 +35,24 @@
 
 ## 产品演示
 
+目前已支持飞书群聊与会议接入，并提供以下功能：
+
+- **飞书群聊**：在群内回答问题；在用户明确索取时提供其有权访问的原始文件。
+- **飞书会议**：受邀后加入会议，会后收录会议总结。
+- **Chat (网页端问答模块)**：展示问答思考过程，引用可追溯至原文。
+- **Space (网页端数据管理模块)**：按项目集中管理文档、会议与群聊记录。
+
 <table>
   <tr>
     <td width="50%" align="center" valign="top">
       <p><strong>飞书群聊</strong></p>
       <p><a href="docs/images/demo-feishu-chat.png"><img src="docs/images/demo-feishu-chat.png" width="100%" alt="飞书群聊：许知夏提问，机器人回答满减券规则并返回活动方案文件"></a></p>
-      <p>群内提问：依据资料回答，并返回原始文件。</p>
+      <p>依据资料回答问题，用户明确索取时提供原始文件。</p>
     </td>
     <td width="50%" align="center" valign="top">
       <p><strong>飞书会议</strong></p>
       <p><a href="docs/images/demo-feishu-meeting.png"><img src="docs/images/demo-feishu-meeting.png" width="100%" alt="飞书会议：SuperEmployee 作为参会者加入会议，AI 总结已开启"></a></p>
-      <p>机器人加入飞书会议，会后收录总结。</p>
+      <p>受邀并完成绑定与授权后参会，会后收录总结。</p>
     </td>
   </tr>
   <tr>
