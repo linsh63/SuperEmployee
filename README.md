@@ -5,10 +5,7 @@
 <h1 align="center">SuperEmployee</h1>
 
 <p align="center">
-  <strong>融入团队协作的知识问答 Agent Harness</strong>
-</p>
-
-<p align="center">
+  <strong>接入现有协作软件的可信知识 Agent</strong><br>
   自动接入 · 持续维护 · 按项目查证 · 引用直达原文
 </p>
 
