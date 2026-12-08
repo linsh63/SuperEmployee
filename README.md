@@ -42,24 +42,24 @@
     <td width="50%" align="center" valign="top">
       <p><strong>飞书群聊</strong></p>
       <p><a href="docs/images/demo-feishu-chat.png"><img src="docs/images/demo-feishu-chat.png" width="100%" alt="飞书群聊：许知夏提问，机器人回答满减券规则并返回活动方案文件"></a></p>
-      <p>群内提问、依据资料回答，并返回原始文件。</p>
+      <p>群内提问：依据资料回答，并返回原始文件。</p>
     </td>
     <td width="50%" align="center" valign="top">
       <p><strong>飞书会议</strong></p>
       <p><a href="docs/images/demo-feishu-meeting.png"><img src="docs/images/demo-feishu-meeting.png" width="100%" alt="飞书会议：SuperEmployee 作为参会者加入会议，AI 总结已开启"></a></p>
-      <p>机器人加入飞书会议，衔接会后资料收录。</p>
+      <p>机器人加入飞书会议，会后收录总结。</p>
     </td>
   </tr>
   <tr>
     <td width="50%" align="center" valign="top">
       <p><strong>Chat</strong></p>
       <p><a href="docs/images/demo-chat.png"><img src="docs/images/demo-chat.png" width="100%" alt="Chat：展开实际处理步骤，展示满减券问答与可跳转的原文引用"></a></p>
-      <p>展示实际处理步骤、回答与原文引用。</p>
+      <p>问答：展示思考过程，引用可追溯。</p>
     </td>
     <td width="50%" align="center" valign="top">
       <p><strong>Space</strong></p>
       <p><a href="docs/images/demo-space.png"><img src="docs/images/demo-space.png" width="100%" alt="Space：618 项目资料列表，包含活动方案、会议和群聊记录及其来源"></a></p>
-      <p>项目资料列表，展示文档、会议、群聊及其来源。</p>
+      <p>项目数据空间：集中管理文档、会议、群聊记录。</p>
     </td>
   </tr>
 </table>
