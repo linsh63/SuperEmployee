@@ -70,6 +70,7 @@ class ProjectInput(BindingInput, ProjectMetadataInput):
 
 class SourcesInput(NewGroups):
     data_sources: list[SourceInput] = Field(max_length=100)
+    expected_data_sources: list[SourceInput] | None = Field(default=None,max_length=100)
 
 
 def team_routes(teams, current_user):
@@ -149,6 +150,14 @@ def team_routes(teams, current_user):
     @router.get("/{team_id}/projects/{project_id}/feishu-minutes/{source_id}")
     def meeting_import(team_id: str, project_id: str, source_id: Key, actor: Actor):
         return teams.meeting_import(actor, team_id, project_id, source_id)
+
+    @router.get("/{team_id}/projects/{project_id}/meeting-sources")
+    def meeting_source_states(team_id: str, project_id: str, actor: Actor):
+        return teams.meeting_source_states(actor, team_id, project_id)
+
+    @router.post("/{team_id}/projects/{project_id}/meeting-sources/{source_id}/retry")
+    def retry_meeting_source(team_id: str, project_id: str, source_id: Key, actor: Actor):
+        return teams.retry_meeting_source(actor, team_id, project_id, source_id)
 
     @router.delete("/{team_id}/projects/{project_id}", status_code=204)
     def archive_project(team_id: str, project_id: str, actor: Actor):

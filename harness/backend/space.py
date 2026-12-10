@@ -11,6 +11,7 @@ from harness.ingestion.schema import CONTAINER_READER_ACCESS, PROJECTION_ACCESS
 from .store import StoreError, filename, identifier
 from .teams import directory_profile, team_role
 from .group_archives import GroupArchives
+from .meeting_artifacts import unique_archives
 
 
 COMMON = "通用"
@@ -181,6 +182,8 @@ class Space:
                              editable=editable, assignable=editable or record,
                              avatar_color="info" if channel else
                              row["origin_color"] or (profile["avatar_color"] if profile else "primary"))
+        if editable:
+            item["revision"]=1
         if record and row["project_id"] in project_ids:
             item["originScopeTag"] = names[row["project_id"]]
         if row["feishu_kind"] == "chat":
@@ -269,10 +272,21 @@ class Space:
         title = item["title"] if preview or not processing else active[0]["name"]
         profile = directory_profile(conn, item["author_id"], team["id"])
         author = profile["display_name"] if profile else item["email"].split("@", 1)[0]
-        return self._payload(item["id"], team, title, "document", self._read_text(digest) if content else "",
+        result = self._payload(item["id"], team, title, "document", self._read_text(digest) if content else "",
                              author, names, labels, project_ids, matching_sources, item["updated_at"],
                              item["source_kind"], item["file_name"], processing and preview, True, True,
                              avatar_color=profile["avatar_color"] if profile else "primary")
+        result["revision"] = item["version"] if preview or not requested else item["active_version"]
+        if processing and preview and self._failed_revision(conn,item["id"],item["version"]):
+            result["ingestState"]="failed"
+        return result
+
+    @staticmethod
+    def _failed_revision(conn,item_id,version):
+        return conn.execute("""SELECT 1 FROM space_sources x JOIN sources s ON s.id=x.source_id
+            LEFT JOIN team_projects project ON project.project_id=s.project_id
+            WHERE x.item_id=? AND x.version=? AND s.status='failed'
+              AND (project.project_id IS NULL OR project.archived_at IS NULL) LIMIT 1""",(item_id,version)).fetchone() is not None
 
     @staticmethod
     def _raw_feishu_messages(conn, actor, team, roles, key=None, *, archive_id=None, include_projected=False):
@@ -341,8 +355,9 @@ class Space:
             originals = self._originals(conn, actor, names, roles).fetchall()
             result = [self._original(conn, actor, team, roles, labels, names, row)
                       for row in originals if not row["meeting_provider"] and not row["group_archive_id"]]
+            meetings = self._feishu_meetings(conn,actor,team,roles).fetchall()
             result.extend(self._feishu_meeting_item(conn, team, labels, names, row)
-                          for row in self._feishu_meetings(conn, actor, team, roles))
+                          for row in unique_archives(conn,actor,meetings))
             raw = self._raw_feishu_messages(conn, actor, team, roles, include_projected=True).fetchall()
             result.extend(self.archives.build(conn, actor, team, roles, labels, names, originals, raw))
             for item in conn.execute("""
@@ -488,6 +503,8 @@ class Space:
         return conn.execute("SELECT * FROM space_items WHERE id = ?", (key,)).fetchone()
 
     def _queue(self, conn, actor, item_id, title, name, digest, scopes, request_id, *, action, previous):
+        scopes=[project for project in scopes if not conn.execute(
+            "SELECT 1 FROM team_projects WHERE project_id=? AND archived_at IS NOT NULL",(project,)).fetchone()]
         task_id = identifier()
         version = conn.execute("""
             UPDATE space_items SET title = ?, file_name = ?, digest = ?, project_ids = ?, updated_at = ?,
@@ -496,6 +513,9 @@ class Space:
             WHERE id = ? RETURNING version
         """, (title, name, digest, json.dumps(scopes), time(), len(scopes), item_id)).fetchone()["version"]
         self._audit(conn, actor, item_id, version, action, previous, scopes, request_id)
+        self._cancel_pending(conn,item_id,"space_revision_superseded",before_version=version)
+        if set(previous)-set(scopes):
+            self.store.database.bump_access_revision(conn)
         for project in scopes:
             source_id = identifier()
             conn.execute("INSERT INTO sources VALUES (?, ?, ?, ?, ?, 'project', ?, 'queued')",
@@ -504,6 +524,16 @@ class Space:
             conn.execute("INSERT INTO space_sources VALUES (?, ?, ?, ?)", (source_id, item_id, version, task_id))
         self.store.database.bump_revision(conn)
         return task_id
+
+    @staticmethod
+    def _cancel_pending(conn,item_id,reason,*,before_version=None):
+        conn.execute("""UPDATE jobs SET status='failed',error=?,lease_token=NULL,lease_until=NULL
+            WHERE status IN ('queued','running') AND source_id IN (
+                SELECT source_id FROM space_sources WHERE item_id=? AND (? IS NULL OR version<?))""",
+            (reason,item_id,before_version,before_version))
+        conn.execute("""UPDATE sources SET status='failed' WHERE status='queued' AND id IN (
+            SELECT x.source_id FROM space_sources x JOIN jobs j ON j.source_id=x.source_id
+            WHERE x.item_id=? AND j.status='failed' AND j.error=?)""",(item_id,reason))
 
     @staticmethod
     def _file_name(title, *, upload=False):
@@ -563,6 +593,21 @@ class Space:
             key = current["id"]
             if item is None and current["editable"] and (operation != "tags" or body.tags is not None):
                 item = self._adopt(conn, actor, key, team)
+            expected=getattr(body,"expected_revision",None)
+            if item is not None and expected is not None and expected!=item["version"] and (
+                operation!="tags" or body.tags is not None):
+                unchanged = ((operation=="rename" and _title(body.title)==item["title"])
+                    or (operation=="content" and _title(body.title)==item["title"] and body.content==self._read_text(item["digest"]))
+                    or (operation=="tags" and sorted(body.tags)==sorted(current["tags"])))
+                abandoned=False
+                if operation in {"content","rename"} and expected==item["active_version"] and item["active_version"]>0 and self._failed_revision(conn,key,item["version"]):
+                    last=conn.execute("SELECT actor_id FROM space_edits WHERE item_id=? AND version=? AND action!='delete'",(key,item["version"])).fetchone()
+                    if last:
+                        previous_actor=self.store.actor_by_id(conn,last["actor_id"])
+                        previous_roles=self.store._project_roles(conn,previous_actor)
+                        abandoned=not set(json.loads(item["project_ids"])) & previous_roles.keys()
+                if not unchanged and not abandoned:
+                    raise StoreError(409,"space_revision_conflict")
             if operation == "tags":
                 if body.tags is not None:
                     if not current["assignable"]:
@@ -587,6 +632,7 @@ class Space:
                                         action="scope", previous=previous)
                 if body.personal_tags is not None:
                     self._set_tags(conn, actor, team, key, body.personal_tags)
+                    self.store.database.bump_revision(conn)
                     if "archive" in current:
                         # Once the user explicitly sets the stable document's tags,
                         # old per-message aliases must not resurrect a removed tag.
@@ -600,13 +646,14 @@ class Space:
             if operation == "delete":
                 conn.execute("UPDATE space_items SET deleted_at = ? WHERE id = ?", (time(), key))
                 self._audit(conn, actor, key, item["version"], "delete", json.loads(item["project_ids"]), [], request_id)
-                self.store.database.bump_revision(conn)
+                self._cancel_pending(conn,key,"space_item_deleted")
+                self.store.database.bump_access_revision(conn)
                 return
             title = _title(body.title)
             content = self._read_text(item["digest"]) if operation == "rename" else body.content
             name = self._file_name(title)
             digest = self._body_digest(name, content)
-            if (title, name, digest) != (item["title"], item["file_name"], item["digest"]):
+            if (title, name, digest) != (item["title"], item["file_name"], item["digest"]) or self._failed_revision(conn,key,item["version"]):
                 scopes = json.loads(item["project_ids"])
                 self._queue(conn, actor, key, title, name, digest, scopes, request_id, action=operation, previous=scopes)
             return self._read_manual(conn, actor, team, key)
@@ -655,6 +702,7 @@ class Space:
             self._team(conn, actor, team_id)
             if scope != "personal":
                 raise StoreError(403, "project_tags_managed_by_team")
+            self.store.database.bump_revision(conn)
             params = (team_id, actor["id"])
             if operation == "create":
                 tag = _label(name)

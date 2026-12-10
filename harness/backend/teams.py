@@ -14,6 +14,9 @@ from .feishu_minutes import meeting_link
 from .feishu_memberships import grant_access, identity_map, record_access, reconcile_roster
 from .feishu_bindings import binding_time, record_epoch, retire_room
 from .group_lifecycle import GroupLifecycle, group_active, group_state, require_group_active
+from .meeting_sources import source_states
+from .meeting_calendar import MeetingCalendar
+from .meeting_artifacts import MeetingArtifacts
 from .store import StoreError, identifier
 
 
@@ -67,6 +70,28 @@ def _grant(conn, user_id, project_id, role):
     """, (user_id, project_id, role))
 
 
+def _retire_sessions(conn,store,team_id,*,project_id=None,actor_id=None):
+    sessions=conn.execute("""SELECT * FROM feishu_live_meetings WHERE team_id=?
+        AND status IN ('queued','joining','joined','ending','summarizing')
+        AND (? IS NULL OR actor_id=?) AND (? IS NULL OR project_id=? OR EXISTS(
+            SELECT 1 FROM feishu_live_meeting_projects p WHERE p.session_id=feishu_live_meetings.id AND p.project_id=?))""",
+        (team_id,actor_id,actor_id,project_id,project_id,project_id)).fetchall()
+    for session in sessions:
+        snapshot={row[0] for row in conn.execute("SELECT project_id FROM feishu_live_meeting_projects WHERE session_id=?",(session["id"],))}
+        if session["project_id"]:
+            snapshot.add(session["project_id"])
+        actor=store.actor_by_id(conn,session["actor_id"])
+        roles=store._project_roles(conn,actor)
+        bound={row[0] for row in conn.execute("SELECT project_id FROM team_feishu_meeting_bindings WHERE team_id=? AND meeting_no=?",
+                                           (team_id,session["meeting_no"]))}
+        current=team_role(conn,team_id,actor["id"])
+        if current in {"owner","admin"} and (not snapshot or snapshot & bound & roles.keys()):
+            continue
+        conn.execute("""UPDATE feishu_live_meetings SET status='failed',error=?,lease_token=NULL,lease_until=NULL,
+            ended_at=COALESCE(ended_at,?) WHERE id=?""",
+            ("meeting_project_archived" if project_id else "meeting_access_revoked",time(),session["id"]))
+
+
 def _project_result(row):
     return {"id": row["project_id"], "teamId": row["team_id"], "name": row["name"],
             "description": row["description"], "boundGroupIds": [row["main_group_id"]],
@@ -112,6 +137,8 @@ class TeamService:
         self.store = store
         self.feishu_setup = feishu_setup
         self.feishu_minutes = feishu_minutes
+        self.meeting_calendar = MeetingCalendar(store,feishu_setup) if feishu_setup else None
+        self.meeting_artifacts = MeetingArtifacts(store,feishu_setup) if feishu_setup else None
         self.lifecycle = GroupLifecycle(store, feishu_setup.adapter, team_id=feishu_setup.team_id) if feishu_setup else None
 
     def _feishu_identity(self, conn, team_id, actor):
@@ -146,7 +173,7 @@ class TeamService:
         with self.store.database.connect() as conn:
             _require_member(conn, team_id, actor)
             self._feishu_identity(conn, team_id, actor)
-        return self.feishu_setup.calendar.list_meetings()
+        return self.feishu_setup.calendar.list_meetings(observer=self.meeting_calendar.observe)
 
     def reconcile_feishu_memberships(self):
         """Repair missed departures for the connected team's configured main groups."""
@@ -334,12 +361,11 @@ class TeamService:
                 """, (code, job["id"], job["lease_token"]))
         return True
 
-    def _changed(self, conn):
-        self.store.database.bump_revision(conn)
+    def _changed(self, conn, *, access=False):
+        self.store.database.bump_team_revision(conn,access=access)
         self.store.cache.invalidate()
 
-    @staticmethod
-    def _workspace(conn, team, role, actor):
+    def _workspace(self, conn, team, role, actor):
         key = team["id"]
         projects = conn.execute("""
             SELECT tp.*, p.name FROM team_projects tp JOIN projects p ON p.id = tp.project_id
@@ -390,6 +416,7 @@ class TeamService:
                            "groupName": group["name"], "isMultiProject": bool(group["is_multi_project"]),
                            "memberCount": len(users), "memberUserIds": users})
         project_items=[]
+        roles = self.store._project_roles(conn, actor)
         for project in projects:
             item=_project_result(project)
             def state_of(chat):
@@ -400,6 +427,7 @@ class TeamService:
             item["sourceStates"]={source["id"]:state_of(source["externalRefId"])
                                   for source in json.loads(project["data_sources"])
                                   if source["kind"]=="group_chat" and source.get("externalRefId")}
+            item["meetingSourceStates"] = source_states(conn, project, actor, roles)
             project_items.append(item)
         return {"id": key, "name": team["name"], "description": team["description"],
                 "inviteCode": team["invite_code"] if role != "member" else "",
@@ -468,7 +496,18 @@ class TeamService:
                 conn.execute("UPDATE team_members SET role = ? WHERE team_id = ? AND user_id = ?",
                              (role, team_id, user_id))
                 _grant(conn, user_id, common, "owner" if role == "admin" else "member")
-            self._changed(conn)
+            if role in (None,"member"):
+                _retire_sessions(conn,self.store,team_id,actor_id=user_id)
+            if role is None:
+                conn.execute("""UPDATE jobs SET status='failed',error='access_revoked',lease_token=NULL,lease_until=NULL
+                    WHERE actor_id=? AND status IN ('queued','running') AND source_id IN (
+                        SELECT id FROM sources WHERE project_id=? OR project_id IN (SELECT project_id FROM team_projects WHERE team_id=?))""",
+                    (user_id,common,team_id))
+                conn.execute("""UPDATE sources SET status='failed' WHERE status='queued' AND id IN (
+                    SELECT source_id FROM jobs WHERE actor_id=? AND status='failed' AND error='access_revoked')""",(user_id,))
+                conn.execute("""UPDATE team_project_creation_requests SET status='failed',error='access_revoked',lease_token=NULL,lease_until=NULL
+                    WHERE actor_id=? AND team_id=? AND status IN ('pending','running')""",(user_id,team_id))
+            self._changed(conn,access=True)
 
     @staticmethod
     def _add_groups(conn, team_id, groups):
@@ -661,6 +700,25 @@ class TeamService:
                 raise StoreError(404, "not_found")
             return dict(row)
 
+    def meeting_source_states(self, actor, team_id, project_id):
+        with self.store.database.connect() as conn:
+            project = self._source_project(conn, actor, team_id, project_id)
+            return source_states(conn, project, actor, self.store._project_roles(conn, actor))
+
+    def retry_meeting_source(self, actor, team_id, project_id, source_id):
+        with self.store.database.connect() as conn:
+            project = self._source_project(conn, actor, team_id, project_id)
+            source = next((source for source in json.loads(project["data_sources"])
+                           if source["id"] == source_id and source["kind"] == "meeting"), None)
+            if source is None:
+                raise StoreError(404, "not_found")
+            if source["provider"] != "feishu_minutes":
+                raise StoreError(409, "meeting_retry_requires_new_invitation")
+        if self.feishu_minutes is None:
+            raise StoreError(503, "feishu_not_connected")
+        self.feishu_minutes.retry(actor, team_id, project_id, source_id)
+        return self.meeting_source_states(actor, team_id, project_id)[source_id]
+
     def create_project(self, actor, team_id, body, *, request=None):
         key = identifier()
         group, = body.bound_group_ids
@@ -745,6 +803,12 @@ class TeamService:
                     conn.execute("UPDATE team_projects SET description = ? WHERE project_id = ?",
                                  (body.description or "", project_id))
             elif operation == "sources":
+                if getattr(body,"expected_data_sources",None) is not None and source_request is None:
+                    expected=[source.model_dump(exclude_none=True) for source in body.expected_data_sources]
+                    incoming=[source.model_dump(exclude_none=True) for source in body.data_sources]
+                    saved=json.loads(row["data_sources"])
+                    if expected!=saved and incoming!=saved:
+                        raise StoreError(409,"source_configuration_changed")
                 if source_request and not conn.execute("""
                     SELECT 1 FROM team_project_creation_requests WHERE id = ? AND lease_token = ?
                 """, (source_request["id"], source_request["lease_token"])).fetchone():
@@ -772,11 +836,22 @@ class TeamService:
                             lease_token = NULL, lease_until = NULL WHERE id = ? AND lease_token = ?
                     """, (project_id, source_request["id"], source_request["lease_token"]))
                 conn.execute("UPDATE team_projects SET data_sources = ? WHERE project_id = ?", (data, project_id))
+                if data != row["data_sources"]:
+                    self.store.database.bump_access_revision(conn)
                 if self.feishu_minutes:
                     self.feishu_minutes.sync_bindings(conn, team_id, project_id, actor, json.loads(data))
             elif operation == "archive":
                 conn.execute("UPDATE team_projects SET archived_at = ? WHERE project_id = ?", (time(), project_id))
                 conn.execute("DELETE FROM memberships WHERE project_id = ?", (project_id,))
+                _retire_sessions(conn,self.store,team_id,project_id=project_id)
                 for room in conn.execute("SELECT room_id FROM feishu_rooms WHERE primary_project_id = ?", (project_id,)).fetchall():
                     retire_room(conn, room["room_id"])
-            self._changed(conn)
+                conn.execute("UPDATE feishu_meeting_imports SET active=0,lease_token=NULL WHERE project_id=?",(project_id,))
+                conn.execute("""UPDATE team_project_creation_requests SET status='failed',error='project_archived',
+                    lease_token=NULL,lease_until=NULL WHERE target_project_id=? AND status IN ('pending','running')""",(project_id,))
+                conn.execute("""UPDATE jobs SET status='failed',error='project_archived',lease_token=NULL,lease_until=NULL
+                    WHERE source_id IN (SELECT id FROM sources WHERE project_id=?) AND status IN ('queued','running')""",(project_id,))
+                conn.execute("UPDATE sources SET status='failed' WHERE project_id=? AND status='queued'",(project_id,))
+                from .space_schema import activate_ready_documents
+                activate_ready_documents(conn,project_id)
+            self._changed(conn,access=operation=="archive")

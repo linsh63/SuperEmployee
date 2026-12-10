@@ -18,6 +18,7 @@ class Payload(BaseModel):
 
 class Rename(Payload):
     title: Label
+    expected_revision: int | None = Field(default=None,ge=1)
 
 
 class DocumentUpdate(Rename):
@@ -27,6 +28,7 @@ class DocumentUpdate(Rename):
 class Tags(Payload):
     tags: Labels | None = None
     personal_tags: Labels | None = None
+    expected_revision: int | None = Field(default=None,ge=1)
 
 
 class NewItem(Payload):

@@ -234,6 +234,9 @@ def create_app(data_dir: Path, *, rate_limit=60, qa_model=None, embedder=None, k
             asyncio.create_task(run_feishu_task(teams.reconcile_feishu_memberships, 30)),
             asyncio.create_task(run_feishu_task(teams.process_project_request, 0.5)),
             asyncio.create_task(run_feishu_task(meetings.process_next, 1)),
+            asyncio.create_task(run_feishu_task(meetings.reconcile_next, 1)),
+            asyncio.create_task(run_feishu_task(teams.meeting_calendar.reconcile, 5)),
+            asyncio.create_task(run_feishu_task(teams.meeting_artifacts.reconcile, 5)),
         ] if setup else []
         try:
             yield
@@ -340,7 +343,8 @@ def create_app(data_dir: Path, *, rate_limit=60, qa_model=None, embedder=None, k
     @api.get("/auth/access-revision")
     def access_revision(actor: Actor):
         with store.database.connect() as conn:
-            return {"revision":conn.execute("SELECT access_revision FROM runtime WHERE singleton=1").fetchone()[0]}
+            row=conn.execute("SELECT access_revision,team_revision,content_revision FROM runtime WHERE singleton=1").fetchone()
+            return {"revision":row[0],"team_revision":row[1],"content_revision":row[2]}
 
     @api.post("/auth/logout", status_code=204, dependencies=[Depends(current_user)])
     def logout(credentials: Annotated[HTTPAuthorizationCredentials, Depends(bearer)]):

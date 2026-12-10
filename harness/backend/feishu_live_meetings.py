@@ -13,6 +13,7 @@ from harness.channels.feishu_meetings import (
 )
 
 from .store import StoreError, identifier
+from .meeting_calendar import CALENDAR_ERRORS, admission_reason, remember_admission
 
 
 logger = logging.getLogger(__name__)
@@ -89,6 +90,11 @@ class FeishuLiveMeetings:
         actor = self._inviter(conn, session["inviter_open_id"])
         return actor is not None and actor["user_id"] == session["actor_id"]
 
+    def _project_scope_valid(self,conn,session):
+        was_bound = session["project_id"] is not None or conn.execute(
+            "SELECT 1 FROM feishu_live_meeting_projects WHERE session_id=? LIMIT 1",(session["id"],)).fetchone()
+        return not was_bound or bool(self._session_projects(conn,session))
+
     def _bound_projects(self, conn, number):
         return tuple(row["project_id"] for row in conn.execute("""
             SELECT DISTINCT b.project_id FROM team_feishu_meeting_bindings b
@@ -150,6 +156,9 @@ class FeishuLiveMeetings:
                     raise StoreError(409, "meeting_session_exists")
                 return running["id"]
             now = self.clock()
+            reason = admission_reason(conn,self.identity,number,now)
+            if reason:
+                raise StoreError(409,reason)
             self._enqueue(conn, key, f"pending:{key}", number, actor_id, actor["open_id"], "飞书会议", None, now, now)
             conn.execute("INSERT INTO feishu_live_polls(session_id) VALUES (?)", (key,))
             return key
@@ -234,6 +243,10 @@ class FeishuLiveMeetings:
                                 call_id=_text(body.get("call_id"), 256) or None)
 
     def _queue_push(self, conn, meeting, meeting_id, number, actor_id, open_id, stamp, now, *, call_id=None, auto=False):
+        reason = admission_reason(conn,self.identity,number,now,auto=auto)
+        if reason:
+            logger.info("feishu_meeting_admission_denied reason=%s",reason)
+            return False
         projects = self._allowed_projects(conn, number, actor_id)
         if auto and not projects:
             logger.info("feishu_auto_join_skipped reason=project_binding_unverified")
@@ -268,6 +281,7 @@ class FeishuLiveMeetings:
         if queued:
             conn.executemany("INSERT INTO feishu_live_meeting_projects(session_id, project_id) VALUES (?, ?)",
                              ((key, project) for project in projects))
+            remember_admission(conn,self.identity,number,invited_at,key)
         return queued
 
     def _accept_captions(self, conn, body, stamp, *, poll_session=None):
@@ -288,6 +302,8 @@ class FeishuLiveMeetings:
                     AND meeting_id = ? AND status IN ('joining', 'joined', 'ending')
             """, (*self.identity, meeting_id)).fetchone()
             if session is None or not self._matches_inviter(conn, session):
+                continue
+            if session["error"] in CALENDAR_ERRORS:
                 continue
             if (poll_session is not None and poll_session != session["id"]) or (poll_session is None and session["polling"]):
                 continue
@@ -356,6 +372,10 @@ class FeishuLiveMeetings:
         with self.store.database.connect() as conn:
             if not self._matches_inviter(conn, session):
                 error = "meeting_access_revoked"
+            if not self._project_scope_valid(conn,session):
+                error = "meeting_project_unverified"
+            auto = bool(conn.execute("SELECT 1 FROM feishu_live_auto_joins WHERE session_id=?",(session["id"],)).fetchone())
+            error = error or admission_reason(conn,self.identity,session["meeting_no"],self.clock(),auto=auto,session_id=session["id"])
             if conn.execute("SELECT 1 FROM feishu_live_auto_joins WHERE session_id = ?", (session["id"],)).fetchone() and (
                 not self.auto_join_bound_meetings or not self._session_projects(conn, session)
             ):
@@ -410,9 +430,18 @@ class FeishuLiveMeetings:
 
     def _poll(self, session):
         now = self.clock()
-        with self.store.database.connect() as conn:
+        with self.store.database.connect(write=True) as conn:
+            if not conn.execute("SELECT 1 FROM feishu_live_meetings WHERE id=? AND status='joined' AND lease_token=?",
+                                (session["id"],session["lease_token"])).fetchone():
+                return
+            auto = bool(conn.execute("SELECT 1 FROM feishu_live_auto_joins WHERE session_id=?",(session["id"],)).fetchone())
+            reason = admission_reason(conn,self.identity,session["meeting_no"],now,auto=auto,session_id=session["id"])
+            if reason:
+                self._update(conn,session,"ending",reason,project_id=session["project_id"])
+                return
             poll = conn.execute("SELECT * FROM feishu_live_polls WHERE session_id = ?", (session["id"],)).fetchone()
             authorized = self._matches_inviter(conn, session)
+            authorized = authorized and self._project_scope_valid(conn,session)
         result = {}
         if authorized:
             try:
@@ -507,6 +536,7 @@ class FeishuLiveMeetings:
     def _archive(self, session):
         with self.store.database.connect() as conn:
             authorized = self._matches_inviter(conn, session)
+            authorized = authorized and self._project_scope_valid(conn,session)
             captions = conn.execute("""
                 SELECT sentence_id, speaker, started_ms, text FROM feishu_live_captions
                 WHERE session_id = ? ORDER BY started_ms, updated_ms, sentence_id
@@ -527,6 +557,9 @@ class FeishuLiveMeetings:
         summary, error = self._summary(records)
         if session["error"] == "meeting_poll_interrupted":
             summary = "字幕收录中断，以下仅依据已收到的发言。\n\n" + summary
+            error = session["error"]
+        elif session["error"] in CALENDAR_ERRORS:
+            summary = "日程或授权发生变化，本资料仅依据停止收录前已收到的发言。\n\n" + summary
             error = session["error"]
         if len(records) < len(captions) or len(captions) == MAX_CAPTIONS:
             summary = "原文归档达到容量上限，保留可索引的前段发言。\n\n" + summary

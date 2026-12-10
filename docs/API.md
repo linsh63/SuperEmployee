@@ -277,7 +277,7 @@ Owner 可以在 `/changes/{id}/publish` 的显式确认请求中附带 `followup
 
 `GET /teams` 的项目项带 `primaryGroupState: {status, reason}` 和 `sourceStates: {来源ID: {status, reason}}`，与可编辑的 `dataSources` 分开，不能将状态回填为来源配置字段。`status` 为 `active`、`bot_removed`、`disbanded` 或 `unavailable`。失效状态不是读取业务资料的额外授权。
 
-`GET /auth/access-revision` 返回当前服务端权限修订标记 `{revision: number}`，要求登录。前端同时检查项目角色与该标记，处理“项目权限不变，但某条来源失权”的缓存失效，避免历史回答仍显示被停用来源。标记仅在权限、受众或来源状态变化时递增，不由普通消息追加或健康轮询反复触发刷新。
+`GET /auth/access-revision` 返回服务端修订标记 `{revision, team_revision, content_revision}`，要求登录。`revision` 表示权限、受众或证据可见性变化，前端清除受限内容并重新核验；`team_revision` 表示团队、成员或项目元数据变化，只更新目录；`content_revision` 表示协作文档新版已激活，在回答空闲时刷新保存的聊天历史。普通追加消息与健康轮询不反复触发撤权刷新。实际原文、检索和交付仍按服务端当前权限检查。
 
 重新邀请机器人后，后台核验平台群状态、应用是否仍在群中、完整成员名单及已绑定身份，事务内恢复合法访问；离线期间已退群的人不会恢复。已解散来源保持停用，不能被旧邀请或旧缓存自动复活，可由负责人选择新群接管项目。失效前已接收、因权限暂停失败的合法导入任务可从保留原文恢复；已取消的消息交付不重发。
 
@@ -296,6 +296,8 @@ Owner 可以在 `/changes/{id}/publish` 的显式确认请求中附带 `followup
 | `POST /teams/{team_id}/projects/{project_id}/source-requests` | 项目成员提交新增来源进入后台核验，核验后追加到最新配置；不会覆盖等待期间其他人添加的来源。通过原 `project-requests/{request_id}` 接口查询自己发起的任务，执行和查询都会复核项目权限。 |
 | `GET /teams/{team_id}/feishu/groups` | 已绑定飞书身份的团队成员查看本人实际加入且机器人可读的群。 |
 | `GET /teams/{team_id}/projects/{project_id}/feishu-minutes/{source_id}` | 发起导入且仍有项目权限的成员查看飞书妙记收录状态。`source_id` 是 Team 数据来源 ID。返回 `status`、`container_id` 和安全 `error`。 |
+| `GET /teams/{team_id}/projects/{project_id}/meeting-sources` | 查看当前项目已绑定会议来源的端到端状态，按来源 ID 返回 `{status, reason}`，不请求外部平台、不返回原文、摘要或容器 ID。 |
+| `POST /teams/{team_id}/projects/{project_id}/meeting-sources/{source_id}/retry` | 原妙记添加者重新核验平台和项目权限后，重试指定来源的失败收录或下游处理；保留原证据 ID。普通保存来源不会顺带重试失败任务。实时会议入会结果不确定时返回 `409 meeting_retry_requires_new_invitation`，避免重复入会。 |
 | `GET /teams/{team_id}/feishu/meetings` | 查看当前登录者邀请的会议。返回会议状态、摘要、归档容器 ID 和安全错误码。项目归档的读取沿用当前项目权限和来源绑定。 |
 | `GET /teams/{team_id}/feishu/calendar-meetings` | 已绑定飞书身份的团队成员查看现有可读日历链路中未来 30 天可绑定的视频会议。返回 `status`、`meetings`，列表项含 `meetingNumber`、`name` 和 `startsAt`。 |
 
@@ -317,15 +319,27 @@ Owner 可以在 `/changes/{id}/publish` 的显式确认请求中附带 `followup
 
 额外来源群同步文本时，Worker 选择当前已核验群成员中、对关联项目仍有写入权限的成员作为接入身份，并按该身份的实际项目范围入队。团队管理员无需同时加入该来源群；当群内不再有具备对应项目权限的成员时停止接入。消息原发言者及群读者名单仍保留，来源群本身不授予项目权限。
 
-会议来源为 `feishu_minutes` 时，`externalRefId` 可填 HTTPS 妙记链接。现有表单也可直接在名称框粘贴该链接。保存项目或数据来源后，后台读取飞书产物，重复绑定同一妙记只保留一份。`imported` 表示已写入会议容器，索引状态继续通过 `/containers/{id}` 核对。
+会议来源为 `feishu_minutes` 时，`externalRefId` 可填 HTTPS 妙记链接。现有表单每行接收一个链接，保存后后台读取飞书产物。`imported` 只表示原文已写入会议容器；统一的会议来源状态继续检查原文处理、子源导入和检索索引。`GET /teams` 的项目项同时返回 `meetingSourceStates`，现有来源列表在打开期间通过上述状态接口刷新，不重置表单。
 
-收录者须有项目访问权，且其绑定的飞书身份是妙记所有者或直接可编辑协作者。资料可读范围取飞书直接协作者核验结果和站内项目权限的交集。若飞书允许应用读取妙记，却因分享权限拒绝列出协作者，只有已绑定且通过核验的妙记所有者可以收录和读取。解除来源绑定立即撤下 Space 资料和检索引用。首版保存导入时的协作者名单。 [飞书妙记产物](https://github.com/larksuite/cli/blob/main/skills/lark-meeting/references/lark-minutes-detail.md) · [飞书妙记权限设置](https://www.feishu.cn/hc/zh-CN/articles/821155971912-设置妙记权限)
+会议来源状态为 `waiting`、`joining`、`recording`、`processing`、`indexing`、`ready`、`failed` 或 `unavailable`。只有原文处理完成、当前项目的有效子源全部导入且检索片段存在，才返回 `ready`。状态读取执行项目及原文读者检查，不能借状态接口取得另一个阅读者的私有摘要。周期会议依据最近实际会话实例显示进度，不能沿用上一场的 `ready`。
+
+解绑后立即撤下原文、Space、检索和引用，并更新浏览器权限修订标记；历史原件仍保留。同一添加者重新绑定同一妙记时，核验通过前保持原件不可读；原文快照未变化则复用原归档及引用，变化时保留旧快照的失效记录并创建新快照。旧快照的读者只允许在重新核验时收窄，不自动扩大。单项目解绑不解除其他项目的独立绑定。重启可恢复未完成导入，重试不覆盖进行中的有效租约。
+
+收录者须有项目访问权，且其绑定的飞书身份是妙记所有者或直接可编辑协作者。资料可读范围取最初合法读者、飞书当前核验的直接协作者及当前项目权限的交集。若飞书允许应用读取妙记，却因分享权限拒绝列出协作者，只有已绑定且通过核验的妙记所有者可以收录和读取。解除来源绑定立即撤下 Space 资料和检索引用。后台对已完成妙记周期核验；明确拒绝或读者移除会同步撤下原文、Space、检索、历史问答和引用，原件保留。网络不确定不会恢复已经暂停的访问。恢复只作用于原先合法读者，不自动扩大历史阅读名单。 [飞书妙记产物](https://github.com/larksuite/cli/blob/main/skills/lark-meeting/references/lark-minutes-detail.md) · [飞书妙记权限设置](https://www.feishu.cn/hc/zh-CN/articles/821155971912-设置妙记权限)
+
+已完成妙记的标题与正文也由同一核验任务检查。仅标题变化时保留容器和引用并刷新 Space 修订；正文变化时保留旧快照、撤下旧证据，创建新快照并通过原有队列索引。后台只自动恢复因撤权失败的下游任务，不周期重试解析、模型输出等其他失败。核验使用持久租约和权限版本，旧响应不能覆盖后来的撤权、解绑或成功重绑。
+
+协作者核验和转写读取分别处理：即使转写尚未生成或暂时不可读，已确认的读者移除仍会先撤权；未完整读取的结果不能恢复此前暂停的权限。产物接口的明确访问拒绝也会更新浏览器权限修订标记，避免只在服务端拒绝而页面仍保留旧内容。
 
 现有飞书会议来源输入框也接受九位会议号或官方会议链接，并保存为 `feishu_meeting`。同一团队内的多个项目可以绑定同一个会议号或妙记链接，每个项目单独校验读者和解绑。打开飞书 Worker 的 `--meeting-team-id` 后，它在同一长连接上接收 `vc.bot.meeting_invited_v1`，核验主持人的飞书绑定和团队角色，入会后主动轮询字幕，散会后自动整理摘要。同场会议只入会和生成一次摘要，按主持人有权且开始时已绑定的项目分别归档。归档前再次核验绑定和权限。绑定项目的会议进入 Space，先仅对已核验的邀请者或主持人开放。未绑定的会议摘要保留在邀请者的会议记录中。 [飞书会议频道](https://github.com/larksuite/channel-sdk-python/blob/main/docs/meeting-channel.md)
 
 项目专属群可用 `@SuperEmployee 加入会议 <九位会议号或官方会议链接>` 发起相同任务。仅接受该项目内已验证的团队负责人或管理员发出的显式指令。机器人在群中确认请求已受理，会议内容仍沿用前述归档范围。
 
 同一长连接也处理 `vc.meeting.all_meeting_started_v1` 和 `vc.meeting.all_meeting_ended_v1`。启用 `--auto-join-bound-meetings` 后，只有会议号已绑定项目、主持人已绑定为团队管理员或负责人且有该项目权限时，才自动入会。实际入会前再核对来源绑定。无匹配的开始事件只记投递状态。 [飞书企业会议开始](https://open.feishu.cn/document/server-docs/vc-v1/meeting/events/all_meeting_started)
+
+日历发现保存应用、租户、日历和日程的稳定 ID。后台直接复核已知日程，不以“已不在未来 30 天列表”推断删除；取消、私密化、明确的日历访问拒绝或改期，会停止关联的排队任务及继续收录。已归档历史依其独立资料权限保留。改期只等待新的开始事件，不重发旧入会请求；日程更换会议号必须显式重新绑定，不能继承旧项目来源。只改标题不会取消排队任务。没有日历来源身份的旧手动绑定仍走显式邀请路径，后台仅能补充其实际可读的日程。 [读取日程](https://open.feishu.cn/document/server-docs/calendar-v4/calendar-event/get)
+
+会议与妙记仅通过飞书录制接口给出的关联链接识别同场关系。两份逐条原文相同、属于同一项目且当前用户对妙记有权、妙记索引完整时，Space 列表及同时检出的重复候选只呈现一份。旧原文与引用 ID 仍可通过授权详情接口打开；妙记解绑或失权时，独立可读的会议归档自动恢复展示。内容不同、仅同名或没有平台关联证据时保留各自原件。关联查询需要 `vc:record:readonly`；接口未授权、未生成录制或无法核验时不合并，不阻塞独立收录。 [获取录制文件](https://open.feishu.cn/document/server-docs/vc-v1/meeting-recording/get)
 
 当测试应用未订阅会议事件时，可在现有 Worker 命令上追加 `--meeting-team-id <team-id> --join-meeting <九位会议号或链接>`。现有配置中的 `operator_email` 必须对应已绑定的团队负责人或管理员。该命令显式启动一场会议的 Bot 入会与字幕轮询，按游标和事件 ID 去重，Bot 离开或会议结束后归档实际收到的字幕。 [飞书会中事件查询](https://github.com/larksuite/cli/blob/main/skills/lark-meeting/references/lark-vc-meeting-events.md)
 
@@ -353,6 +367,12 @@ Owner 可以在 `/changes/{id}/publish` 的显式确认请求中附带 `followup
 | `PATCH /space/items/{id}/tags`、`GET/POST /space/tags?team_id=…`、`PATCH/DELETE /space/tags/{name}?team_id=…` | 更新协作文档的可见范围和个人私有标签。可阅读协作文档的成员可以维护正文、标题和可见范围，也可以删除。新增范围可选本团队通用或成员有权访问的项目。 |
 
 使用现有 `worker --qa-index` 处理入库和索引。手动编辑替换、移除可见范围和删除会使已撤下来源的旧链接失效；外部事件原文继续按来源保留。
+
+手动资料返回整数 `revision`。正文、重命名和可见范围修改可提交 `expected_revision`：版本不一致且内容不同，返回 `409 space_revision_conflict`，不覆盖他人的修改；内容完全相同的安全重投可复用当前结果。旧调用者省略该字段时沿用原契约，当前前端会传入编辑器实际基线，并顺序发送同文档保存。后台刷新不静默提升旧草稿的基线，失败草稿仅留在当前浏览器会话内，切换账号或撤权后清除。
+
+手动资料的 `ingestState` 可为 `processing`、`ready`、`failed`。原文已保存但导入失败时，仍保留原文并显示失败，不冒充持续处理中；重新提交相同正文可建立新修订重试。删除文档取消其未完成导入，后来的修订取消尚未处理的中间稿。最新版本只需等待仍有效的项目范围，单项目归档不阻塞其他项目的共享文档。若原编辑者已失去全部相关权限且未发布修订已经失败，合法成员可从最后可见的已发布基线继续维护。
+
+移除团队成员、管理员降权和项目归档更新权限修订，旧资料、引用、历史回答与后台任务继续检查当前权限；没有权限的排队会议和来源配置任务停止。共享会议仍有其他合法项目时继续处理。项目归档保留历史原件，不作为硬删除或归档恢复入口。全量替换数据来源可传 `expected_data_sources` 比较原配置；旧配置不能无提示覆盖其他管理员已经添加的来源，冲突返回 `409 source_configuration_changed`，失败事务不留下新群注册。
 
 协作修改记录操作人、操作类型、前后可见范围、请求 ID 与时间。会议及群聊记录的正文只读，可调整 Space 可见范围并添加个人标签。成员须同时满足选定范围和原始读者名单、群受众等来源限制。此次设置用于 Space，Chat 检索及原文引用仍依照原始来源权限。
 

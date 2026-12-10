@@ -93,8 +93,8 @@ class FeishuMinutesClient:
             raise MinutesError("feishu_minutes_importer_not_verified")
         return minute, direct
 
-    def read(self, link, actor_open_id):
-        minute, direct = self.verify_access(link, actor_open_id)
+    def read(self, link, actor_open_id, *, verified_access=None):
+        minute, direct = verified_access if verified_access is not None else self.verify_access(link, actor_open_id)
         title = minute["title"]
         path = f"/open-apis/minutes/v1/minutes/{link.token}"
         artifacts = self._get(path + "/artifacts")

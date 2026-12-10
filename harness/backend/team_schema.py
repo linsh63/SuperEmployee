@@ -209,7 +209,8 @@ CREATE TABLE IF NOT EXISTS feishu_live_polled_events (
 
 MEETING_ARCHIVES_VIEW = """
 CREATE VIEW IF NOT EXISTS feishu_meeting_archives AS
-    SELECT f.container_id, f.project_id, f.url, f.recorded_at, 'minutes' AS provider, f.active, NULL AS session_id
+    SELECT f.container_id, f.project_id, f.url, f.recorded_at, 'minutes' AS provider,
+        (f.active AND f.status = 'imported') AS active, NULL AS session_id
     FROM feishu_meeting_imports f WHERE f.container_id IS NOT NULL
     UNION ALL
     SELECT m.container_id, m.project_id, NULL, m.invited_at, 'live' AS provider,

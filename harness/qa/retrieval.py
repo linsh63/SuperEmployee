@@ -18,6 +18,7 @@ except ImportError:  # pragma: no cover - optional pure-stdlib fallback
 from harness.backend.knowledge import active_version, shared_override_filter, version_filter
 from harness.backend.runtime import measure
 from harness.backend.store import SHARED_PROJECT, StoreError
+from harness.backend.meeting_artifacts import unique_evidence
 from harness.ingestion.schema import CHANGE_EVIDENCE, PROJECTION_ACCESS
 from .chunking import chunk_document
 from .providers import EmbeddingUnavailable, LocalBGE, LocalReranker
@@ -454,6 +455,7 @@ class SQLiteRetriever:
             scores = self._candidate_scores(lexical, dense, features, bool(identifiers))
             shortlist = sorted(scores, key=lambda item: (-scores[item], item))[:rerank_pool]
             candidates = self._evidence(connection, shortlist, roles, projects, snapshot, actor["id"], channel)
+            candidates = unique_evidence(connection,actor,candidates)
 
         if probe:
             return candidates, {

@@ -32,8 +32,10 @@ class FeishuCalendarDirectory:
             raise StoreError(503, "unavailable")
         if result.get("code") in (99991672, 99991679):
             raise StoreError(403, "permission_required")
-        if result.get("code") in (190002, 190012, 193001, 193002):
-            raise StoreError(403, "calendar_access_required")
+        if result.get("code") in (190002,190012,191002,191003,193001,193002,193003):
+            error = StoreError(403, "calendar_access_required")
+            error.provider_code = result["code"]
+            raise error
         if result.get("code") != 0 or not isinstance(result.get("data"), dict):
             raise StoreError(503, "unavailable")
         return result["data"]
@@ -77,12 +79,13 @@ class FeishuCalendarDirectory:
             query["page_token"] = token
         raise StoreError(503, "unavailable")
 
-    def _events(self, calendar, start, end):
+    def _events(self, calendar, start, end, *, include_hidden=False):
         data = self._get(f"{CALENDARS}/{quote(calendar, safe='')}/events/instance_view",
                          start_time=str(start), end_time=str(end))
         meetings = []
         for event in data.get("items") or []:
-            if not isinstance(event, dict) or event.get("visibility") == "private" or event.get("status") == "cancelled":
+            if not isinstance(event, dict) or (not include_hidden and (
+                event.get("visibility") == "private" or event.get("status") == "cancelled")):
                 continue
             call, when = event.get("vchat"), event.get("start_time")
             if not isinstance(call, dict) or call.get("vc_type") != "vc" or not isinstance(when, dict):
@@ -94,12 +97,16 @@ class FeishuCalendarDirectory:
             if reference.startswith(("vc.feishu.cn/", "vc.larksuite.com/", "vc.larkoffice.com/")):
                 reference = "https://" + reference
             number = meeting_number(reference)
-            if number and start <= int(stamp) <= end and isinstance(name, str) and name.strip():
-                meetings.append({"meetingNumber": number, "name": name.strip()[:120],
-                                 "startsAt": datetime.fromtimestamp(int(stamp), timezone.utc).isoformat()})
+            if number and (start-86400 if include_hidden else start) <= int(stamp) <= end and isinstance(name, str) and name.strip():
+                entry = {"meetingNumber": number, "name": name.strip()[:120],
+                         "startsAt": datetime.fromtimestamp(int(stamp), timezone.utc).isoformat()}
+                if include_hidden:
+                    entry.update(_calendar=calendar,_event=event.get("event_id"),_raw=event)
+                meetings.append(entry)
         return meetings
 
-    def list_meetings(self):
+    def list_meetings(self, *, observer=None):
+        started = time()
         try:
             calendars = self._calendars()
             if not calendars:
@@ -107,10 +114,16 @@ class FeishuCalendarDirectory:
             start = int(time())
             end = start + 30 * 86400
             with ThreadPoolExecutor(max_workers=4) as pool:
-                events = [event for page in pool.map(lambda key: self._events(key, start, end), calendars) for event in page]
+                events = [event for page in pool.map(lambda key: self._events(key, start, end,include_hidden=True), calendars) for event in page]
         except StoreError as error:
             return {"status": error.code, "meetings": []}
         unique = {}
+        if observer:
+            observer(events,started)
         for event in sorted(events, key=lambda item: (item["startsAt"], item["name"], item["meetingNumber"])):
-            unique.setdefault(event["meetingNumber"], event)
+            if event["_raw"].get("visibility")=="private" or event["_raw"].get("status")=="cancelled":
+                continue
+            if datetime.fromisoformat(event["startsAt"]).timestamp()<start:
+                continue
+            unique.setdefault(event["meetingNumber"],{key:value for key,value in event.items() if not key.startswith("_")})
         return {"status": "ready", "meetings": list(unique.values())[:50]}

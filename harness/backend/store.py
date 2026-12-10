@@ -446,6 +446,8 @@ class BackendStore:
                 ("ready" if error is None else "failed", job["source_id"]),
             )
             self.jobs.finish(connection, job["id"], round((perf_counter() - started) * 1_000, 3), error)
+            if error is not None:
+                self.database.bump_revision(connection)
         self.cache.invalidate()
         return True
 

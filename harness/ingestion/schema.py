@@ -140,6 +140,13 @@ CONTAINER_READER_ACCESS = """NOT EXISTS (
     JOIN feishu_group_states state ON state.app_id=origin.app_id AND state.tenant_id=origin.tenant_id
         AND state.chat_id=origin.chat_id AND state.status!='active'
     WHERE f.container_id=a.container_id
+) AND NOT EXISTS (
+    SELECT 1 FROM feishu_meeting_imports f JOIN feishu_minutes_checks check_state ON check_state.import_id=f.id
+    WHERE f.container_id=a.container_id AND (check_state.state='denied' OR (
+        check_state.readers IS NOT NULL AND NOT EXISTS (
+            SELECT 1 FROM json_each(check_state.readers) reader WHERE reader.value=a.user_id
+        )
+    ))
 )"""
 
 # The caller's SQL must use s as the alias of sources. Ordinary sources keep

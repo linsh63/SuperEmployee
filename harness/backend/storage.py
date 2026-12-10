@@ -14,8 +14,10 @@ from .feishu_schema import SCHEMA as FEISHU_SCHEMA
 from .matter_schema import SCHEMA as MATTER_SCHEMA
 from .runtime import measure
 from .space_schema import SCHEMA as SPACE_SCHEMA
+from .space_schema import ACTIVATION_TRIGGER
 from .team_schema import INACTIVE_MESSAGE_PROJECTS_VIEW, MEETING_ARCHIVES_VIEW, SCHEMA as TEAM_SCHEMA
 from .group_archives import register_archives
+from .meeting_schema import SCHEMA as MEETING_SCHEMA
 
 
 OUTBOX_TABLE = """
@@ -220,6 +222,8 @@ CREATE TABLE IF NOT EXISTS runtime (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
     revision INTEGER NOT NULL DEFAULT 0,
     access_revision INTEGER NOT NULL DEFAULT 0,
+    team_revision INTEGER NOT NULL DEFAULT 0,
+    content_revision INTEGER NOT NULL DEFAULT 0,
     worker_at REAL
 );
 INSERT OR IGNORE INTO runtime(singleton) VALUES (1);
@@ -234,12 +238,12 @@ class Database:
         with closing(sqlite3.connect(self.path, timeout=5)) as connection:
             connection.execute("PRAGMA journal_mode = WAL")
             connection.executescript(SCHEMA + MIXED_INGESTION_SCHEMA + MATTER_SCHEMA + FEISHU_SCHEMA + TEAM_SCHEMA
-                                     + SPACE_SCHEMA + CHAT_SCHEMA)
+                                     + SPACE_SCHEMA + CHAT_SCHEMA + MEETING_SCHEMA)
             with connection:
                 connection.execute("BEGIN IMMEDIATE")
                 self._ensure_outbox(connection)
                 view = connection.execute("SELECT sql FROM sqlite_master WHERE name = 'feishu_meeting_archives'").fetchone()
-                if view and "feishu_live_meeting_projects" not in view[0]:
+                if view and ("feishu_live_meeting_projects" not in view[0] or "f.status = 'imported'" not in view[0]):
                     connection.execute("DROP VIEW feishu_meeting_archives")
                 connection.execute(MEETING_ARCHIVES_VIEW)
                 inactive = connection.execute("SELECT sql FROM sqlite_master WHERE name = 'inactive_feishu_message_projects'").fetchone()
@@ -249,7 +253,7 @@ class Database:
                 register_archives(connection)
                 additions = {
                     "feishu_group_states": {"resumed_at":"REAL"},
-                    "runtime": {"access_revision": "INTEGER NOT NULL DEFAULT 0"},
+                    "runtime": {"access_revision": "INTEGER NOT NULL DEFAULT 0", "team_revision":"INTEGER NOT NULL DEFAULT 0", "content_revision":"INTEGER NOT NULL DEFAULT 0"},
                     "team_project_creation_requests": {"target_project_id": "TEXT REFERENCES projects(id)"},
                     "chat_sessions": {"title_pending": "INTEGER NOT NULL DEFAULT 0"},
                     "change_regressions": {"queue_ms": "REAL", "duration_ms": "REAL"},
@@ -261,6 +265,10 @@ class Database:
                     for column, type_ in required.items():
                         if column not in columns:
                             connection.execute(f"ALTER TABLE {table} ADD COLUMN {column} {type_}")
+                activation=connection.execute("SELECT sql FROM sqlite_master WHERE name='space_activate_revision'").fetchone()
+                if activation and ('archived_at' not in activation[0] or 'content_revision' not in activation[0]):
+                    connection.execute('DROP TRIGGER space_activate_revision')
+                    connection.execute(ACTIVATION_TRIGGER)
                 # Existing memberships are known from migration time onward.
                 connection.execute(f"""
                     INSERT INTO membership_history(user_id, project_id, role, observed_at)
@@ -312,6 +320,11 @@ class Database:
         return connection.execute(
             "UPDATE runtime SET revision = revision + 1 WHERE singleton = 1 RETURNING revision"
         ).fetchone()["revision"]
+
+    @staticmethod
+    def bump_team_revision(connection, *, access=False):
+        connection.execute("""UPDATE runtime SET revision=revision+1,team_revision=team_revision+1,
+            access_revision=access_revision+? WHERE singleton=1""",(int(access),))
 
     @staticmethod
     def bump_access_revision(connection):
