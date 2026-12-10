@@ -1,5 +1,30 @@
 """Organization metadata layered on the existing project authorization tables."""
 
+ROOM_ORIGINS_VIEW = """
+CREATE VIEW IF NOT EXISTS feishu_room_origins AS
+    SELECT f.app_id, f.tenant_id, f.chat_id, f.room_id, f.primary_project_id,
+           COALESCE(extra.team_id, p.team_id) AS team_id
+    FROM feishu_rooms f LEFT JOIN feishu_source_rooms extra ON extra.room_id = f.room_id
+    LEFT JOIN team_projects p ON p.project_id = f.primary_project_id
+    UNION ALL
+    SELECT app_id, tenant_id, chat_id, room_id, primary_project_id, team_id FROM feishu_room_archives
+"""
+
+INACTIVE_MESSAGE_PROJECTS_VIEW = """
+CREATE VIEW IF NOT EXISTS inactive_feishu_message_projects AS
+    SELECT m.container_id, p.project_id FROM room_messages m
+    JOIN feishu_room_origins f ON f.room_id = m.room_id
+    JOIN container_projects p ON p.container_id = m.container_id
+    WHERE f.team_id IS NOT NULL AND p.project_id IS NOT f.primary_project_id
+      AND NOT EXISTS (
+        SELECT 1 FROM team_projects main WHERE main.team_id = f.team_id AND main.archived_at IS NULL
+          AND main.main_group_id = f.chat_id AND main.project_id = p.project_id
+      ) AND NOT EXISTS (
+        SELECT 1 FROM team_feishu_sources active WHERE active.team_id = f.team_id
+          AND active.chat_id = f.chat_id AND active.project_id = p.project_id
+      )
+"""
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS teams (
     id TEXT PRIMARY KEY,
@@ -62,6 +87,26 @@ CREATE TABLE IF NOT EXISTS team_projects (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS team_projects_main_group ON team_projects(main_group_id)
     WHERE archived_at IS NULL;
+CREATE TABLE IF NOT EXISTS feishu_project_access (
+    project_id TEXT NOT NULL REFERENCES team_projects(project_id),
+    user_id TEXT NOT NULL REFERENCES users(id),
+    app_id TEXT NOT NULL,
+    tenant_id TEXT NOT NULL,
+    chat_id TEXT NOT NULL,
+    open_id TEXT NOT NULL,
+    role TEXT NOT NULL CHECK (role IN ('owner', 'member')),
+    active INTEGER NOT NULL CHECK (active IN (0, 1)),
+    observed_at REAL NOT NULL,
+    PRIMARY KEY (project_id, user_id, app_id, tenant_id, chat_id)
+);
+CREATE INDEX IF NOT EXISTS feishu_project_access_user ON feishu_project_access(user_id, project_id, active);
+CREATE TABLE IF NOT EXISTS feishu_binding_epochs (
+    project_id TEXT PRIMARY KEY REFERENCES team_projects(project_id),
+    app_id TEXT NOT NULL,
+    tenant_id TEXT NOT NULL,
+    chat_id TEXT NOT NULL,
+    started_at REAL NOT NULL
+);
 CREATE VIEW IF NOT EXISTS team_feishu_sources AS
     SELECT DISTINCT project.team_id, project.project_id, source_group.id AS chat_id,
            source_group.name AS name
@@ -70,17 +115,7 @@ CREATE VIEW IF NOT EXISTS team_feishu_sources AS
         AND source_group.team_id = project.team_id AND source_group.platform = 'feishu'
     WHERE project.archived_at IS NULL AND json_extract(source.value, '$.kind') = 'group_chat'
         AND json_extract(source.value, '$.provider') = 'feishu';
-CREATE VIEW IF NOT EXISTS inactive_feishu_message_projects AS
-    SELECT m.container_id, p.project_id FROM room_messages m
-    JOIN feishu_rooms f ON f.room_id = m.room_id
-    JOIN container_projects p ON p.container_id = m.container_id
-    LEFT JOIN team_projects main ON main.project_id = f.primary_project_id
-    LEFT JOIN feishu_source_rooms extra ON extra.room_id = f.room_id
-    WHERE COALESCE(extra.team_id, main.team_id) IS NOT NULL AND p.project_id IS NOT f.primary_project_id
-      AND NOT EXISTS (
-        SELECT 1 FROM team_feishu_sources active WHERE active.team_id = COALESCE(extra.team_id, main.team_id)
-          AND active.chat_id = f.chat_id AND active.project_id = p.project_id
-      );
+""" + ROOM_ORIGINS_VIEW + ";" + INACTIVE_MESSAGE_PROJECTS_VIEW + ";" + """
 CREATE INDEX IF NOT EXISTS team_projects_team ON team_projects(team_id);
 CREATE TABLE IF NOT EXISTS team_feishu_identities (
     team_id TEXT NOT NULL,

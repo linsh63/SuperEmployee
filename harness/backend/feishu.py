@@ -11,9 +11,12 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from harness.channels import InboundEvent, OutboundMessage
-from harness.channels.base import digest
+from harness.channels.base import ExternalActor, digest
 
 from .store import SHARED_PROJECT, StoreError, filename, identifier
+from .feishu_memberships import reconcile_roster, revoke_access, roster_is_current
+from .feishu_bindings import record_epoch
+from .group_lifecycle import GroupLifecycle, LIFECYCLE_KINDS, group_active, group_state, require_group_active
 from .teams import grant_feishu_member, managed_project, team_role, verify_room_binding
 
 
@@ -57,6 +60,7 @@ class FeishuWorker:
         self.bot_open_id = bot_open_id
         self.resources = resources
         self.meetings = meetings
+        self.lifecycle = GroupLifecycle(self.store,adapter,bootstrap=members,bot_open_id=bot_open_id)
 
     def bind_room(self, chat_id, name, project_ids):
         projects = sorted(set(project_ids))
@@ -65,6 +69,7 @@ class FeishuWorker:
         primary = projects[0] if len(projects) == 1 else None
         app_id, tenant = self.adapter.application_id, self.adapter.workspace_id
         with self.store.database.connect(write=True) as conn:
+            require_group_active(conn,app_id,tenant,chat_id)
             operator = self.store.actor_by_id(conn, self.operator_id)
             managed = [row for key in projects if (row := managed_project(conn, key)) is not None]
             if managed:
@@ -94,16 +99,24 @@ class FeishuWorker:
 
     def _create_room(self, conn, operator, chat_id, name, projects, primary):
         app_id, tenant = self.adapter.application_id, self.adapter.workspace_id
+        if primary and (project := managed_project(conn, primary)):
+            if (not conn.execute("SELECT 1 FROM feishu_binding_epochs WHERE project_id = ?", (primary,)).fetchone()
+                    and conn.execute("SELECT 1 FROM feishu_room_archives WHERE app_id = ? AND tenant_id = ? AND chat_id = ?",
+                                     (app_id, tenant, chat_id)).fetchone()):
+                record_epoch(conn, primary, app_id, tenant, chat_id, project["created_at"])
         room_id = self.mixed._enqueue(
             conn, operator, filename(name), "chat", self.store.blobs.put(b'{"messages":[]}'),
-            digest(["feishu-room", app_id, tenant, chat_id, projects]), projects, [operator["id"]], {}, {}, "feishu-bind",
+            digest(["feishu-room", app_id, tenant, chat_id, projects, identifier()]),
+            projects, [operator["id"]], {}, {}, "feishu-bind",
         )
         conn.execute("UPDATE containers SET status = 'classified' WHERE id = ?", (room_id,))
         conn.execute("INSERT INTO feishu_rooms VALUES (?, ?, ?, ?, ?)", (app_id, tenant, chat_id, room_id, primary))
         return room_id
 
     def accept(self, event):
-        if (event.kind not in {"group_message", "member_joined"} or not event.actor
+        if event.provider=="feishu" and event.kind in LIFECYCLE_KINDS:
+            return self.lifecycle.accept(event)
+        if (event.kind not in {"group_message", "member_joined", "member_left"} or not event.actor
                 or (event.kind == "group_message" and not event.message_id)
                 or event.provider != "feishu" or event.workspace_id != self.adapter.workspace_id
                 or event.application_id != self.adapter.application_id):
@@ -112,13 +125,19 @@ class FeishuWorker:
         if not actor_id:
             logger.info("feishu_event_skipped reason=unbound_actor")
             return False
-        if event.kind == "member_joined":
+        if event.kind in {"member_joined", "member_left"}:
             key = event.idempotency_key
             question = None
         else:
             key = digest([event.application_id, event.workspace_id, event.conversation_id, event.message_id])
             question = self._mentioned_question(event)
         with self.store.database.connect(write=True) as conn:
+            if not group_active(conn,event.application_id,event.workspace_id,event.conversation_id):
+                return False
+            state=group_state(conn,event.application_id,event.workspace_id,event.conversation_id)
+            if event.kind=="group_message" and state and state["resumed_at"] is not None:
+                if event.occurred_at is None or int(event.occurred_at.timestamp()*1000)<int(state["resumed_at"]*1000):
+                    return False
             room = conn.execute("""
                 SELECT f.room_id, f.primary_project_id, source.team_id AS source_team
                 FROM feishu_rooms f LEFT JOIN feishu_source_rooms source ON source.room_id = f.room_id
@@ -128,8 +147,16 @@ class FeishuWorker:
                 room = self._bind_configured_main(conn, event.conversation_id)
             if room is None and event.kind == "group_message" and event.text and not event.file:
                 room = self._bind_configured_source(conn, event.conversation_id)
-            if not room or (event.kind == "member_joined" and not room["primary_project_id"]):
+            if not room or (event.kind in {"member_joined", "member_left"} and not room["primary_project_id"]):
                 return False
+            if event.kind == "group_message" and room["primary_project_id"]:
+                epoch = conn.execute("""
+                    SELECT started_at FROM feishu_binding_epochs
+                    WHERE project_id = ? AND app_id = ? AND tenant_id = ? AND chat_id = ?
+                """, (room["primary_project_id"], event.application_id, event.workspace_id, event.conversation_id)).fetchone()
+                if epoch and (event.occurred_at is None
+                              or event.occurred_at.timestamp() * 1000 < int(epoch["started_at"] * 1000)):
+                    return False
             if room["source_team"]:
                 if event.file or not event.text or not conn.execute("""
                     SELECT 1 FROM team_feishu_sources WHERE team_id = ? AND chat_id = ?
@@ -170,7 +197,7 @@ class FeishuWorker:
         # The collaboration room is kept separately from the projects' authorization groups.
         room_id = self.mixed._enqueue(
             conn, operator, filename(target["name"]), "chat", self.store.blobs.put(b'{"messages":[]}'),
-            digest(["feishu-source-room", self.adapter.application_id, self.adapter.workspace_id, chat_id]),
+            digest(["feishu-source-room", self.adapter.application_id, self.adapter.workspace_id, chat_id, identifier()]),
             [], [operator["id"]], {}, {}, "feishu-source-bind",
         )
         conn.execute("UPDATE containers SET status = 'classified' WHERE id = ?", (room_id,))
@@ -191,11 +218,26 @@ class FeishuWorker:
 
     def _member(self, actor):
         if actor.namespace == "open_id" and actor.tenant_id in (None, self.adapter.workspace_id):
+            with self.store.database.connect() as conn:
+                users = {row[0] for row in conn.execute("""
+                    SELECT i.user_id FROM team_feishu_identities i JOIN team_members m
+                        ON m.team_id = i.team_id AND m.user_id = i.user_id
+                    WHERE i.app_id = ? AND i.tenant_id = ? AND i.open_id = ?
+                """, (self.adapter.application_id, self.adapter.workspace_id, actor.id))}
+            if users:
+                return next(iter(users)) if len(users) == 1 else None
             return self.members.get(actor.id)
         return None
 
     def _refresh_audience(self, room_id, chat_id):
+        started = time()
+        with self.store.database.connect() as conn:
+            require_group_active(conn,self.adapter.application_id,self.adapter.workspace_id,chat_id)
         roster = self.adapter.fetch_audience(chat_id)
+        if roster.reason in {"bot_not_in_chat","permission_required"}:
+            self.lifecycle.suspend(chat_id,"bot_removed" if roster.reason=="bot_not_in_chat" else "unavailable",
+                                   "feishu_group_access_denied")
+            raise StoreError(404,"feishu_group_unavailable")
         users = []
         complete = roster.complete
         for member in roster.members:
@@ -207,15 +249,23 @@ class FeishuWorker:
             else:
                 users.append(user_id)
         with self.store.database.connect(write=True) as conn:
+            require_group_active(conn,self.adapter.application_id,self.adapter.workspace_id,chat_id)
             admin = self.store.actor_by_id(conn, self.operator_id)
             room = conn.execute("""
-                SELECT f.primary_project_id, source.team_id AS source_team
+                SELECT f.*, source.team_id AS source_team
                 FROM feishu_rooms f LEFT JOIN feishu_source_rooms source ON source.room_id = f.room_id
                 WHERE f.room_id = ? AND f.chat_id = ? AND f.app_id = ? AND f.tenant_id = ?
             """, (room_id, chat_id, self.adapter.application_id, self.adapter.workspace_id)).fetchone()
             project = managed_project(conn, room["primary_project_id"]) if room and room["primary_project_id"] else None
             if project:
                 verify_room_binding(conn, project, admin, chat_id)
+                if roster.complete and not roster_is_current(conn, project, room, started):
+                    current = conn.execute("SELECT members, complete FROM group_audiences WHERE container_id = ?",
+                                           (room_id,)).fetchone()
+                    return (json.loads(current["members"]), bool(current["complete"])) if current else ([], False)
+                if reconcile_roster(conn, project, room, roster, bootstrap=self.members, started_at=started):
+                    self.store.database.bump_revision(conn)
+                    self.store.cache.invalidate()
                 self.group._save_audience(conn, room_id, sorted(set(users)), complete and bool(users))
             elif room and room["source_team"]:
                 if team_role(conn, room["source_team"], admin["id"]) not in {"owner", "admin"}:
@@ -229,9 +279,37 @@ class FeishuWorker:
             logger.info("feishu_roster_unverified reason=%s", roster.reason or "identity_unbound")
         return users, complete and bool(users)
 
+    def reconcile_memberships(self):
+        """A startup/periodic reconciliation also works while no messages arrive."""
+        self.lifecycle.reconcile_all()
+        with self.store.database.connect() as conn:
+            rooms = [dict(row) for row in conn.execute("""
+                SELECT f.room_id, f.chat_id FROM feishu_rooms f
+                JOIN team_projects p ON p.project_id = f.primary_project_id AND p.main_group_id = f.chat_id
+                WHERE f.app_id = ? AND f.tenant_id = ? AND p.archived_at IS NULL
+            """, (self.adapter.application_id, self.adapter.workspace_id))]
+        for room in rooms:
+            try:
+                self._refresh_audience(room["room_id"], room["chat_id"])
+            except (StoreError, OSError) as error:
+                logger.warning("feishu_membership_reconciliation_failed reason=%s",
+                               error.code if isinstance(error, StoreError) else "feishu_unavailable")
+
+    def _revoke_departed_member(self, job, event):
+        with self.store.database.connect(write=True) as conn:
+            room = conn.execute("""
+                SELECT * FROM feishu_rooms WHERE room_id = ? AND app_id = ? AND tenant_id = ? AND chat_id = ?
+            """, (job["room_id"], event.application_id, event.workspace_id, event.conversation_id)).fetchone()
+            project = managed_project(conn, room["primary_project_id"]) if room and room["primary_project_id"] else None
+            if project:
+                verify_room_binding(conn, project, self.store.actor_by_id(conn, self.operator_id), event.conversation_id)
+                if revoke_access(conn, project, room, job["actor_id"], event.actor.id):
+                    self.store.database.bump_revision(conn)
+                    self.store.cache.invalidate()
+
     def sync_member(self, room_id, chat_id, open_id):
         """Recover a missed join from the official current roster."""
-        user_id = self.members.get(open_id)
+        user_id = self._member(ExternalActor(id=open_id, namespace="open_id", tenant_id=self.adapter.workspace_id))
         if user_id is None:
             raise StoreError(404, "feishu_member_not_verified")
         users, complete = self._refresh_audience(room_id, chat_id)
@@ -246,12 +324,14 @@ class FeishuWorker:
                 UPDATE {table} SET status = 'failed', error = 'lease_expired', lease_token = NULL, lease_until = NULL
                 WHERE status = 'running' AND lease_until <= ? AND attempts >= ?
             """, (now, MAX_ATTEMPTS))
+            group_scope="app_id=? AND tenant_id=? AND " if table=="feishu_group_events" else ""
+            scope_args=(self.adapter.application_id,self.adapter.workspace_id) if group_scope else ()
             return conn.execute(f"""
                 UPDATE {table} SET status = 'running', attempts = attempts + 1, lease_token = ?, lease_until = ?
-                WHERE id = (SELECT id FROM {table} WHERE status = 'queued'
-                            OR (status = 'running' AND lease_until <= ?) ORDER BY rowid LIMIT 1)
+                WHERE id = (SELECT id FROM {table} WHERE {group_scope}(status = 'queued'
+                            OR (status = 'running' AND lease_until <= ?)) ORDER BY rowid LIMIT 1)
                 RETURNING *
-            """, (identifier(), now + LEASE_SECONDS, now)).fetchone()
+            """, (identifier(), now + LEASE_SECONDS, *scope_args, now)).fetchone()
 
     @staticmethod
     def _finish(conn, table, job, status, error=None, receipt=None):
@@ -264,6 +344,14 @@ class FeishuWorker:
             raise StoreError(409, "feishu_lease_lost")
 
     def process_next(self):
+        lifecycle_job=self._claim("feishu_group_events")
+        if lifecycle_job is not None:
+            def process_group(job):
+                event=InboundEvent.model_validate_json(job["payload"])
+                if event.kind=="bot_added":
+                    self.lifecycle.reconcile(event.conversation_id)
+            self._run("feishu_group_events",lifecycle_job,process_group,"done")
+            return True
         event_job = self._claim("feishu_events")
         if event_job is not None:
             self._run("feishu_events", event_job, self._process_event, "done")
@@ -294,7 +382,7 @@ class FeishuWorker:
 
     def _process_event(self, job):
         event = InboundEvent.model_validate_json(job["payload"])
-        if event.kind == "member_joined" and (not event.actor or self._member(event.actor) != job["actor_id"]):
+        if event.kind in {"member_joined", "member_left"} and (not event.actor or self._member(event.actor) != job["actor_id"]):
             raise StoreError(404, "feishu_member_not_verified")
         with self.store.database.connect() as conn:
             primary = self._primary_project(conn, job["room_id"], event.conversation_id)
@@ -302,9 +390,17 @@ class FeishuWorker:
         try:
             members, complete = self._refresh_audience(job["room_id"], event.conversation_id)
         except OSError:
+            if event.kind == "member_left":
+                # An authenticated departure is sufficient to deny access immediately.
+                # A later complete roster can recover a member who has since rejoined.
+                self._revoke_departed_member(job, event)
             if not dedicated_question:
                 raise
             members, complete = [], False
+        if event.kind == "member_left":
+            if not complete and job["actor_id"] not in members:
+                self._revoke_departed_member(job, event)
+            return
         if job["actor_id"] not in members and (complete or not dedicated_question):
             raise StoreError(404, "feishu_member_not_verified")
         if event.kind == "member_joined":
@@ -348,6 +444,7 @@ class FeishuWorker:
             self._delivery(conn, job["id"], None, text="已收到入会请求。请主持人开启 AI 总结。")
 
     def _primary_project(self, conn, room_id, chat_id):
+        require_group_active(conn,self.adapter.application_id,self.adapter.workspace_id,chat_id)
         room = conn.execute("""
             SELECT primary_project_id FROM feishu_rooms
             WHERE room_id = ? AND chat_id = ? AND app_id = ? AND tenant_id = ?

@@ -14,7 +14,8 @@ from .feishu_schema import SCHEMA as FEISHU_SCHEMA
 from .matter_schema import SCHEMA as MATTER_SCHEMA
 from .runtime import measure
 from .space_schema import SCHEMA as SPACE_SCHEMA
-from .team_schema import MEETING_ARCHIVES_VIEW, SCHEMA as TEAM_SCHEMA
+from .team_schema import INACTIVE_MESSAGE_PROJECTS_VIEW, MEETING_ARCHIVES_VIEW, SCHEMA as TEAM_SCHEMA
+from .group_archives import register_archives
 
 
 OUTBOX_TABLE = """
@@ -218,6 +219,7 @@ CREATE INDEX IF NOT EXISTS change_tasks_assignee ON change_tasks(assignee_id, cr
 CREATE TABLE IF NOT EXISTS runtime (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
     revision INTEGER NOT NULL DEFAULT 0,
+    access_revision INTEGER NOT NULL DEFAULT 0,
     worker_at REAL
 );
 INSERT OR IGNORE INTO runtime(singleton) VALUES (1);
@@ -240,7 +242,14 @@ class Database:
                 if view and "feishu_live_meeting_projects" not in view[0]:
                     connection.execute("DROP VIEW feishu_meeting_archives")
                 connection.execute(MEETING_ARCHIVES_VIEW)
+                inactive = connection.execute("SELECT sql FROM sqlite_master WHERE name = 'inactive_feishu_message_projects'").fetchone()
+                if inactive and "feishu_room_origins" not in inactive[0]:
+                    connection.execute("DROP VIEW inactive_feishu_message_projects")
+                    connection.execute(INACTIVE_MESSAGE_PROJECTS_VIEW)
+                register_archives(connection)
                 additions = {
+                    "feishu_group_states": {"resumed_at":"REAL"},
+                    "runtime": {"access_revision": "INTEGER NOT NULL DEFAULT 0"},
                     "team_project_creation_requests": {"target_project_id": "TEXT REFERENCES projects(id)"},
                     "chat_sessions": {"title_pending": "INTEGER NOT NULL DEFAULT 0"},
                     "change_regressions": {"queue_ms": "REAL", "duration_ms": "REAL"},
@@ -303,6 +312,13 @@ class Database:
         return connection.execute(
             "UPDATE runtime SET revision = revision + 1 WHERE singleton = 1 RETURNING revision"
         ).fetchone()["revision"]
+
+    @staticmethod
+    def bump_access_revision(connection):
+        return connection.execute("""
+            UPDATE runtime SET revision = revision + 1, access_revision = access_revision + 1
+            WHERE singleton = 1 RETURNING access_revision
+        """).fetchone()["access_revision"]
 
     @staticmethod
     def revision(connection):

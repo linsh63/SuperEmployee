@@ -10,6 +10,7 @@ from harness.channels.base import WireRequest
 from harness.channels.feishu_sdk import FeishuSDK
 
 from .feishu_calendar import FeishuCalendarDirectory
+from .feishu_bindings import binding_time
 from .store import StoreError
 
 
@@ -72,7 +73,12 @@ class FeishuSetup:
     def verify_group(self, chat_id, open_id):
         if not chat_id.startswith("oc_"):
             raise StoreError(422, "invalid_feishu_group")
+        sync_clock = getattr(type(self.adapter.transport), "sync_meeting_clock", None)
+        if callable(sync_clock):
+            self.adapter.transport.sync_meeting_clock()
         group = self._get(f"/open-apis/im/v1/chats/{chat_id}", {})
+        if group.get("chat_status") in {"dissolved","dissolved_save"}:
+            raise StoreError(422,"feishu_group_disbanded")
         if (group.get("chat_mode") not in {"group", "topic"} or group.get("external")
                 or group.get("tenant_key", self.adapter.workspace_id) != self.adapter.workspace_id):
             raise StoreError(422, "invalid_feishu_group")
@@ -83,6 +89,8 @@ class FeishuSetup:
                                           and member.tenant_id in (None, self.adapter.workspace_id)
                                           for member in roster.members):
             raise StoreError(404, "feishu_group_not_verified")
+        return {"name": group.get("name") or chat_id, "roster": roster,
+                "verified_at": binding_time(self.adapter.transport)}
 
 
 def configured_feishu_setup():

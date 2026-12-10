@@ -11,6 +11,9 @@ from harness.channels.feishu_meetings import meeting_number
 from harness.channels.feishu_minutes import FeishuMinutesClient, MinutesError
 
 from .feishu_minutes import meeting_link
+from .feishu_memberships import grant_access, identity_map, record_access, reconcile_roster
+from .feishu_bindings import binding_time, record_epoch, retire_room
+from .group_lifecycle import GroupLifecycle, group_active, group_state, require_group_active
 from .store import StoreError, identifier
 
 
@@ -85,6 +88,7 @@ def verify_room_binding(conn, project, actor, chat_id):
 
 
 def grant_feishu_member(conn, project, room, user_id, open_id):
+    require_group_active(conn, room["app_id"], room["tenant_id"], room["chat_id"])
     if (project["archived_at"] is not None or project["platform"] != "feishu"
             or project["main_group_id"] != room["chat_id"]
             or team_role(conn, project["team_id"], user_id) is None):
@@ -100,10 +104,7 @@ def grant_feishu_member(conn, project, room, user_id, open_id):
         INSERT INTO team_feishu_identities(team_id, app_id, tenant_id, user_id, open_id)
         VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING
     """, (*scope, user_id, open_id))
-    # Group verification only adds access. Preserve any previously verified elevated project role.
-    conn.execute("""
-        INSERT INTO memberships VALUES (?, ?, 'member') ON CONFLICT(user_id, project_id) DO NOTHING
-    """, (user_id, project["project_id"]))
+    return grant_access(conn, project, room, user_id, open_id)
 
 
 class TeamService:
@@ -111,6 +112,7 @@ class TeamService:
         self.store = store
         self.feishu_setup = feishu_setup
         self.feishu_minutes = feishu_minutes
+        self.lifecycle = GroupLifecycle(store, feishu_setup.adapter, team_id=feishu_setup.team_id) if feishu_setup else None
 
     def _feishu_identity(self, conn, team_id, actor):
         setup = self.feishu_setup
@@ -132,6 +134,10 @@ class TeamService:
                 "SELECT id, is_multi_project FROM team_groups WHERE team_id = ? AND platform = 'feishu'", (team_id,),
             )}
         items = self.feishu_setup.list_groups(open_id)
+        if items is not None:
+            with self.store.database.connect() as conn:
+                adapter=self.feishu_setup.adapter
+                items=[item for item in items if group_active(conn,adapter.application_id,adapter.workspace_id,item["id"])]
         return {"appId": self.feishu_setup.adapter.application_id, "ready": items is not None, "groups": [
             {**item, "isMultiProject": metadata.get(item["id"], False)} for item in (items or ())
         ]}
@@ -141,6 +147,37 @@ class TeamService:
             _require_member(conn, team_id, actor)
             self._feishu_identity(conn, team_id, actor)
         return self.feishu_setup.calendar.list_meetings()
+
+    def reconcile_feishu_memberships(self):
+        """Repair missed departures for the connected team's configured main groups."""
+        setup = self.feishu_setup
+        if setup is None:
+            return False
+        lifecycle_changed = self.lifecycle.reconcile_all()
+        with self.store.database.connect() as conn:
+            projects = [dict(row) for row in conn.execute("""
+                SELECT p.* FROM team_projects p JOIN team_groups g ON g.id = p.main_group_id
+                WHERE p.team_id = ? AND p.archived_at IS NULL AND g.platform = 'feishu'
+            """, (setup.team_id,))]
+
+        def fetch(project):
+            started = time()
+            return project, setup.adapter.fetch_audience(project["main_group_id"]), started
+
+        changed = lifecycle_changed
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            for prior, roster, started in pool.map(fetch, projects):
+                with self.store.database.connect(write=True) as conn:
+                    project = managed_project(conn, prior["project_id"])
+                    if (project is None or project["team_id"] != setup.team_id
+                            or project["main_group_id"] != prior["main_group_id"]):
+                        continue
+                    room = {"app_id": setup.adapter.application_id, "tenant_id": setup.adapter.workspace_id,
+                            "chat_id": project["main_group_id"]}
+                    if reconcile_roster(conn, project, room, roster, started_at=started):
+                        self._changed(conn)
+                        changed = True
+        return changed
 
     def _source_project(self, conn, actor, team_id, project_id):
         role = _require_member(conn, team_id, actor)
@@ -306,10 +343,20 @@ class TeamService:
         key = team["id"]
         projects = conn.execute("""
             SELECT tp.*, p.name FROM team_projects tp JOIN projects p ON p.id = tp.project_id
-            WHERE tp.team_id = ? AND tp.archived_at IS NULL AND (? != 'member' OR EXISTS (
+            WHERE tp.team_id = ? AND tp.archived_at IS NULL AND ((? != 'member' AND EXISTS (
+                SELECT 1 FROM feishu_group_states state WHERE state.team_id=tp.team_id
+                  AND state.chat_id=tp.main_group_id AND state.status!='active'
+            )) OR NOT EXISTS (
+                SELECT 1 FROM feishu_project_access a
+                WHERE a.project_id = tp.project_id AND a.chat_id = tp.main_group_id
+                    AND a.user_id = ? AND a.active = 0
+            )) AND (? != 'member' OR (NOT EXISTS (
+                SELECT 1 FROM feishu_group_states state WHERE state.team_id=tp.team_id
+                  AND state.chat_id=tp.main_group_id AND state.status!='active'
+            ) AND EXISTS (
                 SELECT 1 FROM memberships m WHERE m.project_id = tp.project_id AND m.user_id = ?
-            )) ORDER BY tp.created_at, tp.project_id
-        """, (key, role, actor["id"])).fetchall()
+            ))) ORDER BY tp.created_at, tp.project_id
+        """, (key, role, actor["id"], role, actor["id"])).fetchall()
         members = []
         for member in conn.execute("""
             SELECT tm.*, u.email, profile.display_name, profile.avatar_color, profile.phone,
@@ -342,10 +389,22 @@ class TeamService:
             groups.append({"id": group["id"], "platform": group["platform"], "platformLabel": group["platform_label"],
                            "groupName": group["name"], "isMultiProject": bool(group["is_multi_project"]),
                            "memberCount": len(users), "memberUserIds": users})
+        project_items=[]
+        for project in projects:
+            item=_project_result(project)
+            def state_of(chat):
+                row=conn.execute("SELECT status,reason FROM feishu_group_states WHERE team_id=? AND chat_id=? ORDER BY observed_at DESC LIMIT 1",
+                                 (key,chat)).fetchone()
+                return dict(row) if row else {"status":"active","reason":None}
+            item["primaryGroupState"]=state_of(project["main_group_id"])
+            item["sourceStates"]={source["id"]:state_of(source["externalRefId"])
+                                  for source in json.loads(project["data_sources"])
+                                  if source["kind"]=="group_chat" and source.get("externalRefId")}
+            project_items.append(item)
         return {"id": key, "name": team["name"], "description": team["description"],
                 "inviteCode": team["invite_code"] if role != "member" else "",
                 "sharedProjectId": team["shared_project_id"], "createdAt": _stamp(team["created_at"]),
-                "members": members, "projects": [_project_result(row) for row in projects],
+                "members": members, "projects": project_items,
                 "externalGroups": groups}
 
     def list(self, actor):
@@ -431,17 +490,105 @@ class TeamService:
             raise StoreError(422, "dedicated_group_required")
         # Older archives can still have a live routing row. Raw messages and
         # evidence remain on their original containers and project.
-        conn.execute("""
-            DELETE FROM feishu_rooms WHERE chat_id = ? AND primary_project_id IN (
+        archived = conn.execute("""
+            SELECT room_id FROM feishu_rooms WHERE chat_id = ? AND primary_project_id IN (
                 SELECT project_id FROM team_projects WHERE team_id = ?
                     AND main_group_id = ? AND archived_at IS NOT NULL
             )
-        """, (group_id, team_id, group_id))
+        """, (group_id, team_id, group_id)).fetchall()
+        for room in archived:
+            retire_room(conn, room["room_id"])
         if conn.execute("""
             SELECT 1 FROM team_projects WHERE main_group_id = ? AND project_id != ? AND archived_at IS NULL
-            UNION ALL SELECT 1 FROM feishu_rooms WHERE chat_id = ? AND primary_project_id IS NOT ?
-        """, (group_id, project_id, group_id, project_id)).fetchone():
+            UNION ALL SELECT 1 FROM feishu_rooms f LEFT JOIN feishu_source_rooms extra ON extra.room_id = f.room_id
+              WHERE f.chat_id = ? AND f.primary_project_id IS NOT ?
+                AND (f.primary_project_id IS NOT NULL OR extra.team_id IS NOT ?)
+        """, (group_id, project_id, group_id, project_id, team_id)).fetchone():
             raise StoreError(409, "group_already_bound")
+
+    def _replace_main_group(self, actor, team_id, project_id, body):
+        from .team_api import GroupInput
+
+        group, = body.bound_group_ids
+        with self.store.database.connect() as conn:
+            _manage(conn, team_id, actor)
+            prior = managed_project(conn, project_id)
+            if prior is None or prior["team_id"] != team_id or prior["archived_at"] is not None:
+                raise StoreError(404, "not_found")
+            target_state = group_state(conn,self.feishu_setup.adapter.application_id,self.feishu_setup.adapter.workspace_id,group) if self.feishu_setup else None
+            target_version=target_state["version"] if target_state else 0
+            if target_state and target_state["status"]=="disbanded":
+                raise StoreError(422,"feishu_group_disbanded")
+            if group == prior["main_group_id"] and (target_state is None or target_state["status"]=="active"):
+                return
+            expected = getattr(body, "expected_bound_group_id", None)
+            if expected is not None and expected != prior["main_group_id"]:
+                raise StoreError(409, "group_binding_changed")
+            setup = self.feishu_setup
+            if not setup or setup.team_id != team_id:
+                raise StoreError(503, "feishu_not_connected")
+            open_id = self._feishu_identity(conn, team_id, actor)
+            old_group = prior["main_group_id"]
+        # Provider IO happens before the write transaction. No half-switched ACLs
+        # are exposed while the platform verifies membership or times out.
+        verified = setup.verify_group(group, open_id)
+        with self.store.database.connect(write=True) as conn:
+            _manage(conn, team_id, actor)
+            row = managed_project(conn, project_id)
+            if row is None or row["team_id"] != team_id or row["archived_at"] is not None:
+                raise StoreError(404, "not_found")
+            if row["main_group_id"] != old_group:
+                raise StoreError(409, "group_binding_changed")
+            current_state=group_state(conn,setup.adapter.application_id,setup.adapter.workspace_id,group)
+            if (current_state["version"] if current_state else 0)!=target_version:
+                raise StoreError(409,"feishu_connection_changed")
+            self.lifecycle.activate_verified(conn,group,team_id,verified,expected_version=target_version)
+            if row["main_group_id"]==group:
+                self._changed(conn)
+                return
+            existing = conn.execute("SELECT * FROM team_groups WHERE id = ?", (group,)).fetchone()
+            proposed = next((item for item in body.new_external_groups if item.id == group), None)
+            self._add_groups(conn, team_id, [GroupInput(
+                id=group, platform="feishu", platformLabel="飞书", groupName=verified["name"],
+                isMultiProject=bool(existing["is_multi_project"]) if existing else bool(proposed and proposed.isMultiProject),
+            )])
+            self._dedicated_group(conn, team_id, group, project_id)
+            conn.execute("UPDATE team_groups SET name = ? WHERE id = ?", (_name(verified["name"]), group))
+            routes = conn.execute("""
+                SELECT * FROM feishu_rooms WHERE primary_project_id = ? OR chat_id = ?
+            """, (project_id, group)).fetchall()
+            for route in routes:
+                if (route["app_id"], route["tenant_id"]) != (setup.adapter.application_id, setup.adapter.workspace_id):
+                    raise StoreError(409, "feishu_connection_changed")
+                retire_room(conn, route["room_id"])
+            roles = {entry["user_id"]: entry["role"] for entry in conn.execute(
+                "SELECT user_id, role FROM memberships WHERE project_id = ?", (project_id,))}
+            for entry in conn.execute("""
+                SELECT user_id, role FROM feishu_project_access WHERE project_id = ? AND app_id = ? AND tenant_id = ?
+                ORDER BY observed_at DESC
+            """, (project_id, setup.adapter.application_id, setup.adapter.workspace_id)):
+                roles.setdefault(entry["user_id"], entry["role"])
+            sources = [item for item in json.loads(row["data_sources"])
+                       if not (item["kind"] == "group_chat" and item.get("externalRefId") == group)]
+            conn.execute("UPDATE team_projects SET main_group_id = ?, data_sources = ? WHERE project_id = ?",
+                         (group, json.dumps(sources, ensure_ascii=False), project_id))
+            record_epoch(conn, project_id, setup.adapter.application_id, setup.adapter.workspace_id,
+                         group, verified["verified_at"])
+            conn.execute("DELETE FROM memberships WHERE project_id = ?", (project_id,))
+            conn.execute("UPDATE feishu_project_access SET active = 0, observed_at = ? WHERE project_id = ? AND active = 1",
+                         (time(), project_id))
+            project = managed_project(conn, project_id)
+            binding = {"app_id": setup.adapter.application_id, "tenant_id": setup.adapter.workspace_id, "chat_id": group}
+            present = {member.id for member in verified["roster"].members
+                       if member.namespace == "open_id" and member.tenant_id in (None, binding["tenant_id"])}
+            for external_id, user_id in identity_map(conn, project, binding).items():
+                role = roles.get(user_id, "member")
+                if external_id in present:
+                    conn.execute("INSERT INTO memberships VALUES (?, ?, ?)", (user_id, project_id, role))
+                    grant_feishu_member(conn, project, binding, user_id, external_id)
+                else:
+                    record_access(conn, project, binding, user_id, external_id, role, False)
+            self._changed(conn)
 
     @staticmethod
     def _sources(conn, team_id, main_group, sources):
@@ -538,6 +685,10 @@ class TeamService:
                 self.feishu_minutes.sync_bindings(conn, team_id, key, actor, json.loads(sources))
             if group in verified:
                 _grant(conn, actor["id"], key, "member")
+                if conn.execute("SELECT 1 FROM feishu_room_archives WHERE chat_id = ?", (group,)).fetchone():
+                    adapter = self.feishu_setup.adapter
+                    record_epoch(conn, key, adapter.application_id, adapter.workspace_id, group,
+                                 binding_time(adapter.transport))
             if request:
                 conn.execute("""
                     UPDATE team_project_creation_requests SET status = 'ready', project_id = ?,
@@ -548,6 +699,8 @@ class TeamService:
             return _project_result(managed_project(conn, key))
 
     def update_project(self, actor, team_id, project_id, operation, body=None, *, source_request=None):
+        if operation == "group":
+            return self._replace_main_group(actor, team_id, project_id, body)
         verified = set()
         member_sources = False
         if operation == "sources" or (self.feishu_setup and operation == "group"):
@@ -621,21 +774,9 @@ class TeamService:
                 conn.execute("UPDATE team_projects SET data_sources = ? WHERE project_id = ?", (data, project_id))
                 if self.feishu_minutes:
                     self.feishu_minutes.sync_bindings(conn, team_id, project_id, actor, json.loads(data))
-            elif operation == "group":
-                self._add_groups(conn, team_id, body.new_external_groups)
-                group, = body.bound_group_ids
-                if group != row["main_group_id"]:
-                    if conn.execute("SELECT 1 FROM feishu_rooms WHERE primary_project_id = ?", (project_id,)).fetchone():
-                        raise StoreError(409, "active_channel_binding")
-                    self._dedicated_group(conn, team_id, group, project_id)
-                    source_rows = [item for item in json.loads(row["data_sources"]) if item.get("externalRefId") != group]
-                    conn.execute("UPDATE team_projects SET main_group_id = ?, data_sources = ? WHERE project_id = ?",
-                                 (group, json.dumps(source_rows, ensure_ascii=False), project_id))
-                    conn.execute("DELETE FROM memberships WHERE project_id = ?", (project_id,))
-                    if group in verified:
-                        _grant(conn, actor["id"], project_id, "member")
             elif operation == "archive":
                 conn.execute("UPDATE team_projects SET archived_at = ? WHERE project_id = ?", (time(), project_id))
                 conn.execute("DELETE FROM memberships WHERE project_id = ?", (project_id,))
-                conn.execute("DELETE FROM feishu_rooms WHERE primary_project_id = ?", (project_id,))
+                for room in conn.execute("SELECT room_id FROM feishu_rooms WHERE primary_project_id = ?", (project_id,)).fetchall():
+                    retire_room(conn, room["room_id"])
             self._changed(conn)

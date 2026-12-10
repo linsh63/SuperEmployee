@@ -10,6 +10,7 @@ from harness.ingestion.schema import CONTAINER_READER_ACCESS, PROJECTION_ACCESS
 
 from .store import StoreError, filename, identifier
 from .teams import directory_profile, team_role
+from .group_archives import GroupArchives
 
 
 COMMON = "通用"
@@ -25,7 +26,10 @@ SOURCE_FIELDS = """
            CASE WHEN grant_for_room.source_id IS NOT NULL OR file_gate.container_id IS NOT NULL THEN 'file'
                 WHEN room_gate.room_id IS NOT NULL THEN 'chat' END AS feishu_kind,
            change.kind AS change_kind,
-           record_scope.project_ids AS record_scopes, meeting.provider AS meeting_provider
+           record_scope.project_ids AS record_scopes, meeting.provider AS meeting_provider,
+           archive.id AS group_archive_id, archive_group.name AS archive_name,
+           message.container_id AS message_container_id, message.rowid AS message_position,
+           segment.ordinal AS segment_ordinal
     FROM sources s JOIN projects p ON p.id = s.project_id
     LEFT JOIN space_source_profiles profile ON profile.source_id = s.id
     LEFT JOIN jobs j ON j.source_id = s.id
@@ -39,7 +43,11 @@ SOURCE_FIELDS = """
     LEFT JOIN container_record_provenance provenance ON provenance.container_id = c.id
         AND provenance.record_id = message.event_id
     JOIN users u ON u.id = COALESCE(message.actor_id, s.imported_by)
-    LEFT JOIN feishu_rooms room_gate ON room_gate.room_id = message.room_id
+    LEFT JOIN feishu_room_origins room_gate ON room_gate.room_id = message.room_id
+    LEFT JOIN feishu_group_archives archive ON archive.team_id = room_gate.team_id
+        AND archive.app_id = room_gate.app_id AND archive.tenant_id = room_gate.tenant_id
+        AND archive.chat_id = room_gate.chat_id
+    LEFT JOIN team_groups archive_group ON archive_group.id = archive.chat_id AND archive_group.team_id = archive.team_id
     LEFT JOIN feishu_files file_gate ON file_gate.container_id = c.id
     LEFT JOIN space_record_scopes record_scope ON record_scope.source_id = s.id
 """
@@ -48,6 +56,7 @@ ORIGINAL_ACCESS = f"""
     s.status = 'ready'
     AND s.project_id IN (SELECT value FROM json_each(:team_projects))
     AND NOT EXISTS (SELECT 1 FROM space_sources x WHERE x.source_id = s.id)
+    AND (room_gate.room_id IS NULL OR s.project_id IN (SELECT key FROM json_each(:roles)))
     AND (
         (record_scope.source_id IS NULL AND EXISTS (
             SELECT 1 FROM json_each(:roles) p WHERE p.key = s.project_id
@@ -82,6 +91,7 @@ def _title(value):
 class Space:
     def __init__(self, store):
         self.store = store
+        self.archives = GroupArchives(self)
 
     @staticmethod
     def _team(conn, actor, team_id):
@@ -175,6 +185,8 @@ class Space:
             item["originScopeTag"] = names[row["project_id"]]
         if row["feishu_kind"] == "chat":
             item["messageHeader"] = self._message_header(person, row["message_time"] or row["updated_at"])
+            if row["group_archive_id"]:
+                item["archiveId"] = row["group_archive_id"]
         if kind == "group_chat" and include_content:
             speakers = dict(conn.execute("""
                 SELECT s.speaker_key, p.display_name FROM space_source_speakers s
@@ -222,14 +234,15 @@ class Space:
                              avatar_color="info")
 
     @staticmethod
-    def _originals(conn, actor, names, roles, key=None):
+    def _originals(conn, actor, names, roles, key=None, *, archive_id=None):
         # The scope selected in Space is bounded by the original reader/audience grant.
         return conn.execute(f"""
             SELECT * FROM (
                 {SOURCE_FIELDS} WHERE {ORIGINAL_ACCESS} AND (:key IS NULL OR s.id = :key)
+                    AND (:archive IS NULL OR archive.id = :archive)
             ) s WHERE {PROJECTION_ACCESS.replace("?", ":actor")}
         """, {"team_projects": json.dumps(list(names)), "roles": json.dumps(roles),
-               "key": key, "actor": actor["id"]})
+               "key": key, "actor": actor["id"], "archive": archive_id})
 
     def _manual(self, conn, actor, team, roles, labels, names, item, *, content=True):
         requested = json.loads(item["project_ids"])
@@ -262,25 +275,27 @@ class Space:
                              avatar_color=profile["avatar_color"] if profile else "primary")
 
     @staticmethod
-    def _raw_feishu_messages(conn, actor, team, roles, key=None):
+    def _raw_feishu_messages(conn, actor, team, roles, key=None, *, archive_id=None, include_projected=False):
         # The whole raw message is visible only when all its original scopes are readable.
         return conn.execute(f"""
             SELECT c.id, c.digest, u.id AS author_id, u.email, room.name AS room_name,
+                   archive.id AS group_archive_id, m.rowid AS message_position,
                    COALESCE(provenance.occurred_at, c.created_at) AS recorded_at,
                    (SELECT json_group_array(p.project_id) FROM container_projects p
                     WHERE p.container_id = c.id) AS projects
             FROM room_messages m
-            JOIN feishu_rooms f ON f.room_id = m.room_id
-            LEFT JOIN feishu_source_rooms extra ON extra.room_id = f.room_id
-            LEFT JOIN team_projects main ON main.project_id = f.primary_project_id AND main.main_group_id = f.chat_id
+            JOIN feishu_room_origins f ON f.room_id = m.room_id
+            LEFT JOIN feishu_group_archives archive ON archive.team_id = f.team_id AND archive.app_id = f.app_id
+                AND archive.tenant_id = f.tenant_id AND archive.chat_id = f.chat_id
             JOIN containers c ON c.id = m.container_id AND c.status IN ('classified', 'failed')
             JOIN containers room ON room.id = m.room_id
             JOIN users u ON u.id = m.actor_id
             JOIN container_readers a ON a.container_id = c.id AND a.user_id = :actor
             LEFT JOIN container_record_provenance provenance ON provenance.container_id = c.id
                 AND provenance.record_id = m.event_id
-            WHERE COALESCE(extra.team_id, main.team_id) = :team
+            WHERE f.team_id = :team
                 AND (:key IS NULL OR c.id = :key)
+                AND (:archive IS NULL OR archive.id = :archive)
                 AND {CONTAINER_READER_ACCESS}
                 AND NOT EXISTS (SELECT 1 FROM inactive_feishu_message_projects inactive WHERE inactive.container_id = c.id)
                 AND EXISTS (SELECT 1 FROM container_projects p WHERE p.container_id = c.id)
@@ -291,11 +306,12 @@ class Space:
                         project.project_id IS NULL OR p.project_id NOT IN (SELECT value FROM json_each(:roles))
                     )
                 )
-                AND (:key IS NOT NULL OR NOT EXISTS (
+                AND (:include_projected OR :key IS NOT NULL OR NOT EXISTS (
                     SELECT 1 FROM segments g JOIN source_projections sp ON sp.segment_id = g.id AND sp.retired = 0
                     WHERE g.container_id = c.id
                 ))
-        """, {"actor": actor["id"], "team": team["id"], "roles": json.dumps(list(roles)), "key": key})
+        """, {"actor": actor["id"], "team": team["id"], "roles": json.dumps(list(roles)), "key": key,
+               "archive": archive_id, "include_projected": include_projected})
 
     def _raw_message_item(self, conn, team, names, labels, row, *, include_content=True):
         profile = directory_profile(conn, row["author_id"], team["id"])
@@ -308,6 +324,8 @@ class Space:
                              "飞书群同步", names, labels, json.loads(row["projects"]), [], row["recorded_at"],
                              "external_auto", f"飞书群同步 · {person}", avatar_color="info")
         item["messageHeader"] = self._message_header(person, row["recorded_at"])
+        if row["group_archive_id"]:
+            item["archiveId"] = row["group_archive_id"]
         return item
 
     @staticmethod
@@ -320,13 +338,13 @@ class Space:
             roles = self.store._project_roles(conn, actor)
             names = self._projects(conn, team)
             labels = self._item_tags(conn, actor, team)
-            originals = self._originals(conn, actor, names, roles)
+            originals = self._originals(conn, actor, names, roles).fetchall()
             result = [self._original(conn, actor, team, roles, labels, names, row)
-                      for row in originals if not row["meeting_provider"]]
+                      for row in originals if not row["meeting_provider"] and not row["group_archive_id"]]
             result.extend(self._feishu_meeting_item(conn, team, labels, names, row)
                           for row in self._feishu_meetings(conn, actor, team, roles))
-            result.extend(self._raw_message_item(conn, team, names, labels, row)
-                          for row in self._raw_feishu_messages(conn, actor, team, roles))
+            raw = self._raw_feishu_messages(conn, actor, team, roles, include_projected=True).fetchall()
+            result.extend(self.archives.build(conn, actor, team, roles, labels, names, originals, raw))
             for item in conn.execute("""
                 SELECT item.*, u.email FROM space_items item JOIN users u ON u.id = item.author_id
                 WHERE team_id = ? AND deleted_at IS NULL
@@ -356,6 +374,16 @@ class Space:
                 raise StoreError(404, "not_found")
             return team, current, item
 
+        archive = self.archives.metadata(conn, key)
+        if archive is not None:
+            team = self._team(conn, actor, archive["team_id"])
+            roles = self.store._project_roles(conn, actor)
+            current = self.archives.detail(conn, actor, team, roles, {}, self._projects(conn, team), key,
+                                           include_content=False)
+            if current is None:
+                raise StoreError(404, "not_found")
+            return team, {**current, "archive": archive}, None
+
         team = conn.execute("""
             SELECT teams.* FROM teams JOIN sources s ON s.project_id = teams.shared_project_id WHERE s.id = ?
             UNION ALL SELECT teams.* FROM teams JOIN team_projects tp ON tp.team_id = teams.id
@@ -363,10 +391,8 @@ class Space:
         """, (key, key)).fetchone()
         if team is None:
             origin = conn.execute("""
-                SELECT COALESCE(extra.team_id, main.team_id) AS team_id
-                FROM room_messages m JOIN feishu_rooms f ON f.room_id = m.room_id
-                LEFT JOIN feishu_source_rooms extra ON extra.room_id = f.room_id
-                LEFT JOIN team_projects main ON main.project_id = f.primary_project_id AND main.main_group_id = f.chat_id
+                SELECT f.team_id
+                FROM room_messages m JOIN feishu_room_origins f ON f.room_id = m.room_id
                 WHERE m.container_id = ?
                 UNION ALL SELECT p.team_id FROM feishu_meeting_archives f
                 JOIN team_projects p ON p.project_id = f.project_id
@@ -398,9 +424,18 @@ class Space:
             team, _, _ = self._item(conn, actor, key)
             return team["id"]
 
-    def detail(self, actor, key, *, include_content=True):
+    def detail(self, actor, key, *, include_content=True, group_view=False):
         with self.store.database.connect() as conn:
             team, current, item = self._item(conn, actor, key)
+            archive = current.get("archive")
+            if group_view and archive is None:
+                record = current.get("record") or current.get("raw_message")
+                if record is not None and record["group_archive_id"]:
+                    archive = self.archives.metadata(conn, record["group_archive_id"])
+            if archive is not None:
+                return self.archives.detail(conn, actor, team, self.store._project_roles(conn, actor),
+                                            self._item_tags(conn, actor, team), self._projects(conn, team), archive["id"],
+                                            include_content=include_content)
             if "feishu_meeting" in current:
                 return self._feishu_meeting_item(conn, team, self._item_tags(conn, actor, team),
                                                 self._projects(conn, team), current["feishu_meeting"],
@@ -533,7 +568,15 @@ class Space:
                     if not current["assignable"]:
                         raise StoreError(403, "space_assignment_forbidden")
                     if item is None:
-                        self._set_record_scopes(conn, actor, team, current["record"], body.tags, request_id)
+                        if "archive" in current:
+                            if not set(current.get("originScopeTags", ())) <= set(body.tags):
+                                raise StoreError(422, "original_project_scope_required")
+                            roles = self.store._project_roles(conn, actor)
+                            records = self._originals(conn, actor, self._projects(conn, team), roles, archive_id=key).fetchall()
+                            for record in records:
+                                self._set_record_scopes(conn, actor, team, record, body.tags, request_id)
+                        else:
+                            self._set_record_scopes(conn, actor, team, current["record"], body.tags, request_id)
                     else:
                         previous = json.loads(item["project_ids"])
                         roles = self.store._project_roles(conn, actor)
@@ -544,6 +587,13 @@ class Space:
                                         action="scope", previous=previous)
                 if body.personal_tags is not None:
                     self._set_tags(conn, actor, team, key, body.personal_tags)
+                    if "archive" in current:
+                        # Once the user explicitly sets the stable document's tags,
+                        # old per-message aliases must not resurrect a removed tag.
+                        aliases = set(current["sourceIds"])
+                        aliases.update(message["id"] for message in current["archiveMessages"])
+                        conn.executemany("DELETE FROM space_item_tags WHERE team_id = ? AND user_id = ? AND item_id = ?",
+                                         [(team["id"], actor["id"], alias) for alias in aliases])
                 return
             if not current["editable"]:
                 raise StoreError(403, "space_item_read_only")

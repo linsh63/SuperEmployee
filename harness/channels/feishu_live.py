@@ -6,7 +6,7 @@ import logging
 import os
 from pathlib import Path
 from threading import Event, Thread
-from time import sleep
+from time import monotonic, sleep
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -15,6 +15,7 @@ from harness.backend.__main__ import BackgroundWorker
 from harness.backend.feishu import FeishuWorker
 from harness.backend.feishu_live_meetings import FeishuLiveMeetings
 from harness.backend.store import StoreError
+from harness.backend.teams import managed_project
 from harness.qa.providers import configured_model
 
 from .base import ChannelInputError, Identifier
@@ -53,6 +54,33 @@ def _identity(store, config):
     if len({ids[email] for email in config.members.values()}) != len(config.members):
         raise StoreError(422, "duplicate_feishu_identity_mapping")
     return ids[config.operator_email], {open_id: ids[email] for open_id, email in config.members.items()}
+
+
+def _runtime_rooms(store, config, app_id=None):
+    """Bootstrap IDs identify projects; the server's current binding wins on restart."""
+    resolved = {}
+    with store.database.connect() as conn:
+        for room in config.rooms:
+            managed = [project for key in room.project_ids if (project := managed_project(conn, key)) is not None]
+            if not managed:
+                resolved[room.chat_id] = room
+                continue
+            if len(room.project_ids) != 1:
+                raise StoreError(422, "dedicated_group_required")
+            project, = managed
+            if project["archived_at"] is not None:
+                logger.info("feishu_group_skipped reason=project_archived")
+                continue
+            blocked=conn.execute("""SELECT 1 FROM feishu_group_states WHERE tenant_id=? AND chat_id=?
+                AND (? IS NULL OR app_id=?) AND status!='active'""",
+                (config.tenant_key,project["main_group_id"],app_id,app_id)).fetchone()
+            if blocked:
+                logger.info("feishu_group_skipped reason=source_unavailable")
+                continue
+            group = conn.execute("SELECT name FROM team_groups WHERE id = ?", (project["main_group_id"],)).fetchone()
+            current = Room(chat_id=project["main_group_id"], name=group["name"], project_ids=[project["project_id"]])
+            resolved[current.chat_id] = current
+    return list(resolved.values())
 
 
 def _meeting_worker(app, team_id, app_id, config, sdk, *, auto_join_bound_meetings=False):
@@ -153,14 +181,7 @@ def main():
         worker = FeishuWorker(app=app, adapter=adapter, operator_id=operator, members=members,
                               bot_open_id=config.bot_open_id, resources=sdk, meetings=meetings)
         rooms = {}
-        with app.state.store.database.connect() as conn:
-            archived_projects = {row[0] for row in conn.execute(
-                "SELECT project_id FROM team_projects WHERE archived_at IS NOT NULL",
-            )}
-        for room in config.rooms:
-            if set(room.project_ids) & archived_projects:
-                logger.info("feishu_group_skipped reason=project_archived")
-                continue
+        for room in _runtime_rooms(app.state.store, config, app_id):
             rooms[room.chat_id] = worker.bind_room(room.chat_id, room.name, room.project_ids)
             logger.info("feishu_group_bound project_count=%s", len(room.project_ids))
     except StoreError as error:
@@ -189,8 +210,12 @@ def main():
     stop = Event()
 
     def work():
+        next_reconcile = 0
         while not stop.is_set():
             try:
+                if monotonic() >= next_reconcile:
+                    next_reconcile = monotonic() + 30
+                    worker.reconcile_memberships()
                 work_done = worker.process_next()
                 indexed = background.process_next()
             except Exception as error:

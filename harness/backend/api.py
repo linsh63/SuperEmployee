@@ -231,6 +231,7 @@ def create_app(data_dir: Path, *, rate_limit=60, qa_model=None, embedder=None, k
     async def lifespan(app):
         feishu_tasks = [
             asyncio.create_task(run_feishu_task(setup.refresh_groups, 15)),
+            asyncio.create_task(run_feishu_task(teams.reconcile_feishu_memberships, 30)),
             asyncio.create_task(run_feishu_task(teams.process_project_request, 0.5)),
             asyncio.create_task(run_feishu_task(meetings.process_next, 1)),
         ] if setup else []
@@ -335,6 +336,11 @@ def create_app(data_dir: Path, *, rate_limit=60, qa_model=None, embedder=None, k
         with store.database.connect() as conn:
             profile = directory_profile(conn, actor["id"])
         return {**actor, "displayName": profile["display_name"]} if profile else actor
+
+    @api.get("/auth/access-revision")
+    def access_revision(actor: Actor):
+        with store.database.connect() as conn:
+            return {"revision":conn.execute("SELECT access_revision FROM runtime WHERE singleton=1").fetchone()[0]}
 
     @api.post("/auth/logout", status_code=204, dependencies=[Depends(current_user)])
     def logout(credentials: Annotated[HTTPAuthorizationCredentials, Depends(bearer)]):

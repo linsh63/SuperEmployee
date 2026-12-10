@@ -60,6 +60,10 @@ class BindingInput(NewGroups):
     bound_group_ids: list[Key] = Field(min_length=1, max_length=1)
 
 
+class BindingUpdate(BindingInput):
+    expected_bound_group_id: Key | None = None
+
+
 class ProjectInput(BindingInput, ProjectMetadataInput):
     data_sources: list[SourceInput] = Field(default_factory=list, max_length=100)
 
@@ -133,7 +137,7 @@ def team_routes(teams, current_user):
         return Response(status_code=204)
 
     @router.put("/{team_id}/projects/{project_id}/groups", status_code=204)
-    def update_binding(team_id: str, project_id: str, body: BindingInput, actor: Actor):
+    def update_binding(team_id: str, project_id: str, body: BindingUpdate, actor: Actor):
         teams.update_project(actor, team_id, project_id, "group", body)
         return Response(status_code=204)
 

@@ -8,6 +8,8 @@ from harness.ingestion.schema import CONTAINER_READER_ACCESS
 
 from .store import SHARED_PROJECT, StoreError
 from .teams import team_role
+from .group_archives import register_archives
+from .storage import Database
 
 
 GROUP_PRIVATE_NOTICE = "这个问题请在站内收件箱查看。"
@@ -37,10 +39,23 @@ class GroupAnswers:
 
     @staticmethod
     def _save_audience(connection, container_id, members, complete):
+        encoded = json.dumps(members)
+        previous = connection.execute("SELECT members,complete FROM group_audiences WHERE container_id=?",
+                                      (container_id,)).fetchone()
+        if previous and previous["members"] == encoded and previous["complete"] == int(complete):
+            return False
         connection.execute("""
             INSERT INTO group_audiences VALUES (?, ?, ?)
             ON CONFLICT(container_id) DO UPDATE SET members = excluded.members, complete = excluded.complete
-        """, (container_id, json.dumps(members), int(complete)))
+        """, (container_id, encoded, int(complete)))
+        connection.execute("""
+            UPDATE feishu_group_states SET version=version+1,observed_at=?
+            WHERE (app_id,tenant_id,chat_id) IN (
+                SELECT app_id,tenant_id,chat_id FROM feishu_room_origins WHERE room_id=?
+            )
+        """, (time(), container_id))
+        Database.bump_access_revision(connection)
+        return True
 
     def _room(self, connection, actor, container_id):
         room = connection.execute("""
@@ -65,6 +80,8 @@ class GroupAnswers:
         except UnicodeEncodeError:
             raise StoreError(422, "invalid_container_encoding") from None
         with self.store.database.connect(write=True) as connection:
+            if connection.execute("SELECT 1 FROM feishu_room_archives WHERE room_id = ?", (room_id,)).fetchone():
+                raise StoreError(404, "feishu_binding_retired")
             members, complete = self._room(connection, actor, room_id)
             if not complete:
                 raise StoreError(409, "group_audience_not_confirmed")
@@ -126,6 +143,7 @@ class GroupAnswers:
                                             {event_id: (actor["id"], recorded_at)}, request_id)
             connection.execute("INSERT INTO room_messages VALUES (?, ?, ?, ?)",
                                (room_id, actor["id"], event_id, container))
+            register_archives(connection, room_id)
         return {"id": container, "event_id": event_id, "status": "queued"}
 
     def rooms(self, actor):

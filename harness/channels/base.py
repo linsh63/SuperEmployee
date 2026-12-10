@@ -12,7 +12,7 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationErro
 
 Provider = Literal["feishu", "wecom", "qq", "tencent_meeting"]
 EventKind = Literal[
-    "group_message", "bot_added", "member_joined", "card_action", "meeting_ended",
+    "group_message", "bot_added", "bot_removed", "group_disbanded", "member_joined", "member_left", "card_action", "meeting_ended",
     "recording_completed", "transcript_ready", "minutes_ready", "minutes_failed",
 ]
 Identifier = Annotated[str, Field(min_length=1, max_length=256)]

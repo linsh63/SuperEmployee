@@ -28,19 +28,26 @@ class FeishuAdapter(ChannelAdapter):
         if (header.get("tenant_key"), header.get("app_id")) != (self.workspace_id, self.application_id):
             raise ChannelInputError("Feishu event belongs to a different channel binding")
         kind = header.get("event_type")
-        if kind == "im.chat.member.user.added_v1":
-            return self._joined_members(header, as_object(payload.get("event")))
-        if kind not in ("im.message.receive_v1", "im.chat.member.bot.added_v1", "card.action.trigger"):
+        lifecycle = {"im.chat.member.bot.added_v1": "bot_added", "im.chat.member.bot.deleted_v1": "bot_removed",
+                     "im.chat.disbanded_v1": "group_disbanded"}
+        if kind in lifecycle:
+            event = as_object(payload.get("event"))
+            if event.get("external") is True:
+                return ()
+            operator = event.get("operator_id")
+            actor = self._actor(operator, event.get("operator_tenant_key")) if isinstance(operator, dict) and any(
+                operator.get(key) for key in ("open_id","user_id","union_id")) else None
+            return (self._event(event_id=identifier(header.get("event_id")), kind=lifecycle[kind],
+                conversation_id=identifier(event.get("chat_id")), actor=actor,
+                occurred_at=epoch(header.get("create_time"), milliseconds=True)),)
+        if kind in {"im.chat.member.user.added_v1", "im.chat.member.user.deleted_v1"}:
+            return self._member_changes(header, as_object(payload.get("event")),
+                                        "member_joined" if kind.endswith("added_v1") else "member_left")
+        if kind not in ("im.message.receive_v1", "card.action.trigger"):
             return ()
         event = as_object(payload.get("event"))
         if kind == "im.message.receive_v1":
             fields = self._group_message(event)
-        elif kind == "im.chat.member.bot.added_v1":
-            fields = {
-                "kind": "bot_added",
-                "conversation_id": identifier(event.get("chat_id")),
-                "actor": self._actor(as_object(event.get("operator_id")), event.get("operator_tenant_key")),
-            }
         else:
             fields = self._card(event)
         if fields is None:
@@ -51,12 +58,12 @@ class FeishuAdapter(ChannelAdapter):
                             occurred_at=epoch(occurred_at or header.get("create_time"),
                                               milliseconds=True), **fields),)
 
-    def _joined_members(self, header, event):
+    def _member_changes(self, header, event, kind):
         if event.get("external") is True:
             return ()
         users = event.get("users")
         if not isinstance(users, list):
-            raise ChannelInputError("invalid Feishu joined members")
+            raise ChannelInputError("invalid Feishu member changes")
         chat_id = identifier(event.get("chat_id"))
         source_event_id = identifier(header.get("event_id"))
         occurred_at = epoch(header.get("create_time"), milliseconds=True)
@@ -65,7 +72,7 @@ class FeishuAdapter(ChannelAdapter):
             user = as_object(value)
             actor = self._actor(as_object(user.get("user_id")), user.get("tenant_key"))
             joined.append(self._event(
-                kind="member_joined", conversation_id=chat_id, actor=actor, occurred_at=occurred_at,
+                kind=kind, conversation_id=chat_id, actor=actor, occurred_at=occurred_at,
                 source_event_id=source_event_id,
                 event_id=digest((source_event_id, actor.namespace, actor.tenant_id, actor.id)),
             ))
@@ -183,7 +190,9 @@ class FeishuAdapter(ChannelAdapter):
                 page = as_object(self.transport(WireRequest(provider=self.provider, method="GET",
                                                            path=path, query=query)))
                 if type(page.get("code")) is not int or page["code"] != 0:
-                    reason = "provider_rejected"
+                    reason = ("bot_not_in_chat" if page.get("code") == 232011 else
+                              "permission_required" if page.get("code") in {99991672, 99991679, 232034, 232025}
+                              else "provider_rejected")
                     break
                 data = as_object(page.get("data"))
                 if data.get("trigger_security_conf_limit") is True:
@@ -208,7 +217,10 @@ class FeishuAdapter(ChannelAdapter):
                                                 complete=False, reason="duplicate_member")
                     members[key] = who
                 if not data["has_more"]:
-                    complete = bool(members) and known_total == len(members)
+                    # The official members API does not require member_total in its
+                    # response. A terminal page after verified pagination is authoritative;
+                    # when a total is supplied, it must still match. Bots are excluded.
+                    complete = known_total is None or known_total == len(members)
                     return AudienceSnapshot(conversation_id=conversation_id, members=tuple(members.values()),
                                             complete=complete, reason=None if complete else "unverified_member_total")
                 token = optional_identifier(data.get("page_token"))

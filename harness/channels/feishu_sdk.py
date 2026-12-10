@@ -139,6 +139,10 @@ class FeishuSDK:
         builder = lark.EventDispatcherHandler.builder("", "").register_p2_im_message_receive_v1(dispatch)
         if member_events:
             builder.register_p2_im_chat_member_user_added_v1(dispatch)
+            builder.register_p2_im_chat_member_user_deleted_v1(dispatch)
+            builder.register_p2_im_chat_member_bot_added_v1(dispatch)
+            builder.register_p2_im_chat_member_bot_deleted_v1(dispatch)
+            builder.register_p2_im_chat_disbanded_v1(dispatch)
         if meeting_events:
             # The official push fixtures use nested actor IDs and sometimes put the meeting
             # on the activity envelope. Preserve that payload instead of coercing typed fields.

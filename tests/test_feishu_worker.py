@@ -1,4 +1,5 @@
 import json
+from time import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -105,6 +106,7 @@ class FeishuWorkerTests(unittest.TestCase):
                               "tenant_key": "tenant", "app_id": "app"}, "event": {
             "sender": {"sender_type": "user", "sender_id": {"open_id": sender}},
             "message": {"chat_type": "group", "chat_id": chat, "message_id": key,
+                        "create_time": str(int(time() * 1000)),
                         "message_type": "file" if file else "text",
                         "content": json.dumps({"file_key": "file_received", "file_name": file} if file else {
                             "text": ("@_user_1 " if ask else "") + text,
@@ -341,12 +343,13 @@ class FeishuWorkerTests(unittest.TestCase):
             listing = client.get(space_url, headers=admin, params={"team_id": team["id"]}).raise_for_status().json()
             item, = [row for row in listing if row["content"] == "结算报表每周四提交。"]
             self.assertEqual(item["authorName"], "飞书群同步")
-            self.assertEqual(item["sourceDetail"], "飞书群同步 · reader")
+            self.assertEqual(item["sourceDetail"], "飞书群同步 · 报表协作群")
+            self.assertEqual(item["archiveMessages"][0]["author"], "reader")
             with self.store.database.connect() as conn:
                 self.assertFalse(conn.execute("SELECT 1 FROM memberships WHERE user_id=? AND project_id=?",
                                               (self.reader["id"], project["id"])).fetchone())
             hits, _ = self.app.state.qa.retriever.search(self.admin, [project["id"]], "结算报表什么时候提交？")
-            self.assertIn(item["id"], {hit["source_id"] for hit in hits})
+            self.assertTrue(set(item["sourceIds"]) & {hit["source_id"] for hit in hits})
             self.assertEqual(client.get(f"{space_url}/{item['id']}", headers=project_member).status_code, 404)
             hits, _ = self.app.state.qa.retriever.search(self.other, [project["id"]], "结算报表什么时候提交？")
             self.assertEqual(hits, [])
@@ -361,11 +364,12 @@ class FeishuWorkerTests(unittest.TestCase):
             self.assertGreater(client.get(revision_url, headers=admin,
                                           params={"team_id": team["id"]}).json()["revision"], revision)
             listing = client.get(space_url, headers=admin, params={"team_id": team["id"]}).raise_for_status().json()
-            raw, = [record for record in listing if record["content"] == "nice!"]
-            self.assertEqual(raw["sourceIds"], [])
-            self.assertEqual(raw["sourceDetail"], "飞书群同步 · reader")
-            self.assertEqual(raw["messageHeader"]["author"], "reader")
-            self.assertTrue(raw["messageHeader"]["sentAt"])
+            raw, = [record for record in listing if "nice!" in record["content"]]
+            self.assertEqual(raw["id"], item["id"])
+            noise = next(message for message in raw["archiveMessages"] if message["text"] == "nice!")
+            self.assertEqual(noise["sourceIds"], [])
+            self.assertEqual(noise["author"], "reader")
+            self.assertTrue(noise["sentAt"])
             self.assertEqual(client.get(f"{space_url}/{raw['id']}", headers=admin).raise_for_status().json(), raw)
             self.assertEqual(client.get(f"{space_url}/{raw['id']}", headers=project_member).status_code, 404)
             client.put(source_url, headers=admin, json={"data_sources": []}).raise_for_status()
@@ -519,9 +523,9 @@ class FeishuWorkerTests(unittest.TestCase):
             self.assertEqual(message["authorName"], "飞书群同步")
             self.assertIn("飞书群同步", message["sourceDetail"])
             self.assertEqual(message["content"], raw_note)
-            after = ask("after-event", message["id"])
+            after = ask("after-event", message["sourceIds"][0])
             self.assertIn(raw_note, after["answer"])
-            self.assertEqual([row["source_id"] for row in after["citations"]], [message["id"]])
+            self.assertEqual([row["source_id"] for row in after["citations"]], message["sourceIds"])
             self.assertEqual(message["tags"], ["618专项"])
             self.assertEqual(message["originScopeTag"], "618专项")
             self.assertFalse(message["editable"])

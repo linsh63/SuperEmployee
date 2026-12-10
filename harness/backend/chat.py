@@ -188,7 +188,13 @@ class Chat:
             if error.status != 404:
                 raise
             return None
-        return {"title": item["title"], "kind": item["type"], "project_name": next(iter(item["tags"]), None)}
+        title = item["title"]
+        if archive_id := item.get("archiveId"):
+            with self.store.database.connect() as conn:
+                archive = self.space.archives.metadata(conn, archive_id)
+            if archive is not None:
+                title = archive["name"] + " · 群聊归档"
+        return {"title": title, "kind": item["type"], "project_name": next(iter(item["tags"]), None)}
 
     def _citation_display(self, actor, citations, display_of=None):
         display_of = display_of or cache(partial(self._citation_metadata, actor))

@@ -126,6 +126,15 @@ class BackendStore:
             LEFT JOIN team_members tm ON tm.team_id = COALESCE(tp.team_id, common.id) AND tm.user_id = m.user_id
             WHERE m.user_id = ? AND tp.archived_at IS NULL
               AND (COALESCE(tp.team_id, common.id) IS NULL OR tm.user_id IS NOT NULL)
+              AND NOT EXISTS (
+                SELECT 1 FROM feishu_group_states state WHERE state.status != 'active' AND (
+                  (tp.team_id=state.team_id AND tp.main_group_id=state.chat_id)
+                  OR (tp.team_id IS NULL AND EXISTS (
+                    SELECT 1 FROM feishu_room_origins origin WHERE origin.primary_project_id=m.project_id
+                      AND origin.app_id=state.app_id AND origin.tenant_id=state.tenant_id AND origin.chat_id=state.chat_id
+                  ))
+                )
+              )
         """, (actor["id"],)).fetchall()
         roles = {row["project_id"]: row["role"] for row in entries}
         if actor["is_admin"]:

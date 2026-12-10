@@ -1,6 +1,33 @@
 """Durable receipts for the first-party Feishu group worker."""
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS feishu_group_states (
+    app_id TEXT NOT NULL,
+    tenant_id TEXT NOT NULL,
+    chat_id TEXT NOT NULL,
+    team_id TEXT REFERENCES teams(id),
+    status TEXT NOT NULL CHECK (status IN ('active','bot_removed','disbanded','unavailable')),
+    reason TEXT,
+    version INTEGER NOT NULL DEFAULT 1,
+    event_at REAL,
+    verified_at REAL,
+    resumed_at REAL,
+    observed_at REAL NOT NULL,
+    PRIMARY KEY (app_id, tenant_id, chat_id)
+);
+CREATE TABLE IF NOT EXISTS feishu_group_events (
+    id TEXT PRIMARY KEY,
+    app_id TEXT NOT NULL,
+    tenant_id TEXT NOT NULL,
+    chat_id TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    received_at REAL NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('queued','running','done','failed')),
+    attempts INTEGER NOT NULL DEFAULT 0,
+    lease_token TEXT,
+    lease_until REAL,
+    error TEXT
+);
 CREATE TABLE IF NOT EXISTS feishu_rooms (
     app_id TEXT NOT NULL,
     tenant_id TEXT NOT NULL,
@@ -8,6 +35,23 @@ CREATE TABLE IF NOT EXISTS feishu_rooms (
     room_id TEXT NOT NULL UNIQUE REFERENCES containers(id),
     primary_project_id TEXT UNIQUE REFERENCES projects(id),
     PRIMARY KEY (app_id, tenant_id, chat_id)
+);
+CREATE TABLE IF NOT EXISTS feishu_room_archives (
+    room_id TEXT PRIMARY KEY REFERENCES containers(id),
+    app_id TEXT NOT NULL,
+    tenant_id TEXT NOT NULL,
+    chat_id TEXT NOT NULL,
+    primary_project_id TEXT REFERENCES projects(id),
+    team_id TEXT REFERENCES teams(id),
+    retired_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS feishu_group_archives (
+    id TEXT PRIMARY KEY,
+    team_id TEXT NOT NULL REFERENCES teams(id),
+    app_id TEXT NOT NULL,
+    tenant_id TEXT NOT NULL,
+    chat_id TEXT NOT NULL,
+    UNIQUE (team_id, app_id, tenant_id, chat_id)
 );
 CREATE TABLE IF NOT EXISTS feishu_events (
     id TEXT PRIMARY KEY,

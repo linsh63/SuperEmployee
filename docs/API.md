@@ -273,7 +273,17 @@ Owner 可以在 `/changes/{id}/publish` 的显式确认请求中附带 `followup
 
 ## 10. 团队与项目绑定
 
+机器人被移出或群解散时，已绑定来源进入持久化失效状态。主群失效暂停该项目资料访问；团队负责人和管理员仍可查看配置并更换主群，普通成员不再获得该项目资料。额外来源失效只屏蔽该来源的原始记录、片段和引用，不撤销正常主群授予的项目权限。数据原文、索引 ID、历史问答和来源映射保留。
+
+`GET /teams` 的项目项带 `primaryGroupState: {status, reason}` 和 `sourceStates: {来源ID: {status, reason}}`，与可编辑的 `dataSources` 分开，不能将状态回填为来源配置字段。`status` 为 `active`、`bot_removed`、`disbanded` 或 `unavailable`。失效状态不是读取业务资料的额外授权。
+
+`GET /auth/access-revision` 返回当前服务端权限修订标记 `{revision: number}`，要求登录。前端同时检查项目角色与该标记，处理“项目权限不变，但某条来源失权”的缓存失效，避免历史回答仍显示被停用来源。标记仅在权限、受众或来源状态变化时递增，不由普通消息追加或健康轮询反复触发刷新。
+
+重新邀请机器人后，后台核验平台群状态、应用是否仍在群中、完整成员名单及已绑定身份，事务内恢复合法访问；离线期间已退群的人不会恢复。已解散来源保持停用，不能被旧邀请或旧缓存自动复活，可由负责人选择新群接管项目。失效前已接收、因权限暂停失败的合法导入任务可从保留原文恢复；已取消的消息交付不重发。
+
 以下路径均在 `/api/v1` 下，使用现有 Bearer 会话。团队的 `sharedProjectId` 对应一个独立资料范围，可通过现有项目资料接口读取。专属项目资料按经核验的项目成员角色开放，团队管理员可以查看项目配置。
+
+成员退出或被移出项目主群后，撤销该项目的访问关系，`/projects`、Space、原文、附件和新问答不再提供该项目内容。`/chat/sessions` 会重新核验旧回答，资料失去访问权时返回安全提示和空引用；原有审计记录保留。主群撤权对同项目旧角色也生效；`/teams` 不再向已确认退群的成员返回该项目，其他项目和团队通用资料保持原授权。额外数据来源群不承担项目授权。浏览器会定期检查 `/projects` 的当前 ID 与角色，撤销或降权时清理缓存并重读授权后的历史。
 
 | 方法与路径 | 用途 |
 | --- | --- |
@@ -281,7 +291,7 @@ Owner 可以在 `/changes/{id}/publish` 的显式确认请求中附带 `followup
 | `POST /teams`、`POST /teams/join` | 创建团队，或凭 `invite_code` 加入团队。加入立即获得本团队通用资料访问权。 |
 | `PATCH /teams/{team_id}`、`PATCH/DELETE /teams/{team_id}/members/{user_id}` | 团队管理员可修改名称。团队负责人可调整管理员角色或移除非负责人成员。 |
 | `POST /teams/{team_id}/projects`、`PATCH/DELETE /teams/{team_id}/projects/{project_id}` | 新建、修改或归档项目。新建时 `bound_group_ids` 含一个专属群 ID。 |
-| `PUT /teams/{team_id}/projects/{project_id}/groups` | 团队负责人或管理员保存专属群。请求可用 `new_external_groups` 登记新的群目录项。 |
+| `PUT /teams/{team_id}/projects/{project_id}/groups` | 团队负责人或管理员更换专属主群。新群须通过当前团队飞书应用核验，调用者须在新群内。可传 `expected_bound_group_id` 防止旧页面覆盖更新；成功返回 204。 |
 | `PUT /teams/{team_id}/projects/{project_id}/data-sources` | 管理员保存来源配置；普通项目成员可以保留全部已有来源并追加经过核验的飞书来源，不能修改或移除已有来源。 |
 | `POST /teams/{team_id}/projects/{project_id}/source-requests` | 项目成员提交新增来源进入后台核验，核验后追加到最新配置；不会覆盖等待期间其他人添加的来源。通过原 `project-requests/{request_id}` 接口查询自己发起的任务，执行和查询都会复核项目权限。 |
 | `GET /teams/{team_id}/feishu/groups` | 已绑定飞书身份的团队成员查看本人实际加入且机器人可读的群。 |
@@ -290,6 +300,18 @@ Owner 可以在 `/changes/{id}/publish` 的显式确认请求中附带 `followup
 | `GET /teams/{team_id}/feishu/calendar-meetings` | 已绑定飞书身份的团队成员查看现有可读日历链路中未来 30 天可绑定的视频会议。返回 `status`、`meetings`，列表项含 `meetingNumber`、`name` 和 `startsAt`。 |
 
 日历选择器使用应用身份权限 `calendar:calendar:read` 与 `calendar:calendar.event:read`，也可用 `calendar:calendar:readonly`。`HARNESS_FEISHU_CALENDAR_IDS` 配置为逗号分隔的已授权共享日历 ID。未配置时查询应用拥有的日历。选择器仅返回可读日历中的飞书视频会议，跳过私密及已取消日程。同一会议号只显示最近一场，选中后沿用现有项目会议绑定。`status` 为 `ready`、`permission_required`、`calendar_access_required` 或 `unavailable`，保留手动粘贴入口。 [飞书权限列表](https://open.larkoffice.com/document/ukTMukTMukTM/uYTM5UjL2ETO14iNxkTN/scope-list) · [日程视图](https://open.feishu.cn/document/server-docs/calendar-v4/calendar-event/instance_view)
+
+主群更换在一个事务中更新绑定、实时路由和项目权限，失败保留原状态。成员关系按新群完整名单与当前团队已核验身份重算；仍在新群的原项目 Owner/member 保持角色，旧群独有成员失权。历史原文和引用 ID 保留，群聊原始证据仍要求原读者授权与当前项目权限。旧群不再向该项目收录新消息；若另有显式来源绑定，仍可向那些项目提供资料。新群如原为本项目额外来源，将从额外来源中去重。
+
+重复保存当前主群不重复创建收录入口。返回 `409 group_binding_changed` 表示核验期间绑定已被修改或页面预期主群过期；`409 group_already_bound` 表示新群已被其他项目作为主群占用。缺少当前团队飞书接入时不会仅凭客户端提供的群 ID 完成换绑。换绑后按平台时间记录新绑定起点，迟到的上次绑定消息不能进入新收录入口；缺少消息时间时拒绝跨此边界收录。
+
+```json
+{
+  "bound_group_ids": ["oc_new_group"],
+  "expected_bound_group_id": "oc_previous_group",
+  "new_external_groups": []
+}
+```
 
 普通成员新增群聊来源时，后端直接重查其群成员资格；新增飞书会议时，会议号必须仍在当前日历选择器返回的列表中。手填 ID、旧的选择器缓存或其他成员曾添加的会议均不能替代核验。追加来源只保存来源关联，不会授予项目成员资格或发布权限。普通成员移除或修改既有来源返回 `403 source_add_only`；未通过可见性检查的会议返回 `404 source_not_visible`。管理员的项目创建、主群配置和来源管理权限保持原有规则。
 
@@ -312,6 +334,12 @@ Owner 可以在 `/changes/{id}/publish` 的显式确认请求中附带 `followup
 飞书群内 `@SuperEmployee` 的文本答复复用网页版 Chat 的意图分流。寒暄直接回应，工作问题使用当前群和提问者授权的项目范围检索。显式索取文件时沿用飞书发送流程，也可在同一轮提问并索取原件。上传和发送前检查群成员名单及文件可见权限。
 
 ## 11. Space 资料与个人标签
+
+实时飞书群聊在列表中按团队、应用、租户和群 ID 汇总为一个稳定的 `group_*` 归档条目。`archiveMessages` 按消息发生时间与接收顺序排列，每项包含 `id`、`author`、`sentAt`、`text` 和该条消息可见的 `sourceIds`。归档的 `content` 为这些可见正文的顺序拼接，`sourceIds` 为可引用证据的真实来源 ID，不能用归档 ID 替代检索或引用来源 ID。没有产生索引证据的普通消息可保留在归档中，其 `sourceIds` 为空。
+
+`GET /space/items/{key}` 默认保留旧单条来源和原消息地址的行为；增加 `group_view=true` 时，获授权的群消息来源可解析到所属群归档。归档自身的地址保持稳定，作者、时间和来源别名支持精确定位同文不同消息。`GET /sources/{source_id}/raw`、原始索引片段和历史引用 ID 不改变。只有当前授权且原始读者授权成立的消息或片段进入归档，不因聚合扩大多项目群资料范围。
+
+归档只读，个人标签保存到稳定条目；显式修改标签时，当前用户旧的可见消息别名标签随之更新，避免删除后复现。允许修改可见范围的归档对当前可见证据逐条执行原有授权；`originScopeTags` 列出不得取消的原项目，含无可分配证据的消息时不开放整份归档的范围修改。新消息继续按原文流程独立收录与索引，不对旧原文就地追加或整群重建索引。
 
 以下路径在 `/api/v1` 下，以当前会话身份核验团队和项目权限。Space 列表包含可见的投影资料、自动收录记录和成员的手动文档。手动文档用稳定的 Space ID，`sourceIds` 对应当前可引用的来源。外部记录沿用原文及来源权限，可添加个人标签。
 

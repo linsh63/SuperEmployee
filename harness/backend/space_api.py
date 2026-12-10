@@ -67,8 +67,8 @@ def space_routes(space, current_user):
         return {"team_id": space.find_team(actor, key)}
 
     @router.get("/items/{key}")
-    def view_item(key: str, actor: Actor):
-        return space.detail(actor, key)
+    def view_item(key: str, actor: Actor, group_view: bool = False):
+        return space.detail(actor, key, group_view=group_view)
 
     @router.get("/tags")
     def list_tags(team_id: str, actor: Actor):

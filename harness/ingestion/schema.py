@@ -130,6 +130,16 @@ CONTAINER_READER_ACCESS = """NOT EXISTS (
     )
 ) AND NOT EXISTS (
     SELECT 1 FROM feishu_meeting_archives AS f WHERE f.container_id = a.container_id AND f.active = 0
+) AND NOT EXISTS (
+    SELECT 1 FROM room_messages m JOIN feishu_room_origins origin ON origin.room_id=m.room_id
+    JOIN feishu_group_states state ON state.app_id=origin.app_id AND state.tenant_id=origin.tenant_id
+        AND state.chat_id=origin.chat_id AND state.status!='active'
+    WHERE m.container_id=a.container_id
+) AND NOT EXISTS (
+    SELECT 1 FROM feishu_files f JOIN feishu_room_origins origin ON origin.room_id=f.room_id
+    JOIN feishu_group_states state ON state.app_id=origin.app_id AND state.tenant_id=origin.tenant_id
+        AND state.chat_id=origin.chat_id AND state.status!='active'
+    WHERE f.container_id=a.container_id
 )"""
 
 # The caller's SQL must use s as the alias of sources. Ordinary sources keep
@@ -156,6 +166,13 @@ PROJECTION_ACCESS += """ AND NOT EXISTS (
             SELECT 1 FROM json_each(item.project_ids) AS selected WHERE selected.value = s.project_id
         )
     )
+)"""
+PROJECTION_ACCESS += """ AND NOT EXISTS (
+    SELECT 1 FROM room_source_grants grant_for_room
+    JOIN feishu_room_origins origin ON origin.room_id=grant_for_room.room_id
+    JOIN feishu_group_states state ON state.app_id=origin.app_id AND state.tenant_id=origin.tenant_id
+        AND state.chat_id=origin.chat_id AND state.status!='active'
+    WHERE grant_for_room.source_id=s.id
 )"""
 
 # Unlinking an additional group source excludes its project projections and citations.
