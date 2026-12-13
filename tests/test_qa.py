@@ -655,7 +655,7 @@ class QATests(unittest.TestCase):
         self.assertIsNone(timings.get())
         with (patch("sys.argv", argv), redirect_stdout(stdout),
               patch("harness.qa.__main__.configured_model", return_value=self.model),
-              patch("harness.qa.__main__.LocalBGE", return_value=self.embedder)):
+              patch("harness.qa.__main__.configured_embedder", return_value=self.embedder)):
             qa_main()
         run = self.app.state.qa.run(self.admin, json.loads(stdout.getvalue())["run_id"])
         self.assertTrue(QA_TIMINGS <= run["timings_ms"].keys())

@@ -195,13 +195,13 @@ class DeliveryInput(BaseModel):
 
 def create_app(data_dir: Path, *, rate_limit=60, qa_model=None, embedder=None, knowledge_clock=None, feishu_setup=None):
     from harness.ingestion.service import MixedIngestion
-    from harness.qa.providers import AnswerOutputError, ChatModel, LocalBGE, RunFailure, configured_model
+    from harness.qa.providers import AnswerOutputError, ChatModel, RunFailure, configured_model, configured_embedder
     from harness.qa.service import AnswerService
     from .feishu_minutes import FeishuMeetingImport
 
     store = BackendStore(Path(data_dir))
     qa = AnswerService(store, qa_model if qa_model is not None else configured_model(),
-                       embedder if embedder is not None else LocalBGE(Path(data_dir) / "models"),
+                       embedder if embedder is not None else configured_embedder(Path(data_dir) / "models"),
                        knowledge_clock=knowledge_clock)
     changes = ChangeService(store, qa, knowledge_clock=knowledge_clock)
     regressions = RegressionService(changes)
@@ -247,6 +247,10 @@ def create_app(data_dir: Path, *, rate_limit=60, qa_model=None, embedder=None, k
                 await asyncio.gather(*feishu_tasks, return_exceptions=True)
             if qa_model is None and isinstance(qa.model, ChatModel):
                 qa.model.close()
+            for component in (qa.retriever.reranker, qa.retriever.embedder if embedder is None else None):
+                close = getattr(component, "close", None)
+                if callable(close):
+                    close()
 
     app = FastAPI(title="Team Knowledge Harness", lifespan=lifespan)
     app.state.store = store

@@ -12,7 +12,7 @@ from pydantic import ValidationError
 import uvicorn
 
 from harness.ingestion.service import MixedIngestion
-from harness.qa.providers import EmbeddingUnavailable, LocalBGE, LocalReranker, RerankingUnavailable, configured_model
+from harness.qa.providers import EmbeddingUnavailable, LocalBGE, LocalReranker, RerankingUnavailable, configured_model, configured_embedder
 from harness.qa.service import AnswerService
 from .api import Credentials, create_app
 from .inbox import InboxService
@@ -101,7 +101,7 @@ def main():
         print(f'Administrator initialized: {actor["id"]}')
         return
 
-    qa = AnswerService(store, configured_model(), LocalBGE(options.data_dir / "models")) if options.qa_index else None
+    qa = AnswerService(store, configured_model(), configured_embedder(options.data_dir / "models")) if options.qa_index else None
     worker = BackgroundWorker(store, qa)
     if options.retry_embeddings:
         if qa is None:

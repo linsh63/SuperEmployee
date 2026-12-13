@@ -21,7 +21,7 @@ from harness.backend.store import SHARED_PROJECT, StoreError
 from harness.backend.meeting_artifacts import unique_evidence
 from harness.ingestion.schema import CHANGE_EVIDENCE, PROJECTION_ACCESS
 from .chunking import chunk_document
-from .providers import EmbeddingUnavailable, LocalBGE, LocalReranker
+from .providers import EmbeddingUnavailable, configured_reranker
 
 
 RETRIEVAL_STAGE_ID_FIELDS = ("lexical_ids", "vector_ids", "shortlist_ids", "pre_rerank_top_ids",
@@ -184,8 +184,7 @@ class SQLiteRetriever:
     def __init__(self, store, embedder, *, reranker=None):
         self.store = store
         self.embedder = embedder
-        self.reranker = (LocalReranker(embedder.cache_dir)
-                         if reranker is None and isinstance(embedder, LocalBGE) else reranker)
+        self.reranker = configured_reranker(embedder) if reranker is None else reranker
         self._tokenizer = None
         self._tokenizer_lock = Lock()
 
@@ -407,11 +406,20 @@ class SQLiteRetriever:
                 logits = [float(value) for value in self.reranker.rerank(query, [item["text"] for item in candidates])]
             if len(logits) != len(candidates) or not all(math.isfinite(value) for value in logits):
                 return candidates, scores, False
+            kind = getattr(self.reranker, "score_kind", "logit")
+            if kind == "probability":
+                if not all(0 <= value <= 1 for value in logits):
+                    return candidates, scores, False
+                relevance = logits
+            elif kind == "logit":
+                relevance = [_sigmoid(value) for value in logits]
+            else:
+                return candidates, scores, False
         except Exception as error:
-            logger.debug("Local reranker unavailable: %s", type(error).__name__)
+            logger.debug("Reranker unavailable: %s", type(error).__name__)
             return candidates, scores, False
-        combined = {item["id"]: 0.75 * _sigmoid(logit) + 0.25 * scores[item["id"]]
-                    for item, logit in zip(candidates, logits)}
+        combined = {item["id"]: 0.75 * value + 0.25 * scores[item["id"]]
+                    for item, value in zip(candidates, relevance)}
         return sorted(candidates, key=lambda item: (-combined[item["id"]], item["id"])), combined, True
 
     def prepare_query(self, query):
@@ -466,6 +474,11 @@ class SQLiteRetriever:
         shortlist_ids = [item["id"] for item in candidates]
         top_count = max(0, limit)
         candidates, scores, reranked = self._rerank(query, candidates, scores)
+        rerank_error = (getattr(self.reranker, "last_error", None)
+                        if shortlist_ids and not reranked and os.environ.get("HARNESS_DISABLE_RERANK") != "1"
+                        else None)
+        if rerank_error and degraded_reason is None:
+            degraded_reason = "reranker_unavailable"
         evidence = _select_evidence(candidates, scores, limit) if limit > 0 else []
         if channel in {"changes", "decisions", "discussion"} and evidence:
             evidence = self._linked_evidence(actor, projects, snapshot, evidence, role_ceiling=role_ceiling)
@@ -475,6 +488,7 @@ class SQLiteRetriever:
             "project_ids": projects, "lexical_ids": lexical, "vector_ids": dense,
             "shortlist_ids": shortlist_ids, "pre_rerank_top_ids": shortlist_ids[:top_count],
             "post_rerank_top_ids": [item["id"] for item in candidates[:top_count]],
+            "rerank_error": rerank_error,
             "evidence_ids": [item["id"] for item in evidence], "degraded": degraded_reason is not None,
             "degraded_reason": degraded_reason, "reranked": reranked,
         }

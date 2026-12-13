@@ -14,7 +14,7 @@ from tempfile import NamedTemporaryFile
 from evaluation.m4.judge import JUDGE_PROMPT_VERSION, configured_judges, infer_model_family
 from harness.backend.store import StoreError
 from harness.ingestion.classifier import PROMPT_VERSION as ATTRIBUTION_PROMPT_VERSION
-from harness.qa.providers import EmbeddingUnavailable, LocalBGE, PROMPT_VERSION, configured_model
+from harness.qa.providers import EmbeddingUnavailable, PROMPT_VERSION, configured_embedder, configured_model
 
 from .contract import DEFAULT_DATASET, SPLITS, load_dataset
 from .current import CURRENT, CurrentReplay
@@ -71,6 +71,21 @@ def _model_key(model) -> dict:
 
 
 def _run_metadata(manifest, split, model, judge, *, timeout):
+    retrieval = {name: os.environ.get(name) for name in (
+        "HARNESS_DISABLE_RERANK", "HARNESS_RERANK_DEVICE", "HARNESS_EMBEDDING_CACHE", "HARNESS_RERANK_CACHE",
+    )}
+    retrieval.update({name: os.environ[name] for name in (
+        "HARNESS_EMBEDDING_PROVIDER", "HARNESS_EMBEDDING_MODEL", "HARNESS_RERANK_PROVIDER", "HARNESS_RERANK_MODEL",
+    ) if name in os.environ})
+    if os.environ.get("HARNESS_EMBEDDING_PROVIDER", "").strip().lower() == "siliconflow":
+        retrieval["HARNESS_EMBEDDING_MODEL"] = os.environ.get("HARNESS_EMBEDDING_MODEL", "BAAI/bge-m3")
+    if os.environ.get("HARNESS_RERANK_PROVIDER", "").strip().lower() == "siliconflow":
+        retrieval["HARNESS_RERANK_MODEL"] = os.environ.get("HARNESS_RERANK_MODEL", "BAAI/bge-reranker-v2-m3")
+    if any(os.environ.get(name, "").strip().lower() == "siliconflow"
+           for name in ("HARNESS_EMBEDDING_PROVIDER", "HARNESS_RERANK_PROVIDER")):
+        endpoint = os.environ.get("SILICONFLOW_BASE_URL", "https://api.siliconflow.cn/v1").rstrip("/")
+        retrieval["siliconflow_endpoint_sha256"] = sha256(endpoint.encode()).hexdigest()
+        retrieval["SILICONFLOW_MIN_INTERVAL_SECONDS"] = os.environ.get("SILICONFLOW_MIN_INTERVAL_SECONDS", "0")
     return {
         "dataset_id": manifest["dataset_id"],
         "bundle_sha256": manifest["bundle_sha256"],
@@ -78,9 +93,7 @@ def _run_metadata(manifest, split, model, judge, *, timeout):
         "baseline_commit": BASELINE_COMMIT,
         "evaluator_version": EVALUATOR_VERSION,
         "qa": {**_model_key(model), "timeout_seconds": timeout},
-        "retrieval_configuration": {name: os.environ.get(name) for name in (
-            "HARNESS_DISABLE_RERANK", "HARNESS_RERANK_DEVICE", "HARNESS_EMBEDDING_CACHE", "HARNESS_RERANK_CACHE",
-        )},
+        "retrieval_configuration": retrieval,
         "judge": ({**_model_key(judge.model), "family": judge.family, "prompt_version": JUDGE_PROMPT_VERSION,
                    "timeout_seconds": getattr(judge.model, "timeout", None)} if judge else None),
     }
@@ -300,11 +313,11 @@ def run_replay(dataset, runtime, gold, manifest, checkpoints, output, model, jud
                         elif mode == CURRENT:
                             if current is None:
                                 if embedder is None:
-                                    embedder = LocalBGE(output / "models")
+                                    embedder = configured_embedder(output / "models")
                                     try:
                                         embedder.embed(["混源知识基准"])
                                     except EmbeddingUnavailable:
-                                        raise RuntimeError("set HARNESS_EMBEDDING_CACHE to the local BGE cache") from None
+                                        raise RuntimeError("configured embedding provider is unavailable; inspect credentials or model cache") from None
                                 current = CurrentReplay(stack, runtime, dataset / split, model, embedder,
                                                         group_runs=group_runs, evidence_mode=evidence_mode)
                             row = _current_case(checkpoint, case_gold, records, current)

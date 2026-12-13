@@ -8,7 +8,7 @@
 
 ### 1. 环境与安装
 
-单机部署由 API、后台 Worker 和可选的飞书监听器组成，无需 Docker。当前后端实测环境为 Linux、Python 3.14，SQLite 需支持 FTS5；完整前端另需 Node.js 22 或更新版本及 npm。CPU 可以运行本地向量编码和重排，GPU 为可选加速。
+单机部署由 API、后台 Worker 和可选的飞书监听器组成，无需 Docker。标准部署使用 API 完成问答生成、向量编码和重排，无需 GPU、CUDA 或本地模型权重。服务端运行 Python 业务逻辑、SQLite 和检索索引。当前后端环境为 Linux、Python 3.14，SQLite 需支持 FTS5；完整前端另需 Node.js 22 或更新版本及 npm。
 
 ```bash
 git clone https://github.com/linsh63/SuperEmployee.git compose
@@ -19,19 +19,29 @@ python -m pip install --upgrade pip
 python -m pip install -r requirements.txt
 ```
 
-`requirements.txt` 统一包含后端、LangGraph、本地检索与重排，以及数据合成和评测所需的依赖。
+`requirements.txt` 统一包含后端、LangGraph、检索索引及通用数据和评测工具的依赖，默认不安装 FastEmbed、ONNX Runtime、模型下载工具或 CUDA。
 
 ### 2. 模型与运行配置
 
-先在仓库根目录执行 `mkdir -p .local`，再创建 `.local/runtime.env`，填写自己使用的服务和模型名。`.local/` 不受 Git 跟踪，API 与 Worker 启动时都需要加载同一份配置。
+复制 API 部署模板，再填写自己的服务和凭据。`.local/` 不受 Git 跟踪，API 与 Worker 启动时都需要加载同一份配置。代码保留旧版 Provider 兼容路径；标准部署通过本模板显式选择全 API，避免依赖旧环境中的本地模型设置。
+
+```bash
+mkdir -p .local
+cp config/runtime.env.example .local/runtime.env
+chmod 600 .local/runtime.env
+```
 
 ```dotenv
 DEEPSEEK_BASE_URL='https://api.deepseek.com'
 DEEPSEEK_MODEL='替换为接口实际支持的模型名'
 DEEPSEEK_API_KEY='替换为自己的API密钥'
-HARNESS_EMBEDDING_CACHE='.local/models'
-HARNESS_RERANK_CACHE='.local/models'
-HARNESS_RERANK_DEVICE='auto'
+HARNESS_EMBEDDING_PROVIDER='siliconflow'
+HARNESS_EMBEDDING_MODEL='BAAI/bge-m3'
+HARNESS_RERANK_PROVIDER='siliconflow'
+HARNESS_RERANK_MODEL='BAAI/bge-reranker-v2-m3'
+SILICONFLOW_BASE_URL='https://api.siliconflow.cn/v1'
+SILICONFLOW_API_KEY='替换为自己的硅基流动API密钥'
+SILICONFLOW_MIN_INTERVAL_SECONDS='2'
 ```
 
 ```bash
@@ -44,13 +54,15 @@ set +a
 
 上面的环境文件需先手动保存并替换占位值，程序不会自动读取它。历史实验记录中的模型别名不保证在任意服务都可用，应以实际接口支持的名称为准。若环境需要代理，在启动进程前配置 `HTTPS_PROXY`，并核对 `NO_PROXY` 是否使模型请求绕过代理。
 
-下载并检查本地模型。首次准备需要访问模型下载服务，之后 API 与 Worker 共用缓存。
+本模板选择 `BAAI/bge-m3` 编码和 `BAAI/bge-reranker-v2-m3` 重排，两者均通过硅基流动接口调用；不执行 `prepare-embeddings`，也不需要模型缓存目录。API、Worker 与评测 CLI 使用同一套 Provider 配置。`SILICONFLOW_MIN_INTERVAL_SECONDS` 控制同一进程内、同接口/模型/凭据的最小请求间隔，各进程仍需按账号总限额安排并发。
 
-```bash
-python -B -m harness.backend --data-dir .local/workspace prepare-embeddings --with-reranker
-```
+API 编码维度为 1024，旧版本地编码为 512；不同模型即使维度相同也不共用向量。Worker 依据 Provider、接口地址、模型和维度标识重新索引；历史向量在重建前不会混用，可能暂时只剩关键词检索，因此应先在隔离工作区完成建索引与验收。API 与 Worker 必须使用相同配置，不要一边重建一边让另一边以旧配置重建回来。
 
-向量编码使用 `BAAI/bge-small-zh-v1.5`，当前实现运行在 CPU。重排支持 `auto`、`cpu`、`cuda`；GPU 重排还需 GPU 版 ONNX Runtime、匹配的 CUDA 依赖以及 FP16 模型文件。基础依赖锁采用 CPU 版 ONNX Runtime，可先跑通 CPU，再按部署环境切换 GPU 运行时。实际设备与降级以运行记录为准。
+API 客户端读取标准代理变量，复用连接，默认单次请求 20 秒、连接 5 秒，暂时性错误最多尝试三次；认证错误不重试。重排失败保留已授权的原检索排序并记录降级，编码失败沿用关键词降级，不静默调用本地模型。API 重排概率直接参与融合，不重复 sigmoid。配置成功不代表上游实时可用，应实际调用验证。
+
+旧版 `local` / `none` 配置仍保留用于兼容历史实验。需要运行历史本地模型工具时，另行安装 `fastembed==0.9.1` 及其依赖，再显式选择本地 Provider；它们不属于本次 API 部署的必需项。
+
+在切换前先运行[独立组件验证](../evaluation/retrieval_components/README.md)，再另行进行完整 Dev 复测。
 
 ### 3. 初始化与启动
 

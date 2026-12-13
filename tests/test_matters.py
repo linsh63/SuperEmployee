@@ -156,7 +156,7 @@ class MatterTests(unittest.TestCase):
     def work(self, rounds=10):
         argv = ["harness.backend", "--data-dir", str(self.root), "worker", "--qa-index", "--once"]
         with (patch("sys.argv", argv), patch("harness.backend.__main__.configured_model", return_value=self.model),
-              patch("harness.backend.__main__.LocalBGE", return_value=self.embedder)):
+              patch("harness.backend.__main__.configured_embedder", return_value=self.embedder)):
             for _ in range(rounds):
                 worker_main()
 

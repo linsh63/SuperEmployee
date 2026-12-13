@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 
 from harness.backend.store import BackendStore, StoreError
-from .providers import LocalBGE, configured_model
+from .providers import configured_embedder, configured_model
 from .service import AnswerService
 
 
@@ -32,7 +32,7 @@ def main():
         parser.error("Local account does not exist")
 
     scope = {"kind": "team_shared"} if args.team_shared else {"kind": "projects", "project_ids": args.project}
-    service = AnswerService(store, configured_model(), LocalBGE(args.data_dir / "models"))
+    service = AnswerService(store, configured_model(), configured_embedder(args.data_dir / "models"))
     modes = ("direct", "rag", "harness") if args.mode == "all" else (args.mode,)
     completed = {}
     for mode in modes:

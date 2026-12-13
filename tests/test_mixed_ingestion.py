@@ -405,7 +405,7 @@ class MixedIngestionTests(unittest.TestCase):
         container = self.submit("【甲项目】已确认预算上限为500元。")
         args = ["harness.backend", "--data-dir", str(self.root), "worker", "--qa-index", "--once"]
         with (patch("sys.argv", args), patch("harness.backend.__main__.configured_model", return_value=self.model),
-              patch("harness.backend.__main__.LocalBGE", return_value=Embeddings())):
+              patch("harness.backend.__main__.configured_embedder", return_value=Embeddings())):
             for _ in range(3):
                 self.assertIsNone(main())
         self.assertEqual(self.status(container)["index_status"], "ready")

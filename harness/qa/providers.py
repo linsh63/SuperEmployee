@@ -66,6 +66,7 @@ class LocalBGE:
 
 
 class LocalReranker:
+    score_kind = "logit"
     name = "BAAI/bge-reranker-v2-m3-int8"
     _cuda_name = "BAAI/bge-reranker-v2-m3-fp16"
     _cuda_model_file = "onnx/model_fp16.onnx"
@@ -193,6 +194,37 @@ class LocalReranker:
             raise
         except Exception as error:
             raise RerankingUnavailable(type(error).__name__) from error
+
+
+def configured_embedder(cache_dir, *, download=False):
+    provider = os.environ.get("HARNESS_EMBEDDING_PROVIDER", "local").strip().lower()
+    if provider == "local":
+        return LocalBGE(cache_dir, download=download)
+    if provider == "siliconflow":
+        from .siliconflow import SiliconFlowEmbedding
+        return SiliconFlowEmbedding(os.environ.get("SILICONFLOW_API_KEY", ""),
+            model=os.environ.get("HARNESS_EMBEDDING_MODEL", "BAAI/bge-m3"),
+            base_url=os.environ.get("SILICONFLOW_BASE_URL", "https://api.siliconflow.cn/v1"),
+            cache_dir=cache_dir)
+    raise ValueError("Unknown embedding provider")
+
+
+def configured_reranker(embedder):
+    explicit = os.environ.get("HARNESS_RERANK_PROVIDER")
+    if explicit is None and not (isinstance(embedder, LocalBGE) or getattr(embedder, "provider", None) == "siliconflow"):
+        return None
+    provider = (explicit or "local").strip().lower()
+    if provider == "none":
+        return None
+    if provider == "local":
+        return LocalReranker(embedder.cache_dir)
+    if provider == "siliconflow":
+        from .siliconflow import SiliconFlowReranker
+        return SiliconFlowReranker(os.environ.get("SILICONFLOW_API_KEY", ""),
+            model=os.environ.get("HARNESS_RERANK_MODEL", "BAAI/bge-reranker-v2-m3"),
+            base_url=os.environ.get("SILICONFLOW_BASE_URL", "https://api.siliconflow.cn/v1"),
+            cache_dir=embedder.cache_dir)
+    raise ValueError("Unknown reranker provider")
 
 
 PROMPT_VERSION = "m3-qa-v42"

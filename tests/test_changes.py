@@ -87,7 +87,7 @@ class ChangeTests(unittest.TestCase):
     def worker_once(self):
         argv = ["harness.backend", "--data-dir", str(self.root), "worker", "--qa-index", "--once"]
         with (patch("sys.argv", argv), patch("harness.backend.__main__.configured_model", return_value=self.model),
-              patch("harness.backend.__main__.LocalBGE", return_value=self.qa.retriever.embedder)):
+              patch("harness.backend.__main__.configured_embedder", return_value=self.qa.retriever.embedder)):
             self.assertIsNone(worker_main())
 
     def test_feedback_publish_and_regression_use_old_then_new_evidence(self):

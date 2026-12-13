@@ -123,7 +123,7 @@ class ReplayTests(unittest.TestCase):
         (self.dataset / "dev/containers/raw.txt").unlink()
         with (contextlib.redirect_stdout(StringIO()),
               patch("evaluation.m5_mixed.__main__.configured_model", return_value=RecordsModel()),
-              patch("evaluation.m5_mixed.__main__.LocalBGE", return_value=Embedder())):
+              patch("evaluation.m5_mixed.__main__.configured_embedder", return_value=Embedder())):
             self.assertEqual(main([*args, "--allow-holdout"]), 0)
         report = json.loads((output / "report.json").read_bytes())
         self.assertEqual(report["split"], "holdout")
