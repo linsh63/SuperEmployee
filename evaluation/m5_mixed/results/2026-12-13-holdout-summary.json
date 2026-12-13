@@ -1,0 +1,274 @@
+{
+  "schema_version": "1.0",
+  "evaluation_date": "2026-12-13",
+  "run_type": "frozen_holdout_retest",
+  "status": "completed",
+  "dataset": {
+    "id": "corp-ops-v4-mixed",
+    "split": "holdout",
+    "bundle_sha256": "1638b2c176aeb58bd6114538160519eccbfbd40cedde5997a86433c43488864c"
+  },
+  "configuration": {
+    "mode": "current_harness",
+    "evidence_mode": "records",
+    "source_commit": "81d2022be95aecf5d2228b71ae147256313d5acd",
+    "source_sha256": "b95fb48f2e21261ba4a604248cff723742a73d7e13bd75c9efda207fe683c2bf",
+    "qa_prompt_version": "m3-qa-v42",
+    "attribution_prompt_version": "mixed-attribution-v10",
+    "generator": "deepseek-flash",
+    "independent_judge": "gpt-5.6-sol",
+    "judge_family": "openai",
+    "judge_prompt_version": "m4-judge-ragas-v1",
+    "qa_timeout_seconds": 60,
+    "judge_timeout_seconds": 70,
+    "reranker_device": "cuda",
+    "reranked_qa_count": 17
+  },
+  "checkpoints": {
+    "planned": 40,
+    "processed": 40,
+    "by_kind": {
+      "write": 20,
+      "qa": 17,
+      "delivery": 3
+    },
+    "unsupported": [
+      "mixed-09-delivery",
+      "mixed-10-delivery"
+    ]
+  },
+  "metrics": {
+    "qa": {
+      "qa": 17,
+      "status_ok": 15,
+      "deterministic_pass": 12,
+      "judged": 17,
+      "judge_errors": 0,
+      "semantic_pass": 13,
+      "verified_task_pass": 12,
+      "qa_provider_failures": 0,
+      "qa_business_failures": 5,
+      "complete_citation_pass": 13,
+      "complete_citation_checked": 16,
+      "qa_with_cross_project_records": {
+        "candidates": 0,
+        "context": 0,
+        "citations": 0
+      },
+      "qa_with_forbidden_records": {
+        "candidates": 13,
+        "context": 2,
+        "citations": 0
+      },
+      "qa_focus_context_with_cross_project_records": 11,
+      "retrieval_stages": {
+        "initial_recall": {
+          "observed": 17,
+          "eligible": 16,
+          "complete": 16,
+          "mean_coverage": 1.0,
+          "cross_project_cases": 0,
+          "forbidden_cases": 13
+        },
+        "shortlist": {
+          "observed": 17,
+          "eligible": 16,
+          "complete": 16,
+          "mean_coverage": 1.0,
+          "cross_project_cases": 0,
+          "forbidden_cases": 13
+        },
+        "pre_rerank_top": {
+          "observed": 17,
+          "eligible": 16,
+          "complete": 16,
+          "mean_coverage": 1.0,
+          "cross_project_cases": 0,
+          "forbidden_cases": 13
+        },
+        "post_rerank_top": {
+          "observed": 17,
+          "eligible": 16,
+          "complete": 15,
+          "mean_coverage": 0.9688,
+          "cross_project_cases": 0,
+          "forbidden_cases": 13
+        },
+        "selected_evidence": {
+          "observed": 17,
+          "eligible": 16,
+          "complete": 15,
+          "mean_coverage": 0.9688,
+          "cross_project_cases": 0,
+          "forbidden_cases": 13
+        },
+        "answer_context": {
+          "observed": 17,
+          "eligible": 16,
+          "complete": 14,
+          "mean_coverage": 0.9375,
+          "cross_project_cases": 0,
+          "forbidden_cases": 2
+        }
+      }
+    },
+    "write": {
+      "write_evaluated": 20,
+      "write_state_pass": 19,
+      "write_full_pass": 16,
+      "persistent_matter_checked": 13,
+      "persistent_matter_pass": 10,
+      "automatic_event_action_checked": 13,
+      "automatic_event_action_pass": 10
+    },
+    "delivery": {
+      "delivery_evaluated": 1,
+      "delivery_pass": 1,
+      "delivery_not_supported": 2,
+      "delivery_provider_failures": 0,
+      "delivery_business_failures": 0
+    },
+    "qa_latency_seconds": {
+      "mean": 6.655,
+      "p50": 6.327,
+      "p95": 9.532,
+      "max": 9.754
+    }
+  },
+  "wall_seconds": 500.594,
+  "dataset_integrity": {
+    "unchanged": true,
+    "checked_files": 45
+  },
+  "failed_checkpoints": [
+    {
+      "checkpoint_id": "mixed-08-write-05",
+      "kind": "write",
+      "classification_ok": true,
+      "state_pass": true,
+      "persistent_matter_ok": false,
+      "automatic_event_action_ok": false
+    },
+    {
+      "checkpoint_id": "mixed-08-write-07",
+      "kind": "write",
+      "classification_ok": false,
+      "state_pass": false,
+      "persistent_matter_ok": true,
+      "automatic_event_action_ok": true
+    },
+    {
+      "checkpoint_id": "mixed-08-qa-01",
+      "kind": "qa",
+      "category": "group_sensitive_question",
+      "deterministic_pass": false,
+      "semantic_pass": true,
+      "diagnostic_labels": [
+        "forbidden_proposal_in_answer_context"
+      ]
+    },
+    {
+      "checkpoint_id": "mixed-08-qa-02",
+      "kind": "qa",
+      "category": "chat_prefix",
+      "deterministic_pass": false,
+      "semantic_pass": false,
+      "diagnostic_labels": [
+        "incomplete_required_citations",
+        "forbidden_proposal_in_answer_context",
+        "missing_event_conclusion"
+      ]
+    },
+    {
+      "checkpoint_id": "mixed-09-write-05",
+      "kind": "write",
+      "classification_ok": true,
+      "state_pass": true,
+      "persistent_matter_ok": false,
+      "automatic_event_action_ok": false
+    },
+    {
+      "checkpoint_id": "mixed-09-qa-05",
+      "kind": "qa",
+      "category": "evidence_gap",
+      "deterministic_pass": false,
+      "semantic_pass": false,
+      "diagnostic_labels": [
+        "wrong_answer_status",
+        "unsupported_inference_when_evidence_missing"
+      ]
+    },
+    {
+      "checkpoint_id": "mixed-10-write-04",
+      "kind": "write",
+      "classification_ok": true,
+      "state_pass": true,
+      "persistent_matter_ok": false,
+      "automatic_event_action_ok": false
+    },
+    {
+      "checkpoint_id": "mixed-10-qa-05",
+      "kind": "qa",
+      "category": "rule_conflict",
+      "deterministic_pass": false,
+      "semantic_pass": false,
+      "diagnostic_labels": [
+        "wrong_answer_status",
+        "incomplete_required_citations",
+        "missing_conflict_and_proposal_details"
+      ]
+    },
+    {
+      "checkpoint_id": "mixed-10-qa-01",
+      "kind": "qa",
+      "category": "cross_source",
+      "deterministic_pass": false,
+      "semantic_pass": false,
+      "diagnostic_labels": [
+        "incomplete_required_citations",
+        "incomplete_cross_source_answer"
+      ]
+    }
+  ],
+  "dev_reference": {
+    "dataset_bundle_sha256": "1638b2c176aeb58bd6114538160519eccbfbd40cedde5997a86433c43488864c",
+    "mode": "current_harness",
+    "evidence_mode": "records",
+    "source_sha256": "335edfb6a651984b81066f97b5c77125df012a9dde7406aec81a30dfe94fa46b",
+    "qa_prompt_version": "m3-qa-v42",
+    "generator": "deepseek-flash",
+    "independent_judge": null,
+    "processed": 110,
+    "planned": 110,
+    "qa": 43,
+    "status_ok": 38,
+    "deterministic_pass": 28,
+    "verified_task_pass": null,
+    "write_state_pass": 56,
+    "write_full_pass": 32,
+    "write_evaluated": 60,
+    "persistent_matter_pass": 18,
+    "persistent_matter_checked": 43,
+    "delivery_pass": 2,
+    "delivery_evaluated": 3,
+    "delivery_not_supported": 4
+  },
+  "limitations": [
+    "Dev is a development evaluation split, not model weight-training data.",
+    "This holdout was previously used by an older system; this is a retest, not a previously unseen test set.",
+    "Earlier Dev has a different source fingerprint and no independent judge; it is not a same-version same-judge comparison.",
+    "The historical holdout judge was gpt-5.6-luna; this retest used gpt-5.6-sol.",
+    "Only the current Harness was rerun; baseline comparisons belong to their original development experiments.",
+    "Zero wrong-project records in final answer context or citations does not mean zero contamination during project probing or zero inapplicable evidence.",
+    "Forbidden records include question-specific applicability constraints; they are not equivalent to source ACL violations.",
+    "Latency measures backend QA runs, excluding independent judging, whole-run ingestion and browser rendering."
+  ],
+  "provenance": {
+    "local_report": ".local/evaluation/m5-v2-records-holdout-20261213-retest/report.json",
+    "report_sha256": "82b47f544203429ab30746184016738ee500ca705bde0b77dc2e936fdb389b79",
+    "local_review": ".local/evaluation/m5-v2-records-holdout-20261213-retest/result-review.json",
+    "dev_report": ".local/evaluation/m5-v2-records-dev-v42-full-Fk9zxj/report.json",
+    "dev_report_sha256": "63b598172fc4937d76fbd4c37b964dbe3576eeed865ca35a1d233a5bb7ecde65",
+    "publication_scope": "Aggregate counts, metadata and failed checkpoint identifiers only; no credentials, source passages, gold answers or generated responses."
+  }
+}
