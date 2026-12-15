@@ -349,6 +349,7 @@ class AnswerService:
         self.model = model
         self.retriever = SQLiteRetriever(store, embedder)
         self.knowledge_clock = knowledge_clock
+        self.project_memory = None
         self._graph = None
 
     def _workflow(self):
@@ -764,6 +765,23 @@ class AnswerService:
                 found[item["id"]] = item
             records.append({"query": state["query"], **trace,
                             **({"channel": options["channel"], "stage": "retrieve"} if options else {})})
+        if (self.project_memory is not None and state['mode'] == 'harness' and len(state['projects']) == 1
+                and self.project_memory.supports_project(state['projects'][0])):
+            # Called only after project selection; never use memory to widen the chosen scope.
+            project = state['projects'][0]
+            channel = 'all' if state.get('evidence_mode') == 'records' else 'knowledge'
+            try:
+                extra, trace = self.project_memory.retrieve(state['actor'], project, state['query'], self.retriever,
+                    snapshot=state['snapshot'], channel=channel, role_ceiling=role_ceiling)
+            except StoreError as error:
+                if error.status in {401,403,404}:
+                    raise
+                # Explicit degraded operation; failure is not counted as successful memory use.
+                extra, trace = [], {'stage':'project_memory','project_ids':[project],
+                                   'memory_status':'unavailable','error':error.code}
+            for item in extra:
+                found.setdefault(item['id'], item)
+            records.append({'query':state['query'], **trace})
         return {"evidence": list(found.values()), "retrieval": records}
 
     @staticmethod
@@ -1167,8 +1185,14 @@ class AnswerService:
                 timestamp = item.get("record_occurred_at")
             if timestamp is not None:
                 row["occurred_at_cst"] = _cst_time(timestamp)
-            if item["knowledge_version_id"] and state.get("evidence_mode") != "records":
+            if item["knowledge_version_id"]:
                 row["rule_effective_status"] = rule_status
+                if publication := item.get('rule_publication'):
+                    row['rule_publication'] = {
+                        'rule_key': publication['rule_key'],
+                        'published_at_cst': _cst_time(publication['published_at']),
+                        'effective_at_cst': _cst_time(publication['effective_at']),
+                    }
             rows.append(row)
         return rows
 
@@ -1799,6 +1823,7 @@ class AnswerService:
             raise StoreError(404, "not_found")
         for trace in record["retrieval"]:
             sources = {chunk.rsplit(":", 1)[0] for key in RETRIEVAL_STAGE_ID_FIELDS for chunk in trace.get(key, ())}
+            sources.update(trace.get('memory_sources', ()))
             if sources and not self.retriever.evidence_visible(
                 connection, actor, trace["project_ids"], [{"source_id": source} for source in sources],
                 role_ceiling=role_ceiling,

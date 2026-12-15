@@ -1,0 +1,121 @@
+{
+  "freeze_id": "upstream-baselines-20261214-v1",
+  "date": "2026-12-14",
+  "scope": "Upstream baseline definitions and published references; local component source snapshot",
+  "paid_execution_started": false,
+  "update_policy": "Preserve this version; create a new freeze ID for changed methods, data or configuration",
+  "benchmarks": {
+    "duretrieval": {
+      "population": {"official_split": "dev", "queries": 2000, "corpus_documents": 100001},
+      "upstream_method_family": "Full-corpus embedding retrieval, optionally compared with lexical retrieval",
+      "primary_metric": "ndcg_cut_10",
+      "data_lock": "sources.json#duretrieval",
+      "local_anchor": {
+        "method": "Exact full-corpus cosine retrieval with the current production embedding provider",
+        "embedding_model": "BAAI/bge-small-zh-v1.5",
+        "embedding_export_repo": "Qdrant/bge-small-zh-v1.5",
+        "embedding_export_revision": "46fbe35fd4374a00fee7de77dfddaeb6dd6a2c59",
+        "provider": "local",
+        "device": "cuda",
+        "dimensions": 512,
+        "reranking": false,
+        "hybrid_search": false,
+        "ann_index": false,
+        "top_k": 100,
+        "encoding_batch_size": 64,
+        "input_policy": "Original documents; no extra character truncation or re-chunking; provider token limit applies",
+        "full_population_result": null,
+        "status": "Only the existing three-query smoke has been executed"
+      },
+      "reference_note": "The upstream legacy bge-small-zh table row is not bge-small-zh-v1.5; no matching v1.5 per-task published score has been verified here"
+    },
+    "longmemeval": {
+      "data_lock": "sources.json#longmemeval-s",
+      "population": {"setting": "S", "questions": 500, "original_language": "English"},
+      "primary_metric": "Overall QA accuracy",
+      "upstream_repository_revision": "9e0b455f4ef0e2ab8f2e582289761153549043fc",
+      "reference_baselines": [
+        {"id": "full-history-direct", "method": "Entire timestamped history in context", "reader": "gpt-4o-2024-08-06", "reading_method": "direct", "history_format": "json", "user_only": false},
+        {"id": "full-history-con", "method": "Entire timestamped history in context with Chain-of-Note", "reader": "gpt-4o-2024-08-06", "reading_method": "con", "history_format": "json", "user_only": false},
+        {"id": "flat-history-retrieval", "method": "Original flat memory retrieval", "retriever_options": ["flat-bm25", "flat-contriever", "flat-stella", "flat-gte"], "granularity_options": ["turn", "session"], "index_expansion": "none", "status": "Upstream baseline family identified; exact dense retriever and budget must be selected before a reproduction run"}
+      ],
+      "reference_judge": "gpt-4o-2024-08-06",
+      "reference_scoring": "Pinned upstream per-question-type prompts and original parser",
+      "reference_recall_note": "Upstream retrieval evaluation excludes the 30 abstention questions; QA evaluation retains them",
+      "local_adapter_differences": ["Current adapter uses retrieved production chunks, not the upstream full-history generation script", "Current adapter uses a strict yes/no judge parser", "The cleaned dataset revision and any changed Reader/judge must be recorded separately"],
+      "local_reader_judge_binding": null,
+      "local_full_population_result": null
+    },
+    "tau": {
+      "repository_revision": "d92229001ad574251e4696545abcae1e74c3edaf",
+      "package_version": "2.0.0",
+      "benchmark": "text-v1",
+      "data_lock": "tau-assets.json",
+      "selected_cell": {"language": "en", "domain": "retail", "tasks": 50},
+      "full_released_matrix": {"languages": 6, "domains": 3, "tasks_per_cell": 50, "calls_per_trial": 900},
+      "reference_method": "Upstream llm_agent, domain policy, tools and simulated user; no added memory, skills or self-refinement",
+      "reference_defaults": {
+        "agent_model": "gpt-4.1-2025-04-14",
+        "agent_temperature": 0,
+        "user_model": "openai/gpt-5.5",
+        "user_model_args": {"reasoning_effort": "low"},
+        "communication_judge": "gpt-5.5",
+        "communication_judge_args": {"reasoning_effort": "low"},
+        "nl_assertion_judge": "gpt-5.4-mini-2026-03-17",
+        "nl_assertion_judge_args": {"reasoning_effort": "low"},
+        "max_steps": 200,
+        "max_errors": 10,
+        "seed": 300,
+        "num_trials": 1
+      },
+      "published_matching_cell_score": null,
+      "comparison_rule": "Do not substitute old tau2/1.x leaderboard results for this 2.0/text-v1 cell",
+      "previous_smoke_differences": ["Only two tasks", "Agent/user models were explicitly overridden", "Wrapper max_steps=100 and max_errors=3 differ from upstream defaults", "Dry-run only; no model output or score"],
+      "local_original_baseline_result": null,
+      "superemployee_tool_adapter": "not_supported"
+    },
+    "harness2": {
+      "paper": "https://arxiv.org/abs/2610.14224v1",
+      "reference_method": "Stock OpenCode/Codex harness plus benchmark reference instructions, no automatic refinement or previous-task memory",
+      "controls": ["Best-of-k without score access", "ReasoningBank", "Harness Scaling", "Meta-Harness"],
+      "initial_report_example": {"benchmark": "JobBench", "test_tasks": 34, "reader": "Gemini 3.5 Flash", "executor": "OpenCode", "independent_streams": 3, "editor_selector": "Claude Opus 4.8", "judge": "Claude Opus 4.8"},
+      "local_status": "Paired comparison utility only; no executor/refinement reproduction or local score"
+    }
+  },
+  "published_results": [
+    {"id": "lme-s-direct", "benchmark": "LongMemEval_S", "method": "Full-history GPT-4o, no Chain-of-Note", "metric": "QA accuracy", "value": 0.606, "provenance": "Published, not locally reproduced", "source": "https://arxiv.org/html/2410.10813v2#S3.F3", "locator": "Figure 3(b), GPT-4o, No Chain-of-Note, S"},
+    {"id": "lme-s-con", "benchmark": "LongMemEval_S", "method": "Full-history GPT-4o with Chain-of-Note", "metric": "QA accuracy", "value": 0.640, "provenance": "Published, not locally reproduced", "source": "https://arxiv.org/html/2410.10813v2#S3.F3", "locator": "Figure 3(b), GPT-4o, With Chain-of-Note, S"},
+    {"id": "lme-oracle-direct", "benchmark": "LongMemEval Oracle", "method": "Evidence-only GPT-4o, no Chain-of-Note", "metric": "QA accuracy", "value": 0.870, "provenance": "Published diagnostic reference, not an S score or locally reproduced", "source": "https://arxiv.org/html/2410.10813v2#S3.F3", "locator": "Figure 3(b), GPT-4o, No Chain-of-Note, Oracle"},
+    {"id": "lme-oracle-con", "benchmark": "LongMemEval Oracle", "method": "Evidence-only GPT-4o with Chain-of-Note", "metric": "QA accuracy", "value": 0.924, "provenance": "Published diagnostic reference, not an S score or locally reproduced", "source": "https://arxiv.org/html/2410.10813v2#S3.F3", "locator": "Figure 3(b), GPT-4o, With Chain-of-Note, Oracle"},
+    {"id": "du-legacy-bge-small", "benchmark": "DuRetrieval", "method": "BAAI/bge-small-zh (legacy, NOT v1.5)", "metric": "nDCG@10", "value": 0.7789, "provenance": "Published legacy table; exact table input revision not reconstructed; not comparable to the current v1.5 smoke", "source": "https://github.com/FlagOpen/FlagEmbedding/blob/897baa67c0ffddbfccf4e6776ff55310d67809d4/research/C_MTEB/README.md", "locator": "2.1 Retrieval, bge-small-zh row, DuRetrieval column"},
+    {"id": "h2-job-base", "benchmark": "JobBench, paper's 34-task test split", "method": "Gemini 3.5 Flash / OpenCode, Base harness", "metric": "Mean weighted rubric score, normalized to 0-1", "value": 0.315, "stddev": 0.011, "streams": 3, "provenance": "Published, not locally reproduced", "source": "https://arxiv.org/html/2610.14224v1#S3.T2", "locator": "Table 2, Gemini 3.5 Flash, OpenCode, Base harness, JobBench"},
+    {"id": "h2-job-refined", "benchmark": "JobBench, paper's 34-task test split", "method": "Gemini 3.5 Flash / OpenCode, Harness2 k=1", "metric": "Mean weighted rubric score, normalized to 0-1", "value": 0.360, "stddev": 0.023, "streams": 3, "provenance": "Published, not locally reproduced", "source": "https://arxiv.org/html/2610.14224v1#S3.T2", "locator": "Table 2, Gemini 3.5 Flash, OpenCode, Harness2, JobBench"}
+  ],
+  "local_embedding_assets": {
+    "repo": "Qdrant/bge-small-zh-v1.5",
+    "revision": "46fbe35fd4374a00fee7de77dfddaeb6dd6a2c59",
+    "files": [
+      {
+        "file": "model_optimized.onnx",
+        "bytes": 94781076,
+        "sha256": "1294ea4b6331115a353d81f96b85e8c8d7fdcc284453d5b2fab5b016230aad38"
+      },
+      {
+        "file": "tokenizer.json",
+        "bytes": 439125,
+        "sha256": "48cea5d44424912a6fd1ea647bf4fe50b55ab8b1e5879c3275f80e339e8fae26"
+      },
+      {
+        "file": "tokenizer_config.json",
+        "bytes": 367,
+        "sha256": "e6f3b96db926a37d4039995fbf5ad17de158dfb8f6343d607e4dbaad18d75f5a"
+      },
+      {
+        "file": "config.json",
+        "bytes": 739,
+        "sha256": "9088751d39abbf86ec3d19ffca92ad62ad19075f7e59712e6c71217fa125d1d3"
+      }
+    ]
+  },
+  "interpretation": "Published results describe upstream experiments. Local improvements require a same-model, same-data, same-budget rerun against a locally measured baseline. A missing value is not zero."
+}

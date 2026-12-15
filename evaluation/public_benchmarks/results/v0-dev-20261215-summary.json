@@ -1,0 +1,197 @@
+{
+  "schema_version": "1.0",
+  "run_id": "v0-component-dev-20261215",
+  "status": "completed",
+  "scope": "Internal Dev subsets of public datasets; not full-set leaderboard or full Chat",
+  "source_freeze": "upstream-baselines-20261214-v1",
+  "data_and_source_verified": true,
+  "retrieval": {
+    "dataset": "DuRetrieval",
+    "official_split": "dev",
+    "internal_partition": "dev",
+    "questions": 1000,
+    "original_questions": 2000,
+    "corpus_documents": 100001,
+    "embedding_model": "BAAI/bge-small-zh-v1.5",
+    "embedding_device": "cuda",
+    "dimensions": 512,
+    "reranker": null,
+    "metrics": {
+      "map_cut_1000": 0.7087986882593543,
+      "ndcg_cut_10": 0.7715429998056605,
+      "recall_10": 0.79404894861078,
+      "recall_100": 0.9322131233980194,
+      "recip_rank": 0.856930954501111
+    },
+    "query_coverage": {
+      "no_positive_in_top100": 23,
+      "all_positive_in_top100": 822,
+      "all_positive_in_top10": 512
+    },
+    "diagnostic_only_perfect_ordering_within_top100": {
+      "map_cut_1000": 0.9322131233980194,
+      "ndcg_cut_10": 0.9481453084375813,
+      "recall_10": 0.9227679918554038,
+      "recall_100": 0.9322131233980194,
+      "recip_rank": 0.977
+    },
+    "global_ideal_recall10_cap": 0.9859500227330229,
+    "same_condition_bm25_or_strong_baseline_available": false
+  },
+  "memory": {
+    "dataset": "LongMemEval_S cleaned",
+    "internal_partition": "dev",
+    "questions": 250,
+    "original_questions": 500,
+    "correct": 144,
+    "accuracy": 0.576,
+    "failed": 0,
+    "unscored": 0,
+    "models": {
+      "reader": "deepseek-flash",
+      "embedding": "BAAI/bge-small-zh-v1.5",
+      "judge": "gpt-5.6-terra"
+    },
+    "categories": {
+      "knowledge-update": {
+        "questions": 36,
+        "correct": 28,
+        "accuracy": 0.7777777777777778,
+        "recall_eligible_non_abstention": 33,
+        "mean_session_recall_non_abstention": 0.8939393939393939,
+        "complete_gold_session_coverage": 27,
+        "wrong_despite_complete_session_coverage": 4
+      },
+      "multi-session": {
+        "questions": 72,
+        "correct": 32,
+        "accuracy": 0.4444444444444444,
+        "recall_eligible_non_abstention": 65,
+        "mean_session_recall_non_abstention": 0.805128205128205,
+        "complete_gold_session_coverage": 41,
+        "wrong_despite_complete_session_coverage": 17
+      },
+      "single-session-assistant": {
+        "questions": 26,
+        "correct": 20,
+        "accuracy": 0.7692307692307693,
+        "recall_eligible_non_abstention": 26,
+        "mean_session_recall_non_abstention": 0.9615384615384616,
+        "complete_gold_session_coverage": 25,
+        "wrong_despite_complete_session_coverage": 5
+      },
+      "single-session-preference": {
+        "questions": 18,
+        "correct": 3,
+        "accuracy": 0.16666666666666666,
+        "recall_eligible_non_abstention": 18,
+        "mean_session_recall_non_abstention": 0.6666666666666666,
+        "complete_gold_session_coverage": 12,
+        "wrong_despite_complete_session_coverage": 9
+      },
+      "single-session-user": {
+        "questions": 33,
+        "correct": 28,
+        "accuracy": 0.8484848484848485,
+        "recall_eligible_non_abstention": 31,
+        "mean_session_recall_non_abstention": 0.9354838709677419,
+        "complete_gold_session_coverage": 29,
+        "wrong_despite_complete_session_coverage": 3
+      },
+      "temporal-reasoning": {
+        "questions": 65,
+        "correct": 33,
+        "accuracy": 0.5076923076923077,
+        "recall_eligible_non_abstention": 62,
+        "mean_session_recall_non_abstention": 0.7779569892473117,
+        "complete_gold_session_coverage": 39,
+        "wrong_despite_complete_session_coverage": 13
+      }
+    },
+    "abstention": {
+      "correct": 14,
+      "questions": 15,
+      "note": "Overlaps the six question categories"
+    },
+    "session_coverage": {
+      "eligible_non_abstention": 235,
+      "mean_recall": 0.8343262411347517,
+      "complete_coverage": 173,
+      "wrong_with_complete_session_coverage": 51,
+      "partial_or_missing_coverage": 62,
+      "wrong_with_incomplete_session_coverage": 54
+    },
+    "coverage_warning": "A hit in a Gold session does not guarantee that the selected chunk contains the answer-bearing utterance. Not a causal attribution or oracle answer score.",
+    "reader_elapsed": {
+      "count": 250,
+      "sum_seconds": 493.5247340457281,
+      "mean_seconds": 1.9740989361829124,
+      "p50_seconds": 1.9258209399995394,
+      "p95_seconds": 2.4270767000038176
+    },
+    "reader_inference": {
+      "count": 250,
+      "sum_seconds": 306.857554404065,
+      "mean_seconds": 1.2274302176162601,
+      "p50_seconds": 1.1838231430738233,
+      "p95_seconds": 1.6706693226995408
+    },
+    "history_indexing": {
+      "count": 250,
+      "sum_seconds": 159.16369698313065,
+      "mean_seconds": 0.6366547879325226,
+      "p50_seconds": 0.6268149495008402,
+      "p95_seconds": 0.6845978380821179
+    },
+    "query_and_search": {
+      "count": 250,
+      "sum_seconds": 6.207478233729489,
+      "mean_seconds": 0.024829912934917958,
+      "p50_seconds": 0.023501316492911428,
+      "p95_seconds": 0.03179084834991954
+    },
+    "judge_elapsed": {
+      "count": 250,
+      "sum_seconds": 506.969666120247,
+      "mean_seconds": 2.027878664480988,
+      "p50_seconds": 1.8244536670390517,
+      "p95_seconds": 3.0680228989920564
+    },
+    "usage": {
+      "reader": {
+        "prompt_tokens": 755433,
+        "completion_tokens": 15461,
+        "total_tokens": 770894
+      },
+      "judge": {
+        "prompt_tokens": 52200,
+        "completion_tokens": 1757,
+        "total_tokens": 53957
+      }
+    },
+    "context_chars": {
+      "mean": 7880.932,
+      "max": 8301
+    },
+    "same_condition_memory_reference_available": false,
+    "judge_calibrated": false
+  },
+  "interpretation": {
+    "retrieval": "Most labeled evidence enters Top-100; ranking has measurable Gold-only diagnostic headroom. Superiority to a simple baseline is not established.",
+    "memory": "Baseline has weaknesses in preference, cross-session and temporal tasks. Chinese encoder / English data and Reader refusal policy are confounders; cannot attribute the score solely to memory.",
+    "headroom": "Oracle ordering is a diagnostic reference, not a deployable score or expected improvement."
+  },
+  "limitations": [
+    "No same-condition BM25/strong memory QA baseline yet",
+    "Judge calibration has not been completed",
+    "Reader and judge usage exclude preflight and unrecorded internal HTTP retry costs",
+    "The Chinese embedding model is used on original English memory data"
+  ],
+  "artifact_sha256": {
+    "experiment.json": "dc17359ff36c3af9b4788a39a01ea1caf0aacb2bd6b310f5755bff5dcf06f815",
+    "duretrieval/plan.json": "5f41abf6867b8dfb085378db5cc9fd033c123c97707d25c99014268b38cf7155",
+    "duretrieval/retrieval/results.json": "2e0853d54833cd5b9afb181ec5c0636efe249930d8914b5b9577d799ddba8e68",
+    "longmemeval-s/plan.json": "d6403cff439190c76e713c76541ad08cd6b5e878203a8d01988d4b6672fc965d",
+    "longmemeval-s/results.json": "d86f71e8f1d9b55be5005d622f765cab5d362c959dff18260e4a3b8e62594be6"
+  }
+}

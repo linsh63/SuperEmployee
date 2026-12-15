@@ -4,6 +4,7 @@ from contextlib import asynccontextmanager
 import asyncio
 import logging
 from pathlib import Path, PurePosixPath
+import os
 import sqlite3
 from time import perf_counter
 from typing import Annotated, Literal, Optional
@@ -193,16 +194,24 @@ class DeliveryInput(BaseModel):
     recipient_id: str = Field(min_length=1, max_length=256)
 
 
-def create_app(data_dir: Path, *, rate_limit=60, qa_model=None, embedder=None, knowledge_clock=None, feishu_setup=None):
+def create_app(data_dir: Path, *, rate_limit=60, qa_model=None, embedder=None, knowledge_clock=None, feishu_setup=None,
+               project_memory=None):
     from harness.ingestion.service import MixedIngestion
     from harness.qa.providers import AnswerOutputError, ChatModel, RunFailure, configured_model, configured_embedder
     from harness.qa.service import AnswerService
     from .feishu_minutes import FeishuMeetingImport
 
     store = BackendStore(Path(data_dir))
+    from harness.memory.config import configured_memory
+    memory = project_memory if project_memory is not None else configured_memory(store)
+    memory_reads=os.environ.get('HARNESS_PROJECT_MEMORY_READ_ENABLED','0')=='1'
+    if memory_reads and memory is None:
+        raise ValueError('Project-memory reads require an enabled project-memory service')
     qa = AnswerService(store, qa_model if qa_model is not None else configured_model(),
                        embedder if embedder is not None else configured_embedder(Path(data_dir) / "models"),
                        knowledge_clock=knowledge_clock)
+    if memory_reads:
+        qa.project_memory = memory
     changes = ChangeService(store, qa, knowledge_clock=knowledge_clock)
     regressions = RegressionService(changes)
     tasks = TaskService(changes)
@@ -245,6 +254,8 @@ def create_app(data_dir: Path, *, rate_limit=60, qa_model=None, embedder=None, k
                 task.cancel()
             if feishu_tasks:
                 await asyncio.gather(*feishu_tasks, return_exceptions=True)
+            if memory is not None and project_memory is None:
+                memory.close()
             if qa_model is None and isinstance(qa.model, ChatModel):
                 qa.model.close()
             for component in (qa.retriever.reranker, qa.retriever.embedder if embedder is None else None):
@@ -255,6 +266,7 @@ def create_app(data_dir: Path, *, rate_limit=60, qa_model=None, embedder=None, k
     app = FastAPI(title="Team Knowledge Harness", lifespan=lifespan)
     app.state.store = store
     app.state.qa = qa
+    app.state.project_memory = memory
     app.state.inbox = inbox
     app.state.mixed = mixed
     app.state.matters = matters
@@ -598,6 +610,9 @@ def create_app(data_dir: Path, *, rate_limit=60, qa_model=None, embedder=None, k
     api.include_router(team_routes(teams, current_user))
     api.include_router(space_routes(Space(store), current_user))
     api.include_router(chat_routes(Chat(store, qa), current_user))
+    if memory is not None:
+        from harness.memory.api import memory_routes
+        api.include_router(memory_routes(memory, current_user))
     app.include_router(api)
     app.mount("/workbench", StaticFiles(directory=Path(__file__).resolve().parent / "workbench", html=True),
               name="workbench")

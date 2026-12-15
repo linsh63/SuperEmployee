@@ -1,0 +1,259 @@
+{
+  "protocol": "memory-dev-v2-preselected-not-started",
+  "dataset_sha256": "d6f21ea9d60a0d56f34a05b609c79c88a451d2ae03597821ea3d5a9678c3a442",
+  "selection": "Six non-abstention strata of four plus four abstentions; preserve all prior eight; fixed digest seed, no score-based sampling",
+  "cases": [
+    {
+      "id": "e61a7584",
+      "type": "knowledge-update",
+      "abstention": false,
+      "input_sha256": "f6cf5cfa4f48b0c319cd1cd9caacec60b8d1b8b65cd9555ad5f9a6163bdf6a9a",
+      "sessions": 50,
+      "history_text_chars": 494722
+    },
+    {
+      "id": "2698e78f",
+      "type": "knowledge-update",
+      "abstention": false,
+      "input_sha256": "902bbc49d7c73b4a7919e0d8e54026dec8fd7bed63aac456ef7b7e6e58f1dd75",
+      "sessions": 48,
+      "history_text_chars": 486878
+    },
+    {
+      "id": "dfde3500",
+      "type": "knowledge-update",
+      "abstention": false,
+      "input_sha256": "348816a6013773cfc91a685832627f76336cc3280cd8b1b5c6b30d8598726713",
+      "sessions": 47,
+      "history_text_chars": 497751
+    },
+    {
+      "id": "7401057b",
+      "type": "knowledge-update",
+      "abstention": false,
+      "input_sha256": "56a38140887e7ecf19cff18ca0227ba1a9190e66a800de64ce4dbc8a5d662abd",
+      "sessions": 47,
+      "history_text_chars": 467720
+    },
+    {
+      "id": "60bf93ed",
+      "type": "multi-session",
+      "abstention": false,
+      "input_sha256": "b3b1738070c7edba0487bc3a212c3a2d21d0fe37a2aa9f28e8b8e08133990c57",
+      "sessions": 51,
+      "history_text_chars": 493762
+    },
+    {
+      "id": "80ec1f4f",
+      "type": "multi-session",
+      "abstention": false,
+      "input_sha256": "22909a48d41414b84cdd8e2c04dce2b4a734286411c82b3d61d0f976901f8e0f",
+      "sessions": 46,
+      "history_text_chars": 492971
+    },
+    {
+      "id": "09ba9854",
+      "type": "multi-session",
+      "abstention": false,
+      "input_sha256": "3421a5bcfe64cc34ef1f3e774fc1c94e608944c63c9754afdab54c65b55697f8",
+      "sessions": 44,
+      "history_text_chars": 485188
+    },
+    {
+      "id": "d23cf73b",
+      "type": "multi-session",
+      "abstention": false,
+      "input_sha256": "fa798419afedabe03194879a21d4bdc9167aa7493de13d7784ab63ad300bd924",
+      "sessions": 51,
+      "history_text_chars": 487202
+    },
+    {
+      "id": "8464fc84",
+      "type": "single-session-assistant",
+      "abstention": false,
+      "input_sha256": "dfa974e377241187103c6dbeb71ce2491c5a032b72d321ed1c7a24ded50129ad",
+      "sessions": 45,
+      "history_text_chars": 486267
+    },
+    {
+      "id": "ceb54acb",
+      "type": "single-session-assistant",
+      "abstention": false,
+      "input_sha256": "f6eee79ac4db616b6cecad260cf13c63a18616a7bd8f115986fd894304ef977c",
+      "sessions": 50,
+      "history_text_chars": 484992
+    },
+    {
+      "id": "3e321797",
+      "type": "single-session-assistant",
+      "abstention": false,
+      "input_sha256": "9523cfa16752839ae83a9917edf88a7ab63ad018aa60729fb440db094da79880",
+      "sessions": 50,
+      "history_text_chars": 499363
+    },
+    {
+      "id": "6ae235be",
+      "type": "single-session-assistant",
+      "abstention": false,
+      "input_sha256": "fbd48b029cd273c84f37e55b2efe1b70fe7696f4e023140f4f34625301d53bdb",
+      "sessions": 48,
+      "history_text_chars": 497731
+    },
+    {
+      "id": "07b6f563",
+      "type": "single-session-preference",
+      "abstention": false,
+      "input_sha256": "917b321a447a357d4a84ca940263e21c10ed3972a9906a3520935ed43a7c9cf3",
+      "sessions": 52,
+      "history_text_chars": 496682
+    },
+    {
+      "id": "09d032c9",
+      "type": "single-session-preference",
+      "abstention": false,
+      "input_sha256": "e0a44ce018b6db2c957d5598aefeb3dc7886a657ae63626c95ac65e94d2020d6",
+      "sessions": 43,
+      "history_text_chars": 481276
+    },
+    {
+      "id": "75f70248",
+      "type": "single-session-preference",
+      "abstention": false,
+      "input_sha256": "3bd92a8ae922f66222dcde5033e60a45c568af27ac221bea0216beea3be650b6",
+      "sessions": 42,
+      "history_text_chars": 505307
+    },
+    {
+      "id": "75832dbd",
+      "type": "single-session-preference",
+      "abstention": false,
+      "input_sha256": "925ee6286bd05e906e63bb02feea9796f39b362fca1a96d1021f68932d7d56b7",
+      "sessions": 48,
+      "history_text_chars": 481814
+    },
+    {
+      "id": "dccbc061",
+      "type": "single-session-user",
+      "abstention": false,
+      "input_sha256": "aed81c78f8a815e5128c6f222ed64f43b07535fed7516e9eb93453c8beb14ac1",
+      "sessions": 49,
+      "history_text_chars": 478309
+    },
+    {
+      "id": "a06e4cfe",
+      "type": "single-session-user",
+      "abstention": false,
+      "input_sha256": "e53b5b8f960fa687e39fa0c2369edf534ccee2493a6e3dd43f990802c9061549",
+      "sessions": 53,
+      "history_text_chars": 500046
+    },
+    {
+      "id": "60d45044",
+      "type": "single-session-user",
+      "abstention": false,
+      "input_sha256": "bc68578cf3e70abf0873023da0713fc8166d70438dd9cf754e95dd099d67a40e",
+      "sessions": 51,
+      "history_text_chars": 486847
+    },
+    {
+      "id": "d52b4f67",
+      "type": "single-session-user",
+      "abstention": false,
+      "input_sha256": "cb094ffada770eb84926c202acebc91707cb78484cb48fdeecced6fd1c402a8d",
+      "sessions": 52,
+      "history_text_chars": 493562
+    },
+    {
+      "id": "gpt4_f49edff3",
+      "type": "temporal-reasoning",
+      "abstention": false,
+      "input_sha256": "ae4539f2e5fb60f8ad6b96c3878950672c123fb3dae1323e5042d08bf6616161",
+      "sessions": 47,
+      "history_text_chars": 486133
+    },
+    {
+      "id": "gpt4_468eb063",
+      "type": "temporal-reasoning",
+      "abstention": false,
+      "input_sha256": "9ca141d097eaf1feeafd42fa242cdf5299b2b5c271aa602659603a6de616dd61",
+      "sessions": 44,
+      "history_text_chars": 475165
+    },
+    {
+      "id": "gpt4_1e4a8aeb",
+      "type": "temporal-reasoning",
+      "abstention": false,
+      "input_sha256": "e70ceba0f27b47e2c592037d2eb5dfde6818604826646f112efa8c6f5fb6a5b0",
+      "sessions": 48,
+      "history_text_chars": 496764
+    },
+    {
+      "id": "gpt4_cd90e484",
+      "type": "temporal-reasoning",
+      "abstention": false,
+      "input_sha256": "c16d53543a864ff248369008587f5455bd0fa029b1c6617b0a29c15d30c8f665",
+      "sessions": 52,
+      "history_text_chars": 490429
+    },
+    {
+      "id": "2133c1b5_abs",
+      "type": "knowledge-update",
+      "abstention": true,
+      "input_sha256": "28edc255f5d9a7fa73f718e67d16bd48dd67cf3dab4897ae9c7d9eb0b40c6765",
+      "sessions": 50,
+      "history_text_chars": 478362
+    },
+    {
+      "id": "982b5123_abs",
+      "type": "temporal-reasoning",
+      "abstention": true,
+      "input_sha256": "423256ad6b8eb3242efd25c5652a87cc3c83ec55ceceb85a6de969f2e77d1fb6",
+      "sessions": 44,
+      "history_text_chars": 497868
+    },
+    {
+      "id": "2311e44b_abs",
+      "type": "multi-session",
+      "abstention": true,
+      "input_sha256": "7cd794407de13efcaa92d67ad7455ada6bc972515e983da267145a25d0d5e059",
+      "sessions": 49,
+      "history_text_chars": 496256
+    },
+    {
+      "id": "6456829e_abs",
+      "type": "multi-session",
+      "abstention": true,
+      "input_sha256": "8bb73d57b87fe4cd82b4b08658c05f0f99578c79290bc27643bc8d7321ffd1ec",
+      "sessions": 53,
+      "history_text_chars": 478415
+    }
+  ],
+  "questions": 28,
+  "new_questions": 20,
+  "history_policy": "Complete original histories/timestamps, no rewriting; label/reference fields excluded by runtime_view",
+  "reader": "deepseek-flash",
+  "judge": "gpt-5.6-terra",
+  "reader_prompt_sha256": "14995dde468637943b7cc7949470f0a792115f2d656327c912f3887e5213d1c0",
+  "context_budget": {
+    "candidates": 48,
+    "top_k": 16,
+    "max_text_chars": 24000
+  },
+  "native_observations": false,
+  "native_reflect": false,
+  "repeat_policy": "If executed: three predetermined repeats per original question; repeats measure stability/cost, not extra independent questions",
+  "cache_policy": "Same history, isolated task bank; reuse only verified same-content/weights native records. Cache original-history index in both repeated-query cost comparisons, not answers.",
+  "previous_successful_retention_known_tokens": 8103014,
+  "rough_additional_retention_tokens_from_char_ratio": 20268750,
+  "estimate_note": "Planning estimate only from the first eight; not a quote, billing total, budget or permission to spend",
+  "retention_token_cap_including_thoughts": null,
+  "execution_ready": false,
+  "gates": [
+    "Resolve project scoring/state review",
+    "Choose explicit incremental and cumulative budgets before new native ingestion",
+    "Freeze executable source, weights, cache behavior and repeat order"
+  ],
+  "quality_denominator": "28 original Dev questions per arm; paired per-question results; repeats and categories reported separately",
+  "holdout_run": false,
+  "calls_made_by_planner": 0
+}

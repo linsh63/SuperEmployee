@@ -18,6 +18,7 @@ from .space_schema import ACTIVATION_TRIGGER
 from .team_schema import INACTIVE_MESSAGE_PROJECTS_VIEW, MEETING_ARCHIVES_VIEW, SCHEMA as TEAM_SCHEMA
 from .group_archives import register_archives
 from .meeting_schema import SCHEMA as MEETING_SCHEMA
+from harness.memory.schema import SCHEMA as MEMORY_SCHEMA
 
 
 OUTBOX_TABLE = """
@@ -238,7 +239,7 @@ class Database:
         with closing(sqlite3.connect(self.path, timeout=5)) as connection:
             connection.execute("PRAGMA journal_mode = WAL")
             connection.executescript(SCHEMA + MIXED_INGESTION_SCHEMA + MATTER_SCHEMA + FEISHU_SCHEMA + TEAM_SCHEMA
-                                     + SPACE_SCHEMA + CHAT_SCHEMA + MEETING_SCHEMA)
+                                     + SPACE_SCHEMA + CHAT_SCHEMA + MEETING_SCHEMA + MEMORY_SCHEMA)
             with connection:
                 connection.execute("BEGIN IMMEDIATE")
                 self._ensure_outbox(connection)

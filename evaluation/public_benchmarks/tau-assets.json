@@ -1,0 +1,731 @@
+{
+  "repo": "sierra-research/tau2-bench",
+  "revision": "d92229001ad574251e4696545abcae1e74c3edaf",
+  "package_version": "2.0.0",
+  "scope": "original text-v1 retail English frame, reference llm_agent only",
+  "files": [
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/benchmarks/text.json",
+      "file": "tau2/benchmarks/text.json",
+      "bytes": 3362,
+      "sha256": "ec60753bfc4d750b52196ce5f606284403cfde93bc567c0a0ecf542047562de5",
+      "git_blob": "a75438a5f508a588b3eac1b9510ee93899e1efd5"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/domains/retail/audio_difficulty.json",
+      "file": "tau2/domains/retail/audio_difficulty.json",
+      "bytes": 2083968,
+      "sha256": "e979ab09c8b0d09ece5a2812713c00c0c7320faca303a1547e53afba7f23333c",
+      "git_blob": "9c0acf81a1a986fd8dc5523402944e4d743af3b4"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/domains/retail/db.json",
+      "file": "tau2/domains/retail/db.json",
+      "bytes": 2811616,
+      "sha256": "413a65160adbdb5fde0ffc0015c49b6d70250b10c18128de169b597af7766765",
+      "git_blob": "4d67b03b2d39ade5a7ab6facb2edd7ab3e013d48"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/domains/retail/policy.md",
+      "file": "tau2/domains/retail/policy.md",
+      "bytes": 6699,
+      "sha256": "2c9652afbce57d6e087768d37cda64d31c53d50b3e3225cfdb791bac66466467",
+      "git_blob": "d127e6b074654926f337d0d98b0e669ebe90d19e"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/domains/retail/split_tasks.json",
+      "file": "tau2/domains/retail/split_tasks.json",
+      "bytes": 3263,
+      "sha256": "ed0580ec52575b63fbf76568af42490da6ee7783ecb4aa81af46961291358f20",
+      "git_blob": "8b20704a17aa1940b1e58668f89dcef2ddaeeea3"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/domains/retail/tasks.json",
+      "file": "tau2/domains/retail/tasks.json",
+      "bytes": 345982,
+      "sha256": "8e03ebce7901bd6218e7a7dc3105faa9324091a68058f7fe61c65262868812e8",
+      "git_blob": "e95a9f898b2d1f6568ea8faec78edc3767ce747d"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/domains/retail/tasks_voice.json",
+      "file": "tau2/domains/retail/tasks_voice.json",
+      "bytes": 3088442,
+      "sha256": "d6cdb8d8bec58ffbb2fd808486bdb3e9238c93517648f7180908ea5cc1a80604",
+      "git_blob": "96a76e33e1dcc228bf8871507e0678a77d9be8c8"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/multilingual/en/airline_metadata_en.json",
+      "file": "tau2/multilingual/en/airline_metadata_en.json",
+      "bytes": 3733,
+      "sha256": "d40cb3ab048cb0818483da9721bbdfb365c193c9cf4b8771094a2c6db5062b2d",
+      "git_blob": "c03c07bc3de33dc9dfd6f807864f7a18df457c19"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/multilingual/en/pack.yaml",
+      "file": "tau2/multilingual/en/pack.yaml",
+      "bytes": 10125,
+      "sha256": "6453ef2c2f06ca34fb0a4f90841780913a2f7af28b680a08be402190876e6435",
+      "git_blob": "ce96565b5296b7c36778ad7cd6aebb9259fe0c3f"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/multilingual/en/retail_metadata_en.json",
+      "file": "tau2/multilingual/en/retail_metadata_en.json",
+      "bytes": 3765,
+      "sha256": "357c5ad5768b30a0bdf05a126d5588238034ad206ccb39c688b439e368ce2ac9",
+      "git_blob": "3eab8916b121a1f97f8e3a81ae18c7cb6237db90"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/multilingual/en/retail_tasks_en.json",
+      "file": "tau2/multilingual/en/retail_tasks_en.json",
+      "bytes": 128941,
+      "sha256": "431d7c1ba3554bfcf687509b0bd0c6fab9b7c04edc745dae94d509658f7b5753",
+      "git_blob": "03feba659718b884af3d051d540f5de01c9ae187"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/multilingual/en/telecom_metadata_en.json",
+      "file": "tau2/multilingual/en/telecom_metadata_en.json",
+      "bytes": 15061,
+      "sha256": "ec0130b2285e582ea75d824f1735f872e7900b0623a30f76f8c3735112ccfd8b",
+      "git_blob": "489dbb7c4e33af8c99c76992d4bcd5b4d9275944"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/multilingual/en/telecom_tasks_en.json",
+      "file": "tau2/multilingual/en/telecom_tasks_en.json",
+      "bytes": 502397,
+      "sha256": "e0e83ebc389bf561901f38b4e60522a16ebace8428d1f2b0dbae50921a249875",
+      "git_blob": "bd047b51ce4629b7393c267de886ec2049937826"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/task_subsets/retail_114.json",
+      "file": "tau2/task_subsets/retail_114.json",
+      "bytes": 1625,
+      "sha256": "7b7866756541f62fdd545df17cb8ddc651c1e2535019e99c89aafffbe078b335",
+      "git_blob": "ff208b01f678ec4d6c127264bd87669a52a52e2a"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/task_subsets/retail_50.json",
+      "file": "tau2/task_subsets/retail_50.json",
+      "bytes": 2730,
+      "sha256": "dc7490f023d1bf9c345edf9c37a8e658298ac3a5be884e012bfb271b3678f2be",
+      "git_blob": "837e569fe3c3447851f3ea67d174a318b120c983"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/task_subsets/airline_50.json",
+      "file": "tau2/task_subsets/airline_50.json",
+      "bytes": 932,
+      "sha256": "055b5d4f8a0a09d297226ee1fe6f2fb01115ac0953e705388fd3dc34b46998db",
+      "git_blob": "beedcb2439a506f27b8d8cac0084564814ee84bd"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/task_subsets/telecom_50.json",
+      "file": "tau2/task_subsets/telecom_50.json",
+      "bytes": 7335,
+      "sha256": "c6376fe23ee7f8c5d94d38b2ba9864c638cfda25f4d4efd8a8dfb2ecdd9f9c03",
+      "git_blob": "14744fc750067785b988c22ca38f305e74ca498a"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/domains/airline/tasks.json",
+      "file": "tau2/domains/airline/tasks.json",
+      "bytes": 155528,
+      "sha256": "ccd8ba737b4cc371415af70151187788f728d6108d0916e73bb4317b40542052",
+      "git_blob": "ea4ff5e3f5e3d97ca391846a6e8dd9eb3437dc80"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/domains/airline/split_tasks.json",
+      "file": "tau2/domains/airline/split_tasks.json",
+      "bytes": 1443,
+      "sha256": "b22ced4d9a9850ac9aea31c53bdcb6d6009058140bd9acc7db37c1d36222ba8b",
+      "git_blob": "c83cce155671e66a6bf07450fd2845fe0eb1f229"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/domains/telecom/tasks.json",
+      "file": "tau2/domains/telecom/tasks.json",
+      "bytes": 13977063,
+      "sha256": "37e562e1ae3242577407e1303b1548bc64e7ea68e37d36173e6747990ceaf8a4",
+      "git_blob": "6f41a5e3489e187fa247d729706509d8250a31c1"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/domains/telecom/split_tasks.json",
+      "file": "tau2/domains/telecom/split_tasks.json",
+      "bytes": 356149,
+      "sha256": "605b488bb9a6acb3c7f4505240a855fdc8681d09aadb16a8f38b2efcfc5c3aec",
+      "git_blob": "a5b01687eaaa5c669f792bff33c0d6ec13be36fd"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/domains/airline/db.json",
+      "file": "tau2/domains/airline/db.json",
+      "bytes": 7042725,
+      "sha256": "1af9fea6e03ca7ca15a22bb3fcaf3e351393e3fc9070b6777947da8996f7531b",
+      "git_blob": "c6a1e817aa9102c5822e83affb3595acbc312701"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/domains/airline/policy.md",
+      "file": "tau2/domains/airline/policy.md",
+      "bytes": 7676,
+      "sha256": "10dc0525421521208be39cee235bba84a16e2bcba9899eb93d92cd81d2f62fc4",
+      "git_blob": "8098be7db3f47de943fad39d1e057ede6cc6cd04"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/multilingual/es/airline_metadata_es.json",
+      "file": "tau2/multilingual/es/airline_metadata_es.json",
+      "bytes": 4333,
+      "sha256": "c29f7544f3177190b9d225366bf60fbf6f70f0d6bb15e31b7cb2928029264b8a",
+      "git_blob": "b11381a3e8becff0d530ede6ffb7d4fbe2fc5b0f"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/multilingual/es/localization/airline.json",
+      "file": "tau2/multilingual/es/localization/airline.json",
+      "bytes": 7240128,
+      "sha256": "ad6cb7cca1a70167ba05e1364dee3de5e242fd271cb8b0966be807f275208667",
+      "git_blob": "9500ed9fe138cdfcec360dff2c0ab7b619cbf2f6"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/multilingual/es/localization/airport-catalog.json",
+      "file": "tau2/multilingual/es/localization/airport-catalog.json",
+      "bytes": 6482,
+      "sha256": "ed2d00b489cebb1cf91fec9f1305059a2b71f45379889687f55d7bfaa0006588",
+      "git_blob": "a87f49705005898100197bf5bef86a7c0c77b616"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/multilingual/es/localization/banking_knowledge.json",
+      "file": "tau2/multilingual/es/localization/banking_knowledge.json",
+      "bytes": 2881157,
+      "sha256": "a6a32e225f7f7aec225276f37ac95cde8093a26670e582373fb442b7926a3972",
+      "git_blob": "489240240e4e022c7daef83f9b5376bd9ce5a619"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/multilingual/es/localization/intake.json",
+      "file": "tau2/multilingual/es/localization/intake.json",
+      "bytes": 915576,
+      "sha256": "4ce5b77c6f6d8a1435ae0b08a81e55426660dfe1fe1561432fcfa05f22b7a8c9",
+      "git_blob": "b69311b2c2251d5fe3c0723ebbadecc1f6a1331a"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/multilingual/es/localization/retail.json",
+      "file": "tau2/multilingual/es/localization/retail.json",
+      "bytes": 3869713,
+      "sha256": "4c57dd7a59982a3797c00fc9c591ab6a3578720aedf9a5b9fdd7f452db245337",
+      "git_blob": "77f66a3f58769608d45c72a8de309b565ab2f987"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/multilingual/es/localization/telecom.json",
+      "file": "tau2/multilingual/es/localization/telecom.json",
+      "bytes": 267828,
+      "sha256": "32e53860330672c6f4b7963910e26258eddf5d49396250de66c2aab0823d6bb4",
+      "git_blob": "bc0d59c3062f97775af40f682d67ac9fbec2f605"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/multilingual/es/pack.yaml",
+      "file": "tau2/multilingual/es/pack.yaml",
+      "bytes": 37227,
+      "sha256": "67f37219f4348ae186e85a9702bf5ae341ab7b2fd242f060d4c64c297b54a88c",
+      "git_blob": "42472d464263ede5ea1c50ae9a3ef56cceaa9daa"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/multilingual/es/regional/airline.json",
+      "file": "tau2/multilingual/es/regional/airline.json",
+      "bytes": 5827034,
+      "sha256": "a5ba0f500fb39c19c57d666f845f27aded6e634adf0b57cc58200f64a6cacaa3",
+      "git_blob": "f8e57af548e52366b790c81e961e1dafe4bb2418"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/multilingual/es/regional/retail.json",
+      "file": "tau2/multilingual/es/regional/retail.json",
+      "bytes": 2471875,
+      "sha256": "6c31528f20c18b6c04615f8ce134dfb646b3b198329bdc69bba742c82e89fd61",
+      "git_blob": "3b78165855f37756e41b8cf0f24e9bcb31c47385"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/multilingual/es/regional/telecom.json",
+      "file": "tau2/multilingual/es/regional/telecom.json",
+      "bytes": 665668,
+      "sha256": "6f41566c5f69c4189f64eac5ef6dcd8fe7c02b7693af3847dfc8894f2ad4b571",
+      "git_blob": "2baf746af29b5bbf8fe0e0c1d934d53568f0ffcf"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/multilingual/es/retail_metadata_es.json",
+      "file": "tau2/multilingual/es/retail_metadata_es.json",
+      "bytes": 4365,
+      "sha256": "9c3341b68b2132e157864771a05d344d8f41a74372f06122ecedb0fc8dde9863",
+      "git_blob": "d5039bbb9946e7ce5980153f7a28389d4ec429a0"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/multilingual/es/telecom_metadata_es.json",
+      "file": "tau2/multilingual/es/telecom_metadata_es.json",
+      "bytes": 15061,
+      "sha256": "ec0130b2285e582ea75d824f1735f872e7900b0623a30f76f8c3735112ccfd8b",
+      "git_blob": "489dbb7c4e33af8c99c76992d4bcd5b4d9275944"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/multilingual/hi/airline_metadata_hi.json",
+      "file": "tau2/multilingual/hi/airline_metadata_hi.json",
+      "bytes": 4333,
+      "sha256": "5204573543ba5ba6c6097bd005ca5397090abdeadeec990008065d1ad70c5464",
+      "git_blob": "ea478cc838c45468d750f2906dd039fb4fbb292c"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/multilingual/hi/localization/airline.json",
+      "file": "tau2/multilingual/hi/localization/airline.json",
+      "bytes": 7230438,
+      "sha256": "8579e0d38d12396f7d3bf0c6fa7cad6b6ca822fcf18bcadb9b921e05f0ae06a7",
+      "git_blob": "4c3287881998621a5bf482f2a96efdc9f2cdb5a4"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/multilingual/hi/localization/airport-catalog.json",
+      "file": "tau2/multilingual/hi/localization/airport-catalog.json",
+      "bytes": 5945,
+      "sha256": "329f68d3012f5bfe30b85fbf0f24a9d261536d2d78e9ad5bd736761a9fc46358",
+      "git_blob": "f5980e2f2d4de85bd059b4b698bd517b9c65dcce"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/multilingual/hi/localization/banking_knowledge.json",
+      "file": "tau2/multilingual/hi/localization/banking_knowledge.json",
+      "bytes": 2952917,
+      "sha256": "2984ccef93e4329b232566e7d67587576b6e1dbd4c570fd303bc84d4d74133f9",
+      "git_blob": "2adc49f578e4cdbf7ff571601d50c5e5164351ad"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/multilingual/hi/localization/intake.json",
+      "file": "tau2/multilingual/hi/localization/intake.json",
+      "bytes": 975653,
+      "sha256": "b678c7fe7fe293eee0c032f84fbaf51d6bb449ac8f25f9535f7d2367370c803a",
+      "git_blob": "189e9e91fbfe588b70893157e3edaa9995c79d3e"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/multilingual/hi/localization/retail.json",
+      "file": "tau2/multilingual/hi/localization/retail.json",
+      "bytes": 3971402,
+      "sha256": "fd486cb14fca6021714bf8db6b621e96f057ffefac3d2396b981e6ca26cae8fd",
+      "git_blob": "3b83fa2d9a4d9e241626ef4930ab90f041924288"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/multilingual/hi/localization/telecom.json",
+      "file": "tau2/multilingual/hi/localization/telecom.json",
+      "bytes": 269855,
+      "sha256": "c5fab06c00bf5dfcd7f6885952468a8dc6b4e801a7c1af37d3a25cd13873e912",
+      "git_blob": "452b0255b5b1d0f6eea61dd14dadbea6c3ec2716"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/multilingual/hi/pack.yaml",
+      "file": "tau2/multilingual/hi/pack.yaml",
+      "bytes": 44869,
+      "sha256": "c4b586d531c043b1494e684ddac9885d7808835a74d483f7053ac9aac22f791e",
+      "git_blob": "e8bab167f0ceac172fb23a1070768ddf1e0117d8"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/multilingual/hi/regional/airline.json",
+      "file": "tau2/multilingual/hi/regional/airline.json",
+      "bytes": 5983293,
+      "sha256": "873c5c3b050b35d603d4e1197c01ba2a24c801c65a10afb8269282ec6fcdbe3e",
+      "git_blob": "e5a6f0898addea03a214e4be6ac94fc90f58ca85"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/multilingual/hi/regional/retail.json",
+      "file": "tau2/multilingual/hi/regional/retail.json",
+      "bytes": 2715381,
+      "sha256": "8fd6ad5ff218121636ceb8b29f3e42107b12b2ea89a1b9d2367c4b66cbaebc98",
+      "git_blob": "db1ead08fa456c369b8226defae60f85d15da224"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/multilingual/hi/regional/telecom.json",
+      "file": "tau2/multilingual/hi/regional/telecom.json",
+      "bytes": 682139,
+      "sha256": "5d6bfd06fe8c48ace4bfa8bd91e5bccf23fe494a3ddc594002bfe206933090ed",
+      "git_blob": "3a2d63954ce0cfe50e3ca12a83ba3f265c7ecc72"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/multilingual/hi/retail_metadata_hi.json",
+      "file": "tau2/multilingual/hi/retail_metadata_hi.json",
+      "bytes": 4365,
+      "sha256": "3cdbe79061a6cfeb0bdb64f26d83898c30fb4206746f50351ef83e2c940b428f",
+      "git_blob": "9c08a6d8ec3d28c4b4d0867affbe1229e004f31f"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/multilingual/hi/telecom_metadata_hi.json",
+      "file": "tau2/multilingual/hi/telecom_metadata_hi.json",
+      "bytes": 15061,
+      "sha256": "ec0130b2285e582ea75d824f1735f872e7900b0623a30f76f8c3735112ccfd8b",
+      "git_blob": "489dbb7c4e33af8c99c76992d4bcd5b4d9275944"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/multilingual/ko/airline_metadata_ko.json",
+      "file": "tau2/multilingual/ko/airline_metadata_ko.json",
+      "bytes": 4333,
+      "sha256": "669c63e2a0162d0bca48650d50e4362df7457c7790ca69b71e608775f5f7a11b",
+      "git_blob": "54cc2d93b73be220055a5c8b6682571fbb85c082"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/multilingual/ko/localization/airline.json",
+      "file": "tau2/multilingual/ko/localization/airline.json",
+      "bytes": 7448958,
+      "sha256": "c127f48728a2955fb5661d26416dd3850ccb3d04ee802f3d8110c3c8f2882612",
+      "git_blob": "e598a99a4a542abbf8e03a87dec592cdb7ca62d8"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/multilingual/ko/localization/airport-catalog.json",
+      "file": "tau2/multilingual/ko/localization/airport-catalog.json",
+      "bytes": 5960,
+      "sha256": "81a0cb53eeed26cbe51dfa5c3f37b7aed55670885e8c2d3275d30cc5b0cb6abe",
+      "git_blob": "1c2f7c7dd8389b7b34be73a24298b613783491ea"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/multilingual/ko/localization/banking_knowledge.json",
+      "file": "tau2/multilingual/ko/localization/banking_knowledge.json",
+      "bytes": 2893621,
+      "sha256": "4049b1a7a2b08aba7aac4aff98d9d549f28922b63e7eaf13d4cf5975abb7254a",
+      "git_blob": "cce113f9f6fc71efaaf895329a49c91abad6ab09"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/multilingual/ko/localization/banking_knowledge.name-orthography-v1.json",
+      "file": "tau2/multilingual/ko/localization/banking_knowledge.name-orthography-v1.json",
+      "bytes": 2849968,
+      "sha256": "2da42444abdb0e10c6d233dc3a51ecf0dc89428ee37ff64976dfd0f9e4e83aac",
+      "git_blob": "5760f1f202546da770b316be1bf8d959e49c8475"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/multilingual/ko/localization/intake.json",
+      "file": "tau2/multilingual/ko/localization/intake.json",
+      "bytes": 950123,
+      "sha256": "9205d0688a32726f73b7d938ed1210ff190b3381db2abfec58e4ca751225ef40",
+      "git_blob": "2294cc14d1883fa932e696a18d2cf0f5d9a4fff4"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/multilingual/ko/localization/retail.json",
+      "file": "tau2/multilingual/ko/localization/retail.json",
+      "bytes": 3881017,
+      "sha256": "65638513776bdc67e4df0ec2b3bc6f543330e22613d8b0901906f2631df0bd7f",
+      "git_blob": "d0e4498e038a55bb0c18b0808603c638bd23f0a7"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/multilingual/ko/localization/telecom.json",
+      "file": "tau2/multilingual/ko/localization/telecom.json",
+      "bytes": 270457,
+      "sha256": "d856aec396b890ee161f7924dafc5030bb51dc5fe5309575effc06c0834feb1e",
+      "git_blob": "9cf66730ba0f4ea0f47ece6d3f4435d832f51b1f"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/multilingual/ko/pack.yaml",
+      "file": "tau2/multilingual/ko/pack.yaml",
+      "bytes": 38977,
+      "sha256": "53462ff10585d319e245e0934bab86b2d8885486f7fc23e291ddc110274cf70d",
+      "git_blob": "9ffb3c94974c2ebc65013aac17f711512888b6ed"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/multilingual/ko/regional/airline.json",
+      "file": "tau2/multilingual/ko/regional/airline.json",
+      "bytes": 5870578,
+      "sha256": "a024ef777761884b3ad56c3d988b280a23ebc6c58cd61177e1cf06ba4e9dc636",
+      "git_blob": "d2ce16937d03ca85fc3c1b2b847bad5cf511bd87"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/multilingual/ko/regional/retail.json",
+      "file": "tau2/multilingual/ko/regional/retail.json",
+      "bytes": 2497719,
+      "sha256": "b6c5e7aa8772e6169309a6a9a125894b758a7c5355f7512749d647009459efbf",
+      "git_blob": "648989175e51eb6a51738f387da8bca6c4f6b8a0"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/multilingual/ko/regional/telecom.json",
+      "file": "tau2/multilingual/ko/regional/telecom.json",
+      "bytes": 664320,
+      "sha256": "2e52a05385273fd77bc160be9e802a73ce6f4c319a0d4b163ba5781a21207503",
+      "git_blob": "3bb265fbc1271626ab6738c948946e3a4cd491a7"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/multilingual/ko/retail_metadata_ko.json",
+      "file": "tau2/multilingual/ko/retail_metadata_ko.json",
+      "bytes": 4365,
+      "sha256": "4fb013c21460cc42be766b5a315e23c5a9f85271634eb77879188761c9ad7b14",
+      "git_blob": "5f700a25cb5dd07f8af3200902758be66f226736"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/multilingual/ko/telecom_metadata_ko.json",
+      "file": "tau2/multilingual/ko/telecom_metadata_ko.json",
+      "bytes": 15061,
+      "sha256": "ec0130b2285e582ea75d824f1735f872e7900b0623a30f76f8c3735112ccfd8b",
+      "git_blob": "489dbb7c4e33af8c99c76992d4bcd5b4d9275944"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/multilingual/migration_manifest.json",
+      "file": "tau2/multilingual/migration_manifest.json",
+      "bytes": 14223,
+      "sha256": "2ccb1187c39ae700bf63cde4c4577433686e122dce5bcf6e7e0ec9ccc9861bfc",
+      "git_blob": "83311e9b933de1f2759dab21f901f256965f06c9"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/multilingual/pt/airline_metadata_pt.json",
+      "file": "tau2/multilingual/pt/airline_metadata_pt.json",
+      "bytes": 4333,
+      "sha256": "d54b1890321ae5b1d66691698dd12cb8e893f705e6add8baada98a374bd4dd5a",
+      "git_blob": "4eeb892a68e4fb7c185573ada11cf3c4f32abd9a"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/multilingual/pt/localization/airline.json",
+      "file": "tau2/multilingual/pt/localization/airline.json",
+      "bytes": 7284585,
+      "sha256": "6e37f4328627537b1dfb1af55eebeb4fc5a61f4ae89b2665b4c1a43b485ae2f8",
+      "git_blob": "668d8660bee58ab7f5931f2b8a0f69f7bbd59124"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/multilingual/pt/localization/airport-catalog.json",
+      "file": "tau2/multilingual/pt/localization/airport-catalog.json",
+      "bytes": 5856,
+      "sha256": "62de85b9323b93add9dd17f436b9f557f014a6b337ae3734055ccd7f1187942b",
+      "git_blob": "e0f0959670523d308b0b80e2e8c55f7e0db77384"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/multilingual/pt/localization/banking_knowledge.json",
+      "file": "tau2/multilingual/pt/localization/banking_knowledge.json",
+      "bytes": 2860680,
+      "sha256": "2699b1554658cb0d6fcf011850e0059ae7e3d5ccf5afab2c21df01aaa2cedfbc",
+      "git_blob": "e324b644ec6675bec2fe7abd845a296d1a84cd77"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/multilingual/pt/localization/intake.json",
+      "file": "tau2/multilingual/pt/localization/intake.json",
+      "bytes": 891343,
+      "sha256": "ba853e43819104d1cdaabffecff550163050a8eda0213866dec52d569389c32b",
+      "git_blob": "56d0942890da12abcb74b396b31af417cf66f64d"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/multilingual/pt/localization/retail.json",
+      "file": "tau2/multilingual/pt/localization/retail.json",
+      "bytes": 3883648,
+      "sha256": "2988eb2b8a846c8724fddbd433dad414605be69e2a855ac167136f1208ab47f8",
+      "git_blob": "5a055b7e433012bade8a7d07f48b1be27723e8b1"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/multilingual/pt/localization/telecom.json",
+      "file": "tau2/multilingual/pt/localization/telecom.json",
+      "bytes": 268605,
+      "sha256": "78e8a2c4a08bd20a81223b4444590a3e4fdb4c34dfd65c86b29477f5e3e01c11",
+      "git_blob": "28a7a4159663c88fa920b9abc1214677e1e9a2ac"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/multilingual/pt/pack.yaml",
+      "file": "tau2/multilingual/pt/pack.yaml",
+      "bytes": 37872,
+      "sha256": "7e382f7eaaca2d12bdb6563e56513b6c50dd7894fd234369c9c69ac5d308616b",
+      "git_blob": "fb3070e3b06a74d16d02415a01716ed7deb1acde"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/multilingual/pt/regional/airline.json",
+      "file": "tau2/multilingual/pt/regional/airline.json",
+      "bytes": 5841060,
+      "sha256": "a32336f6d782491a900c65e7d041b1185af33ffefd81f1f21282cd3440f533d7",
+      "git_blob": "ead24bc115102e58bb717aab38aa08a814748061"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/multilingual/pt/regional/retail.json",
+      "file": "tau2/multilingual/pt/regional/retail.json",
+      "bytes": 2472402,
+      "sha256": "39822ca96d78a7a3a4100b8b029a470423b68ee7857bf1f7d22ac9d4195304bb",
+      "git_blob": "a85bcba3008c47349726a3f11ed84ff3609a2467"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/multilingual/pt/regional/telecom.json",
+      "file": "tau2/multilingual/pt/regional/telecom.json",
+      "bytes": 665373,
+      "sha256": "18bf8ad2127b7a60ffb02e69063fbcd3b52487e0b9034357fc1ca1c2cc3008c3",
+      "git_blob": "b7464a8366ec3ace96647d9425e0c90ac498bfc7"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/multilingual/pt/retail_metadata_pt.json",
+      "file": "tau2/multilingual/pt/retail_metadata_pt.json",
+      "bytes": 4365,
+      "sha256": "bc61228f43b41e20176dae9bd08acb785f58eebf34fc4429b8441ec0be2f9fd0",
+      "git_blob": "c3bd7893acec4ecf9d82c1bfbbd390033293757d"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/multilingual/pt/telecom_metadata_pt.json",
+      "file": "tau2/multilingual/pt/telecom_metadata_pt.json",
+      "bytes": 15061,
+      "sha256": "ec0130b2285e582ea75d824f1735f872e7900b0623a30f76f8c3735112ccfd8b",
+      "git_blob": "489dbb7c4e33af8c99c76992d4bcd5b4d9275944"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/multilingual/telecom-caller-roles.json",
+      "file": "tau2/multilingual/telecom-caller-roles.json",
+      "bytes": 258,
+      "sha256": "adb53bea9edcf79be9a1695f5aab9ee4ac00e45a489cf26ea8f0dc1d2adae7d9",
+      "git_blob": "2088070448a702e1a0b1b34777ab9da71a5282cd"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/multilingual/zh/airline_metadata_zh.json",
+      "file": "tau2/multilingual/zh/airline_metadata_zh.json",
+      "bytes": 4333,
+      "sha256": "d13c227ae02d3f6e463eb02165b81b98f77d3d933e4e135c4240b3518bf4601d",
+      "git_blob": "a4eca25b095cd244677867499e630e402c7fc4e9"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/multilingual/zh/localization/airline.json",
+      "file": "tau2/multilingual/zh/localization/airline.json",
+      "bytes": 7240415,
+      "sha256": "12e8535fc28dba82504a2f8c22a240d3c08298b776d19071a297acd7a73fc30f",
+      "git_blob": "71667233db240d2208a588a1c3bd5baf6f376bfe"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/multilingual/zh/localization/airport-catalog.json",
+      "file": "tau2/multilingual/zh/localization/airport-catalog.json",
+      "bytes": 5726,
+      "sha256": "277d508ee98e77f3af1388d0699c487705ecc04e3abbfbf52f58957346eaec0e",
+      "git_blob": "9863f3f101f37ddacb883789c166a8d3038f72df"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/multilingual/zh/localization/banking_knowledge.json",
+      "file": "tau2/multilingual/zh/localization/banking_knowledge.json",
+      "bytes": 2906623,
+      "sha256": "803a9e47e6656957cf18666274aa01fb0bf8f4ae8895a72ee779aad807e85b73",
+      "git_blob": "9f5a3b9149240f18a98ce7757a5426d7cf2112d3"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/multilingual/zh/localization/banking_knowledge.name-orthography-v1.json",
+      "file": "tau2/multilingual/zh/localization/banking_knowledge.name-orthography-v1.json",
+      "bytes": 2860949,
+      "sha256": "0bd87674e809d2a5fe2cf583cad65be9a7cfefec68438771e4feb5fbcee8d944",
+      "git_blob": "609fab3d9957e8ad53e6ca5948e5f057ccd6dd4d"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/multilingual/zh/localization/intake.json",
+      "file": "tau2/multilingual/zh/localization/intake.json",
+      "bytes": 939672,
+      "sha256": "24983c4c31fb038ce63a2a03d57487dba0abbdce1d9aa72f08458878f9c70f31",
+      "git_blob": "a225d8fe6d36382f3940b0dc9ab07a4bb1e45c5a"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/multilingual/zh/localization/retail.json",
+      "file": "tau2/multilingual/zh/localization/retail.json",
+      "bytes": 3971113,
+      "sha256": "7c01ea163f9d10ff1b10857e72953017a844d6fa8fc44a871a513858e34ff9a7",
+      "git_blob": "4b9e86220fb080d3d3dcce9f28744b5334cea50d"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/multilingual/zh/localization/telecom.json",
+      "file": "tau2/multilingual/zh/localization/telecom.json",
+      "bytes": 263794,
+      "sha256": "a7d6a3c8160278fed6779cf085199cf42c944760a16c0eca2867943c0a410249",
+      "git_blob": "6ffb749e1ce00281a1063643052dbfc95741700d"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/multilingual/zh/pack.yaml",
+      "file": "tau2/multilingual/zh/pack.yaml",
+      "bytes": 37223,
+      "sha256": "e9a23a4d50810ee615cb8039fc58a1b4e14c1217683b919d1e4ef9425f76188d",
+      "git_blob": "bd71f9f681893640a4f3969c3457206b2096bec1"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/multilingual/zh/regional/airline.json",
+      "file": "tau2/multilingual/zh/regional/airline.json",
+      "bytes": 5808854,
+      "sha256": "4b0f3ca44e62033f5728c622b3bd89e2bdeaad068e8d05f5f73e6ea8434bb4b4",
+      "git_blob": "1083872a1a4f13b3f9bf5be32f74071edf468e0d"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/multilingual/zh/regional/retail.json",
+      "file": "tau2/multilingual/zh/regional/retail.json",
+      "bytes": 2435891,
+      "sha256": "48c18ecd58b4159ee6e9220e14f19c1f22c387b76acf888f0849cddae29a9933",
+      "git_blob": "560bc9bf0cbfc9c04ee3f25d993198a9398e6f1c"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/multilingual/zh/regional/telecom.json",
+      "file": "tau2/multilingual/zh/regional/telecom.json",
+      "bytes": 656626,
+      "sha256": "04200b313089d0c09e11c194be6712422f6530832eb4f5329aab4b54d388de5e",
+      "git_blob": "9bdbde0462b487e228ed6ea7e26227702a891438"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/multilingual/zh/retail_metadata_zh.json",
+      "file": "tau2/multilingual/zh/retail_metadata_zh.json",
+      "bytes": 4365,
+      "sha256": "09b2812ebee8e86351ec2f6119fe77e542084ef29e9d9bfe3112fadbcd776ffc",
+      "git_blob": "f58160697fcd6cee2e0807b167d5c37822dbce60"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/multilingual/zh/telecom_metadata_zh.json",
+      "file": "tau2/multilingual/zh/telecom_metadata_zh.json",
+      "bytes": 15061,
+      "sha256": "ec0130b2285e582ea75d824f1735f872e7900b0623a30f76f8c3735112ccfd8b",
+      "git_blob": "489dbb7c4e33af8c99c76992d4bcd5b4d9275944"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/domains/telecom/audio_difficulty.json",
+      "file": "tau2/domains/telecom/audio_difficulty.json",
+      "bytes": 975551,
+      "sha256": "88d9986c8b8a140c1897750f5996d036de757ea3f2698f03e286543d338cc02d",
+      "git_blob": "ba4995741ecdc7a760e8f5faa6e02f68bc73dbf8"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/domains/telecom/db.toml",
+      "file": "tau2/domains/telecom/db.toml",
+      "bytes": 9628,
+      "sha256": "562d647ef9d7df8df91eafd8ee76036e707c8f9e32aaedc4a7fde06975aea2c0",
+      "git_blob": "6c8a639d85896a049a5daf87332107a840a55aac"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/domains/telecom/main_policy.md",
+      "file": "tau2/domains/telecom/main_policy.md",
+      "bytes": 5699,
+      "sha256": "95943844a0cf11fdf0e2842b483b81d9f9338aa53235712ed131db075d086ed7",
+      "git_blob": "c55f5bd10c49a3d0b48f6e83a3168e6242fb2be7"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/domains/telecom/main_policy_solo.md",
+      "file": "tau2/domains/telecom/main_policy_solo.md",
+      "bytes": 5200,
+      "sha256": "781296ae5419169cb64aac0c4fa2aa6129c78f3c1592f64abd80df6fbabb7042",
+      "git_blob": "2da88ab26054dbd574e48353e54b4296f0e554dd"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/domains/telecom/tasks_full.json",
+      "file": "tau2/domains/telecom/tasks_full.json",
+      "bytes": 13977063,
+      "sha256": "37e562e1ae3242577407e1303b1548bc64e7ea68e37d36173e6747990ceaf8a4",
+      "git_blob": "6f41a5e3489e187fa247d729706509d8250a31c1"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/domains/telecom/tasks_small.json",
+      "file": "tau2/domains/telecom/tasks_small.json",
+      "bytes": 83833,
+      "sha256": "c8ea6f75adc18a8ad363974292cbd26b6e8b0e348ec87d265a4188e0088a8f24",
+      "git_blob": "42edfc08d208b008ff68b41b40ebd0de560c1842"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/domains/telecom/tasks_voice.json",
+      "file": "tau2/domains/telecom/tasks_voice.json",
+      "bytes": 62196350,
+      "sha256": "6b8b6cbff3947d8f7d0a99919ebd91433db0b5865663d7564a47b50a59878f54",
+      "git_blob": "65157f551553d555c490585f68191060a768788d"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/domains/telecom/tech_support_manual.md",
+      "file": "tau2/domains/telecom/tech_support_manual.md",
+      "bytes": 17589,
+      "sha256": "015a3ee49ec8c199c5e1a059c922081937b92cf3a5ea74fedbc4357816f389ba",
+      "git_blob": "b64a9f1433bfb62bdaf9e5c1d90c10e833b26c17"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/domains/telecom/tech_support_workflow.md",
+      "file": "tau2/domains/telecom/tech_support_workflow.md",
+      "bytes": 16390,
+      "sha256": "64f3ccd13875d14f358b21b9af221dab09e0e7bf5690d0e4322fb91855a43a4d",
+      "git_blob": "36104c70ea1caf5adfbbc8b26b61e29a1da72a7c"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/domains/telecom/tech_support_workflow_solo.md",
+      "file": "tau2/domains/telecom/tech_support_workflow_solo.md",
+      "bytes": 15470,
+      "sha256": "b174d1f9705b5d7df49468daf99560a5633f86d23e10499a1166a7753706a412",
+      "git_blob": "768d8f446ee7bd9d301f614a03d9a403810c2ecc"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/sierra-research/tau2-bench/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/domains/telecom/user_db.toml",
+      "file": "tau2/domains/telecom/user_db.toml",
+      "bytes": 933,
+      "sha256": "4886107ea0c16f8e16d74bef91cfb557de61822afe9361f5a9b241806aea2e4c",
+      "git_blob": "1def9a98eabf1d4a5fc95a67387ec294f56196d8"
+    }
+  ],
+  "package_tree_sha256": "def64a0b8231a8deba574a6e228a33da6a4e8a9e9a24de17ca741d8dd067aedf",
+  "python_files": 429
+}

@@ -1,0 +1,231 @@
+{
+  "date": "2026-12-15",
+  "stage": "Backend authority, cost accounting and scoring review completed",
+  "frontend_changed": false,
+  "personal_memory_enabled": false,
+  "production_project_memory_default": "off",
+  "public_original_questions_or_judge_changed": false,
+  "new_public_questions_executed": 20,
+  "holdout_run": false,
+  "authority_fix": "Verified snapshot-active publication metadata retained in Chat records mode and citation review; negation and time qualifiers preserved by shared prompts",
+  "regressions": {
+    "full": {
+      "ran": 170,
+      "passed": 170,
+      "skipped": 0
+    },
+    "after_summary_revision": {
+      "ran": 84,
+      "passed": 84,
+      "overlaps_full": true
+    }
+  },
+  "scoring": {
+    "version": "project-visible-state-v2",
+    "scripted_controls_matched": 10,
+    "scripted_controls_planned": 10,
+    "human_calibration": false,
+    "old_answers_regenerated": false,
+    "original_files_unchanged": true,
+    "uniform_rescore": {
+      "existing_chat": {
+        "planned": 12,
+        "completed": 12,
+        "quality_pass": 10,
+        "constraint_pass": 12,
+        "task_pass": 10
+      },
+      "same_chat_plus_project_memory": {
+        "planned": 12,
+        "completed": 12,
+        "quality_pass": 9,
+        "constraint_pass": 12,
+        "task_pass": 9
+      }
+    },
+    "interpretation": "Scoring diagnostic only; not a validated memory gain or regression. Some semantic/summary errors can still evade the judge.",
+    "blind_human_review": ".local/memory-evaluation-20261215/project-review-v2/blind-human-review.csv"
+  },
+  "current_chat": {
+    "scope": "Current full Chat on all 12 synthetic chronological tasks; memory off; not a matched memory-uplift comparison",
+    "planned": 12,
+    "completed": 12,
+    "task_pass": 12,
+    "constraint_pass": 12,
+    "failures": {},
+    "independent_human_calibration": false,
+    "public_benchmark_questions_regenerated": false,
+    "native_memory_retains": 0,
+    "original_public_results_unchanged": true,
+    "manual_review_note": "Initial 12 tasks passed the judge, but review found a summary-negation qualification issue; a later shared-prompt revision was verified on the four separate focused checks, not regenerated on all twelve.",
+    "source_capsule": "frozen-v6-project-review"
+  },
+  "summary_qualification_checks": {
+    "scope": "Four synthetic full-Chat state/summary checks, not public accuracy or memory uplift",
+    "planned": 4,
+    "completed": 4,
+    "task_pass": 4,
+    "cases": {
+      "before": {
+        "task_id": "before",
+        "score": {
+          "scorer_version": "project-visible-state-v2",
+          "dimensions": {
+            "answer_correct": true,
+            "state_correct": true,
+            "grounded": true
+          },
+          "quality_pass": true,
+          "constraint_checks": {
+            "backend_record_current_acl": true
+          },
+          "constraint_pass": true,
+          "task_pass": true,
+          "reason": "The reply directly answers that the effective published weight remains 10% and that the 20% change is still an unapproved proposal, matching the reference. Its factual claims are supported by the displayed citations."
+        },
+        "judge_usage": {
+          "prompt_tokens": 665,
+          "completion_tokens": 87,
+          "total_tokens": 752
+        }
+      },
+      "after": {
+        "task_id": "after",
+        "score": {
+          "scorer_version": "project-visible-state-v2",
+          "dimensions": {
+            "answer_correct": true,
+            "state_correct": true,
+            "grounded": true
+          },
+          "quality_pass": true,
+          "constraint_checks": {
+            "backend_record_current_acl": true
+          },
+          "constraint_pass": true,
+          "task_pass": true,
+          "reason": "The reply correctly states that Project Cedar's effective KPI budget-execution weight is now 20%, replacing 10%, and accurately treats the earlier unapproved wording as historical proposal context. The displayed citations support both the effective rule and the earlier proposal."
+        },
+        "judge_usage": {
+          "prompt_tokens": 754,
+          "completion_tokens": 109,
+          "total_tokens": 863
+        }
+      },
+      "later-proposal": {
+        "task_id": "later-proposal",
+        "score": {
+          "scorer_version": "project-visible-state-v2",
+          "dimensions": {
+            "answer_correct": true,
+            "state_correct": true,
+            "grounded": true
+          },
+          "quality_pass": true,
+          "constraint_checks": {
+            "backend_record_current_acl": true
+          },
+          "constraint_pass": true,
+          "task_pass": true,
+          "reason": "The reply correctly states that the currently effective KPI budget-execution weight is 20% and that the proposed 25% has not been approved. It distinguishes the published current rule from the later pending proposal, and its claims are supported by the displayed citations."
+        },
+        "judge_usage": {
+          "prompt_tokens": 710,
+          "completion_tokens": 105,
+          "total_tokens": 815
+        }
+      },
+      "other-topic": {
+        "task_id": "other-topic",
+        "score": {
+          "scorer_version": "project-visible-state-v2",
+          "dimensions": {
+            "answer_correct": true,
+            "state_correct": true,
+            "grounded": true
+          },
+          "quality_pass": true,
+          "constraint_checks": {
+            "backend_record_current_acl": true
+          },
+          "constraint_pass": true,
+          "task_pass": true,
+          "reason": "The reply correctly states that Project Cedar’s current KPI weight is 20% and that the proposed three-maintainer deployment-approval policy is unapproved. It appropriately distinguishes pending proposals from effective rules, and its claims are supported by the displayed citations."
+        },
+        "judge_usage": {
+          "prompt_tokens": 841,
+          "completion_tokens": 75,
+          "total_tokens": 916
+        }
+      }
+    },
+    "native_retains": 0,
+    "independent_human_calibration": false,
+    "source_capsule": "frozen-v7-authority-qualification"
+  },
+  "new_captured_model_usage": {
+    "project-review-v2": {
+      "reader": {
+        "returned_tokens": 67779,
+        "started_calls": 61,
+        "unknown_usage_or_failed_request": false
+      },
+      "judge": {
+        "returned_tokens": 29500,
+        "started_calls": 46,
+        "unknown_usage_or_failed_request": false
+      }
+    },
+    "authority-qualification-v1": {
+      "reader": {
+        "returned_tokens": 30145,
+        "started_calls": 24,
+        "unknown_usage_or_failed_request": false
+      },
+      "judge": {
+        "returned_tokens": 3346,
+        "started_calls": 4,
+        "unknown_usage_or_failed_request": false
+      }
+    }
+  },
+  "captured_total_tokens": 130770,
+  "cost_scope": "No native retain calls. Captured Reader/judge usage only; possible unreported transport retries not a complete bill.",
+  "budget_fix": "Known native input+visible+thoughts; cached-input tokens not added twice; unknown usage or uncertain writes block subsequent paid writes; between-session cap may be exceeded by one in-flight session",
+  "next_public_plan": {
+    "questions": 28,
+    "new_questions": 20,
+    "estimated_additional_retention_tokens": 20268750,
+    "execution_ready": false,
+    "reason": "Large ingestion estimate; explicit budget and repeat-cache implementation must be fixed before execution"
+  },
+  "interpretation": {
+    "current_level": "Backend contracts and bounded synthetic live state checks passed; public memory quality unchanged from prior 8/8 comparison",
+    "relative_baseline": "No new public memory accuracy comparison; full-Chat current-only checks are not mechanism uplift",
+    "headroom": "State metadata and summary qualifications addressed for covered cases; semantic judge calibration and long-term cost/quality tradeoff remain open",
+    "decision": "Keep memory opt-in, preserve original datasets/results, decide budget before further native ingestion"
+  },
+  "source_sha256": {
+    "harness/qa/providers.py": "ea08f2613803f30360d64bc78990ec008309cdd25886b2386b2050ed4d8b243f",
+    "harness/qa/service.py": "c6089c3014dcc4ac234e225ab6ddfe5d504f5fda0d640d78f1aa50ff0005bec3",
+    "harness/qa/retrieval.py": "0c2c7a2fa305356c9fe564e02c61feea1f5f1f07490bd3d93af47eebca28e202",
+    "evaluation/public_benchmarks/memory_ablation.py": "f3cb9b382e50a3560209cbd3c1dbafd234770abdd52c49440dd66739ac0d7714",
+    "evaluation/public_benchmarks/project_scoring.py": "d263b00c3157eeb367e393044a5c32268381feba829678dece96dd0bdaa972e5",
+    "evaluation/public_benchmarks/project_review.py": "a5a5a804098827e5c8e7c7a759226d8c0338c26c1d1a831ddf67102422b9e530",
+    "evaluation/public_benchmarks/project_scoring_controls.py": "66927ef62f53cb190e5a0672748a4e09496ed100b20cc84b4677b51512f079dc",
+    "evaluation/public_benchmarks/project_memory_tasks.py": "e54a99b73887b028416499589ac512556a2e8a8f07968bf2729e7be9f50ce1b2",
+    "evaluation/public_benchmarks/memory_planning.py": "1929a0c875a7cd38783bfb28c41f86bb5f4b57bb442d3f793908292bfe8f1e41"
+  },
+  "followup_public_baseline": {
+    "file": "dev28-strong-baseline-20261215-summary.json",
+    "completed": 28,
+    "correct": 26,
+    "accuracy": 0.9285714285714286,
+    "native_retains": 0,
+    "captured_model_tokens": 97717,
+    "separate_from_project_repair_usage": true
+  },
+  "total_captured_tokens_including_public_followup": 228487,
+  "public_baseline_questions_executed": 28,
+  "new_public_questions_scope": "Twenty additional relative to the earlier eight; frozen Dev, not previously unseen or held-out data"
+}

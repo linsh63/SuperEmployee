@@ -1,0 +1,13 @@
+{
+  "repository": "https://github.com/openTrinity/mycontext",
+  "revision": "23c6f609fb1d392f922e19dae7bee174075a2569",
+  "license": "Elastic-2.0",
+  "files": {
+    "packages/distill/src/guards.ts": "3ba8396049c2c213c6346be4f9153d08a7f3809146a3c4639ac55c42bcc706c9",
+    "packages/distill/src/reduce/merger.ts": "2bec36ffb4aa86d67c8fb24a883c9f01ff573fb0346a5029d2f051db581d60bc",
+    "packages/distill/src/map/llm-map.ts": "5c0be98de636408d74a6673f0ece8d01a3f34384aa2c173612ae389da109eadd",
+    "packages/kernel/src/errors.ts": "cd98d30acd22b62ac1f6e6e4566003a89d6841bf254d49791bcfa6a5777feff6"
+  },
+  "changes": "No source changes; Node import resolver maps the kernel alias to the copied original errors.ts",
+  "license_sha256": "ec91a11fbf865ec89ecd0572aebc7dd450f6b4af578280c1080938fe0b378799"
+}

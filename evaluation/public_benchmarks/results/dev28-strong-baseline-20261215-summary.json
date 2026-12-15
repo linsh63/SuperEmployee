@@ -1,0 +1,139 @@
+{
+  "date": "2026-12-15",
+  "planned": 28,
+  "completed": 28,
+  "failed": 0,
+  "missing": 0,
+  "scored": 28,
+  "unscored": 0,
+  "overall_accuracy": 0.9285714285714286,
+  "scored_accuracy": 0.9285714285714286,
+  "success_fraction_of_planned": 0.9285714285714286,
+  "category_macro_accuracy": 0.9305555555555555,
+  "abstention_accuracy": 1.0,
+  "categories": {
+    "knowledge-update": {
+      "planned": 5,
+      "scored": 5,
+      "accuracy": 1.0
+    },
+    "multi-session": {
+      "planned": 6,
+      "scored": 6,
+      "accuracy": 0.8333333333333334
+    },
+    "single-session-assistant": {
+      "planned": 4,
+      "scored": 4,
+      "accuracy": 1.0
+    },
+    "single-session-preference": {
+      "planned": 4,
+      "scored": 4,
+      "accuracy": 0.75
+    },
+    "single-session-user": {
+      "planned": 4,
+      "scored": 4,
+      "accuracy": 1.0
+    },
+    "temporal-reasoning": {
+      "planned": 5,
+      "scored": 5,
+      "accuracy": 1.0
+    }
+  },
+  "status": "completed",
+  "protocol_note": "Pinned upstream prompts; configurable judge; strict yes/no parser differs from upstream substring parsing",
+  "scope": "Preselected 28-question original LongMemEval-S Dev sample, strong raw-history hybrid + shared reranker only",
+  "correct": 26,
+  "native_memory_retains": 0,
+  "memory_comparison": false,
+  "holdout_run": false,
+  "independent_human_calibration": false,
+  "source_questions_rewritten": false,
+  "interpretation": {
+    "current_level": "26/28 under the pinned judge, all completed; strong result on this small selected Dev sample, not an official full-benchmark score",
+    "relative_baseline": "This is the stronger baseline itself; no new memory-arm result. Not comparable by raw percentage with the earlier 250-question dense-only configuration",
+    "headroom": "Both failures found the required sessions and exact annotated answer turns. These annotations do not cover all rubric-required background; one preference rubric needs further source-coverage review. Inspect fine-grained coverage, Reader reasoning and grading before attributing failure or potential benefit to memory.",
+    "decision": "Keep this preselected set; investigate evidence organization/answering on Dev. No automatic ~20M-token native ingestion without a fixed budget and protocol."
+  },
+  "models": {
+    "reader": "deepseek-flash",
+    "judge": "gpt-5.6-terra",
+    "embedding": "BAAI/bge-small-en-v1.5",
+    "reranker": "BAAI/bge-reranker-v2-m3-fp16",
+    "physical_gpu": 6
+  },
+  "input_policy": "Unchanged original question/history/timestamps; task labels/references withheld from Reader; same fixed v0.1 Reader and pinned official judge prompt",
+  "sampling": "Preselected from frozen Dev using IDs/types only, includes prior eight; not a holdout or a new unseen cohort",
+  "usage": {
+    "reader": {
+      "returned_tokens": 90656,
+      "started_calls": 28,
+      "unknown_usage_or_failed_request": false
+    },
+    "judge": {
+      "returned_tokens": 7061,
+      "started_calls": 28,
+      "unknown_usage_or_failed_request": false
+    }
+  },
+  "captured_total_tokens": 97717,
+  "reader_seconds_p50": 1.206383028998971,
+  "source_session_recall": {
+    "answerable_questions": 24,
+    "mean": 1.0,
+    "complete_hits": 24,
+    "note": "Coarse session-level diagnostic; does not prove the selected chunks cover every required fact"
+  },
+  "failed_task_ids": [
+    "75f70248",
+    "09ba9854"
+  ],
+  "previous_eight_repeat": {
+    "planned": 8,
+    "previous_correct": 8,
+    "current_correct": 8,
+    "note": "Repeated Dev observations, not a memory comparison or an independent held-out improvement"
+  },
+  "prior_scripted_control_overlap_ids": [
+    "75f70248",
+    "2311e44b_abs"
+  ],
+  "overlap_note": "Dev has also been used in earlier model/Reader experiments; prior control overlap is disclosed, not removed after scoring. No independent-human calibration claim.",
+  "evidence_root": ".local/memory-evaluation-20261215/dev28-strong-baseline",
+  "post_hoc_failure_turn_diagnostic": {
+    "75f70248": {
+      "type": "single-session-preference",
+      "session_recall": 1.0,
+      "answer_bearing_turns": [
+        {
+          "role": "user",
+          "chars": 99,
+          "exactly_contained_in_a_selected_chunk": true
+        }
+      ],
+      "exact_turn_containment_count": 1,
+      "note": "Post-hoc diagnostic only: uses Gold annotations after predictions. Exact containment is conservative at chunk boundaries, not a new official metric or a runtime signal."
+    },
+    "09ba9854": {
+      "type": "multi-session",
+      "session_recall": 1.0,
+      "answer_bearing_turns": [
+        {
+          "role": "user",
+          "chars": 104,
+          "exactly_contained_in_a_selected_chunk": true
+        },
+        {
+          "role": "user",
+          "chars": 123,
+          "exactly_contained_in_a_selected_chunk": true
+        }
+      ],
+      "exact_turn_containment_count": 2,
+      "note": "Post-hoc diagnostic only: uses Gold annotations after predictions. Exact containment is conservative at chunk boundaries, not a new official metric or a runtime signal."
+    }
+  }
+}

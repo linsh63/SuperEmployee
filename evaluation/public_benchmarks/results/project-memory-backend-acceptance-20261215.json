@@ -1,0 +1,74 @@
+{
+  "date": "2026-12-15",
+  "stage": "project memory backend lifecycle closure",
+  "branch": "feat/team-memory-upgrade",
+  "committed": false,
+  "personal_memory_enabled": false,
+  "frontend_changed": false,
+  "production_default": "disabled; no existing workspace was bulk ingested",
+  "functional_scope": [
+    "version-isolated project source banks",
+    "current source/project/room ACL before and after recall",
+    "normal authenticated API and terminal trials",
+    "separate memory worker",
+    "original-chunk QA grounding",
+    "persistent explicit opt-out and automatic version refresh",
+    "owner retry takeover with actor audit",
+    "request snapshot isolation",
+    "bounded cleanup retry and late-write cleanup rearming",
+    "owned SDK thread/loop with bounded queue and async shutdown",
+    "Recheck current source rights and task cancellation after bank creation, before model retention"
+  ],
+  "regressions": {
+    "related_regression": {
+      "tests": 166,
+      "status": "passed",
+      "log": ".local/memory-upgrade-20261215/project-memory-release-regression.log",
+      "sha256": "9bb6586e4fbf3e449fbf676d81dfb326f41cbc799ab155b02c37958ad1adedd8"
+    },
+    "current_component_acceptance": {
+      "tests": 49,
+      "status": "passed",
+      "log": ".local/memory-upgrade-20261215/project-memory-final-current-contracts.log",
+      "sha256": "30cb7163ef70d4399aca5e33c76b140d57eb98e14fc7b60e6b4c64a626afe283"
+    }
+  },
+  "test_count_note": "Overlapping selections; do not add them. Broad 166-test regression precedes last shared-scope/config/data-dispatch guards. Current 49-test component selection covers the final implementation.",
+  "real_model_pilot": {
+    "source_count": 4,
+    "checks_passed": 14,
+    "checks_planned": 14,
+    "retain_response_total_tokens": 15648,
+    "mode": "synthetic integration smoke, not an accuracy benchmark",
+    "summary": "evaluation/public_benchmarks/results/project-memory-live-pilot-20261215-summary.json",
+    "scope_note": "Earlier incremental code; subsequent hardening has deterministic/real-SDK HTTP regression, not another paid model run."
+  },
+  "quality_uplift_measured": false,
+  "remaining_limits": [
+    "source-level opt-out does not imply a filename-wide/future-ID ban",
+    "max 8 ready banks; full-source relevance scheduling not yet implemented",
+    "no observation/reflect/cross-source aggregation",
+    "no personal-content semantic-redaction accuracy claim",
+    "remote operations surviving a host crash need operation-status reconciliation/periodic cleanup hardening",
+    "real full-Chat improvement versus a strong no-memory baseline not yet measured"
+  ],
+  "current_runtime_file_sha256": {
+    "harness/memory/__init__.py": "cedb3cd1dccaac8b4a08385704442425c4c76371418caac3656e7553a7012507",
+    "harness/memory/__main__.py": "79752918a7b3942416b809769ba2bb82d2fe318d99e9a260c1f64eb96dfabac9",
+    "harness/memory/api.py": "bbb60d65d20036b1ed512743920b1886f0f872803bcef8ed180ca0841bfbf194",
+    "harness/memory/config.py": "3e2eb49a54840afafa93f11ccc3509f9018347120b98f19424f3072cffa67320",
+    "harness/memory/schema.py": "70146dd1817a4a0586b70e371f585562e51ecf061611c6cbc0ad1efc92f18ef3",
+    "harness/memory/service.py": "698de99f29b1a80efb9f8a2cf52e6ace91f1d6b0c6500983e3e9ef2afd182c7b",
+    "harness/memory/transport.py": "ef3eeda357ab1c4c2ec393d8f7a74eb67addc3389523d8511f9f52419418469d",
+    "harness/memory/worker.py": "6cbad1541a51aab5e0b092ad5ebcbb5d230ac101a2f688353922dcd098805133",
+    "harness/backend/api.py": "911bfc667fab6b77bb50143d2b1de22c12ae82b5bc93d4c0acdf986fcb07bac7",
+    "harness/backend/storage.py": "544d55c0b96dcf407ee42ecd7533047bfb450c8a40812fdd1e13db6ac32398f3",
+    "harness/qa/retrieval.py": "ceb4d4a0c50ab7210d7ade0541a834bd6361ddcd29ae5dbf4067b6dbc1c23a9e",
+    "harness/qa/service.py": "8f931ac7a905f1ad6201e0eaf41a0ceefe218883a18d1aec10781c912f3d3aee",
+    "tests/test_project_memory.py": "ee917c546a8348742463f953609e142a3098256840a10932a084a6ca30b81934",
+    "tests/test_project_memory_api.py": "1764a73812b48e3a227176876d963b6b70e76261817b96bbc4c6b8d548b9dda0",
+    "tests/test_project_memory_cli.py": "08a80ba9d94d610d4e05b5f6f9ba065fccad11565ba03e818148c4f3f3522d5d",
+    "tests/test_hindsight_sdk_contract.py": "eff1f41dedd8c4f7312816f3899ee32a3c11a9601e5552be8e044c9969445b37"
+  },
+  "manifest_note": "Current closure snapshot; not asserted as the immutable execution manifest of all historical tests."
+}

@@ -1,0 +1,137 @@
+{
+  "scope": "LongMemEval Dev component QA, not full Chat or Hindsight quality",
+  "reader_policy": {
+    "planned": 250,
+    "reference_correct": 144,
+    "candidate_correct": 151,
+    "accuracy_delta": 0.028,
+    "paired_delta_95ci": [
+      -0.004,
+      0.06
+    ],
+    "improved": 12,
+    "regressed": 5,
+    "unchanged": 233,
+    "interval_note": "Question-level paired bootstrap, 10000 samples, seed 20261215; excludes judge error and dataset shift"
+  },
+  "retrieval": {
+    "planned": 250,
+    "reference_correct": 151,
+    "candidate_correct": 175,
+    "accuracy_delta": 0.096,
+    "paired_delta_95ci": [
+      0.032,
+      0.16
+    ],
+    "improved": 45,
+    "regressed": 21,
+    "unchanged": 184,
+    "interval_note": "Question-level paired bootstrap, 10000 samples, seed 20261215; excludes judge error and dataset shift"
+  },
+  "total_change": {
+    "planned": 250,
+    "reference_correct": 144,
+    "candidate_correct": 175,
+    "accuracy_delta": 0.124,
+    "paired_delta_95ci": [
+      0.06,
+      0.188
+    ],
+    "improved": 49,
+    "regressed": 18,
+    "unchanged": 183,
+    "interval_note": "Question-level paired bootstrap, 10000 samples, seed 20261215; excludes judge error and dataset shift"
+  },
+  "costs": {
+    "v0": {
+      "reader_tokens": 770894,
+      "judge_tokens": 53957,
+      "reader_seconds_p50": 1.1838231430738233,
+      "reader_seconds_p95": 1.6706693226995408,
+      "archived_prediction_attempts": 0,
+      "archived_failed_predictions": 0,
+      "scope": "Captured Reader/judge usage only; preflight and unrecorded provider retries excluded; no price estimate",
+      "latency_note": "Reader-only latency; frozen-context replay excludes history indexing"
+    },
+    "reader_v01": {
+      "reader_tokens": 792861,
+      "judge_tokens": 57105,
+      "reader_seconds_p50": 1.2558001024299301,
+      "reader_seconds_p95": 1.9568832437507802,
+      "archived_prediction_attempts": 1,
+      "archived_failed_predictions": 1,
+      "scope": "Captured Reader/judge usage only; preflight and unrecorded provider retries excluded; no price estimate",
+      "latency_note": "Reader-only latency; frozen-context replay excludes history indexing"
+    },
+    "english_reader_v01": {
+      "reader_tokens": 800682,
+      "judge_tokens": 58882,
+      "reader_seconds_p50": 1.2498109880252741,
+      "reader_seconds_p95": 2.1452580561628554,
+      "archived_prediction_attempts": 1,
+      "archived_failed_predictions": 1,
+      "scope": "Captured Reader/judge usage only; preflight and unrecorded provider retries excluded; no price estimate",
+      "latency_note": "Reader-only latency; frozen-context replay excludes history indexing"
+    }
+  },
+  "caveat": "Same independent judge configuration; human calibration not yet completed. Adaptation gains are not memory gains.",
+  "review_status": "Matched task/model/judge/context checks completed; raw counts and paired differences reviewed; independent human calibration pending",
+  "date": "2026-12-15",
+  "dataset_scope": "Fixed 250-question development subset of pinned public LongMemEval-S cleaned release; custom split, not official 500-question leaderboard",
+  "models": {
+    "reader": "deepseek-flash",
+    "judge": "gpt-5.6-terra"
+  },
+  "accuracy": {
+    "v0": 0.576,
+    "reader_v01": 0.604,
+    "english_reader_v01": 0.7
+  },
+  "categories": {
+    "knowledge-update": {
+      "planned": 36,
+      "v0_accuracy": 0.7777777777777778,
+      "reader_v01_accuracy": 0.8611111111111112,
+      "english_reader_v01_accuracy": 0.8611111111111112
+    },
+    "multi-session": {
+      "planned": 72,
+      "v0_accuracy": 0.4444444444444444,
+      "reader_v01_accuracy": 0.4444444444444444,
+      "english_reader_v01_accuracy": 0.5972222222222222
+    },
+    "single-session-assistant": {
+      "planned": 26,
+      "v0_accuracy": 0.7692307692307693,
+      "reader_v01_accuracy": 0.7692307692307693,
+      "english_reader_v01_accuracy": 0.9230769230769231
+    },
+    "single-session-preference": {
+      "planned": 18,
+      "v0_accuracy": 0.16666666666666666,
+      "reader_v01_accuracy": 0.4444444444444444,
+      "english_reader_v01_accuracy": 0.8333333333333334
+    },
+    "single-session-user": {
+      "planned": 33,
+      "v0_accuracy": 0.8484848484848485,
+      "reader_v01_accuracy": 0.8181818181818182,
+      "english_reader_v01_accuracy": 0.7878787878787878
+    },
+    "temporal-reasoning": {
+      "planned": 65,
+      "v0_accuracy": 0.5076923076923077,
+      "reader_v01_accuracy": 0.5076923076923077,
+      "english_reader_v01_accuracy": 0.5538461538461539
+    }
+  },
+  "abstention": {
+    "count": 15,
+    "v0_accuracy": 0.9333333333333333,
+    "reader_v01_accuracy": 1.0,
+    "english_reader_v01_accuracy": 1.0,
+    "note": "Overlapping subset; not additional questions"
+  },
+  "baseline_decision": "Use English history + shared v0.1 Reader as an experimental no-memory comparison; keep original v0 and production defaults; stronger hybrid retrieval baseline and judge audit still needed before memory conclusions",
+  "memory_attribution": "No Hindsight, people profiles or learned memory were used in these QA comparisons"
+}

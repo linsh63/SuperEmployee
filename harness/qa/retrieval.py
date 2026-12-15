@@ -333,6 +333,7 @@ class SQLiteRetriever:
         placeholders = ", ".join("?" for _ in shortlist)
         rows = connection.execute(f"""
             SELECT c.id, c.source_id, c.ordinal, c.body, s.project_id, s.name, p.version_id,
+                   p.rule_key, p.published_at, p.effective_at,
                    g.origin, g.container_id, origin.kind AS origin_kind,
                    e.kind AS change_kind, e.occurred_at, e.owner_verified,
                    COALESCE(e.occurred_at, cp.occurred_at) AS record_occurred_at,
@@ -380,6 +381,13 @@ class SQLiteRetriever:
                 "project_id": project, "text": row["body"], "locator": locator,
                 "applicable_project_ids": applicability[source], "knowledge_version_id": row["version_id"],
             }
+            if row['version_id'] is not None:
+                # Only the already-authorized, snapshot-active publication join
+                # can supply these fields. Source prose is never a publication.
+                entry['rule_publication'] = {
+                    'rule_key': row['rule_key'], 'published_at': row['published_at'],
+                    'effective_at': row['effective_at'],
+                }
             if row["origin"]:
                 entry.update(origin_container_id=row["container_id"], origin_start=origin["char_start"],
                              origin_kind=row["origin_kind"])
@@ -439,7 +447,7 @@ class SQLiteRetriever:
         return terms, identifiers, query_vector, degraded_reason
 
     def search(self, actor, projects, query, limit=8, *, snapshot=None, channel="knowledge",
-               prepared=None, probe=False, role_ceiling=None):
+               prepared=None, probe=False, role_ceiling=None, source_ids=None):
         pool = max(12, limit * 3) if probe else max(32, limit * 5)
         rerank_pool = limit if probe else max(24, limit * 3)
         terms, identifiers, query_vector, degraded_reason = (
@@ -449,6 +457,12 @@ class SQLiteRetriever:
             roles = self.store._effective_project_roles(connection, actor, role_ceiling=role_ceiling)
             snapshot = snapshot or (self.store.database.revision(connection), time())
             scope, args = _indexed_scope(roles, projects, snapshot, actor["id"], channel)
+            if source_ids is not None:
+                keys = list(dict.fromkeys(source_ids))
+                if len(keys) > 100 or any(not isinstance(key, str) or not key for key in keys):
+                    raise ValueError('Invalid memory source shortlist')
+                scope += ' AND s.id IN (SELECT value FROM json_each(?))'
+                args = [*args, json.dumps(keys)]
             with measure("fts"):
                 lexical_rows, features = self._lexical(connection, scope, args, terms, identifiers, pool)
             lexical = [row["id"] for row in lexical_rows]

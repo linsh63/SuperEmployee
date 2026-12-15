@@ -1,0 +1,44 @@
+{
+  "planned": 250,
+  "reference_correct": 144,
+  "candidate_correct": 151,
+  "accuracy_delta": 0.028,
+  "paired_delta_95ci": [
+    -0.004,
+    0.06
+  ],
+  "improved": 12,
+  "regressed": 5,
+  "unchanged": 233,
+  "interval_note": "Question-level paired bootstrap, 10000 samples, seed 20261215; excludes judge error and dataset shift",
+  "costs": {
+    "reference": {
+      "reader_tokens": 770894,
+      "judge_tokens": 53957,
+      "reader_seconds_p50": 1.1838231430738233,
+      "reader_seconds_p95": 1.6706693226995408,
+      "archived_prediction_attempts": 0,
+      "archived_failed_predictions": 0,
+      "scope": "Captured Reader/judge usage only; preflight and unrecorded provider retries excluded; no price estimate",
+      "latency_note": "Reader-only latency; frozen-context replay excludes history indexing"
+    },
+    "candidate": {
+      "reader_tokens": 792861,
+      "judge_tokens": 57105,
+      "reader_seconds_p50": 1.2558001024299301,
+      "reader_seconds_p95": 1.9568832437507802,
+      "archived_prediction_attempts": 1,
+      "archived_failed_predictions": 1,
+      "scope": "Captured Reader/judge usage only; preflight and unrecorded provider retries excluded; no price estimate",
+      "latency_note": "Reader-only latency; frozen-context replay excludes history indexing"
+    }
+  },
+  "date": "2026-12-15",
+  "scope": "LongMemEval-S Dev component QA; identical recorded contexts, Reader and judge models",
+  "reference_accuracy": 0.576,
+  "candidate_accuracy": 0.604,
+  "attribution": "Shared Reader policy adaptation, not memory gain",
+  "judgement": "Positive point estimate, paired interval crosses zero; stable improvement not established",
+  "human_judge_calibration": "not yet completed",
+  "evidence": ".local/memory-upgrade-20261215/reader-policy-comparison.json"
+}

@@ -1,0 +1,228 @@
+{
+  "date": "2026-12-15",
+  "stage": "Completed and reviewed: no demonstrated memory uplift on this small pilot",
+  "models": {
+    "reader": "deepseek-flash",
+    "judge": "gpt-5.6-terra",
+    "embedding": "BAAI/bge-small-en-v1.5",
+    "embedding_device": "cuda",
+    "reranker": "BAAI/bge-reranker-v2-m3-fp16",
+    "reranker_device": "cuda",
+    "native_embedding": "Same GPU embedder via private compatible transport",
+    "native_retrieval": "Native semantic/lexical/temporal/graph with RRF, then shared external reranker",
+    "observations": false,
+    "reflect": false
+  },
+  "public": {
+    "planned_questions": 8,
+    "baseline": {
+      "planned": 8,
+      "completed": 8,
+      "failed": 0,
+      "correct": 8,
+      "accuracy": 1.0
+    },
+    "native_candidate_completed": 8,
+    "native_candidate_failed": 0,
+    "native_candidate_accuracy": 1.0,
+    "baseline_result_note": "Final paired 8-question custom Dev pilot: both arms 8/8, no measured accuracy gain; not full benchmark.",
+    "next_action": "Keep default off; fix token accounting, calibrate project scoring and resolve authority/state semantics before deciding on a larger run.",
+    "time_policy": {
+      "user_choice": "按原始基准跑",
+      "runtime": "official-history",
+      "input": "All original supplied sessions and timestamps in both arms; no time cropping",
+      "scope": "Public benchmark only; product authorization and temporal guard unchanged"
+    },
+    "repeat": {
+      "capsule": "frozen-v4-original-history",
+      "output": "results-public-original-history",
+      "completed": true,
+      "preflight_contracts_passed": 13,
+      "reused_old_answers": false,
+      "holdout": false,
+      "last_observed_progress": {
+        "process_state": "completed",
+        "expected_history_sessions": 388,
+        "retained_sessions": 388,
+        "failed_retention_sessions": 0,
+        "returned_retention_tokens": 7172441,
+        "arms": {
+          "raw_history_hybrid_common_rerank": {
+            "completed": 8,
+            "failed": 0,
+            "planned": 8
+          },
+          "hindsight_recall_common_rerank": {
+            "completed": 8,
+            "failed": 0,
+            "planned": 8
+          }
+        },
+        "sample_size_note": "8 Dev pilot questions, no holdout",
+        "historical_failed_retention_attempts": 1,
+        "resumed_from_sessions": 275,
+        "newly_retained_since_resume": 113,
+        "cumulative_returned_retention_token_cap": 8000000,
+        "rough_retention_remaining_minutes": [
+          0.0,
+          0.0
+        ],
+        "estimate_note": "Observed per-session mean; loose retention-only estimate, varying history sizes and model load; excludes remaining Reader/judge and shutdown.",
+        "result_status": "completed",
+        "returned_retention_thoughts_tokens": 930573,
+        "known_retention_tokens_including_thoughts": 8103014,
+        "token_accounting_note": "Pinned SDK total_tokens explicitly excludes thoughts. cached_tokens are a subset of input, not an additional token count. Earlier progress/cap used the raw SDK total, so the nominal 8M meter undercounted known thought tokens."
+      },
+      "preflight_judge_controls": {
+        "matched": 16,
+        "planned": 16,
+        "note": "Basic controls only, not independent human calibration"
+      },
+      "cost_status": "Completed: raw SDK total 7,172,441 excludes 930,573 thought tokens; known inclusive total 8,103,014 exceeds nominal 8M by 103,014. Failed request and other incomplete usage unknown.",
+      "resume": {
+        "user_instruction": "继续续跑",
+        "capsule": "frozen-v5-resume",
+        "previous_cumulative_returned_token_cap": 5000000,
+        "new_cumulative_returned_token_cap": 8000000,
+        "completed_sessions_preserved": 275,
+        "baseline_answers_preserved": 8,
+        "memory_answers_preserved": 4,
+        "failed_write_remote_state": "No document and 0 facts; reviewed before retry",
+        "checkpoint_sha256_manifest": ".local/memory-evaluation-20261215/resume/checkpoint-manifest.json",
+        "note": "Failures archived, never deleted from history; successful outputs are not regenerated"
+      },
+      "progress_before_completion": {
+        "process_state": "running",
+        "expected_history_sessions": 388,
+        "retained_sessions": 277,
+        "failed_retention_sessions": 0,
+        "returned_retention_tokens": 5027845,
+        "arms": {
+          "raw_history_hybrid_common_rerank": {
+            "completed": 8,
+            "failed": 0,
+            "planned": 8
+          },
+          "hindsight_recall_common_rerank": {
+            "completed": 4,
+            "failed": 0,
+            "planned": 8
+          }
+        },
+        "sample_size_note": "8 Dev pilot questions, no holdout",
+        "historical_failed_retention_attempts": 1,
+        "resumed_from_sessions": 275,
+        "newly_retained_since_resume": 2,
+        "cumulative_returned_retention_token_cap": 8000000,
+        "rough_retention_remaining_minutes": [
+          24.5,
+          65.3
+        ],
+        "estimate_note": "Observed per-session mean; loose retention-only estimate, varying history sizes and model load; excludes remaining Reader/judge and shutdown.",
+        "result_status": "incomplete"
+      },
+      "next_action_before_completion": "Continuation from audited checkpoints"
+    },
+    "initial_attempt": {
+      "baseline": {
+        "planned": 8,
+        "completed": 8,
+        "failed": 0,
+        "correct": 8,
+        "accuracy": 1.0
+      },
+      "native_candidate_completed": 0,
+      "native_candidate_failed": 8,
+      "native_candidate_accuracy": null,
+      "failure_diagnosis": {
+        "unimplemented_transport_retain_batch": 5,
+        "strict_timestamp_rejected_original_later_sessions": 3
+      },
+      "native_retention_calls_before_dispatch_failures": 0,
+      "baseline_result_note": "Provisional 8-question diagnostic, not full benchmark and not a paired memory comparison",
+      "note": "Historical failed integration attempt, preserved separately from the completed original-history comparison."
+    },
+    "native_candidate_correct": 8,
+    "final_result_file": "memory-effect-pilot-20261215-final.json"
+  },
+  "project": {
+    "questions_per_arm": 12,
+    "completed_answers_total": 24,
+    "programmatic_current_backend_acl_checks_passed": 24,
+    "first_scorer": {
+      "existing_chat": {
+        "planned": 12,
+        "completed": 12,
+        "failed": 0,
+        "correct": 11,
+        "accuracy": 0.9166666666666666
+      },
+      "same_chat_plus_project_memory": {
+        "planned": 12,
+        "completed": 12,
+        "failed": 0,
+        "correct": 11,
+        "accuracy": 0.9166666666666666
+      }
+    },
+    "display_only_rescore": {
+      "existing_chat": {
+        "planned": 12,
+        "completed": 12,
+        "correct": 7,
+        "accuracy": 0.5833333333333334
+      },
+      "same_chat_plus_project_memory": {
+        "planned": 12,
+        "completed": 12,
+        "correct": 10,
+        "accuracy": 0.8333333333333334
+      }
+    },
+    "quality_status": "Unvalidated scoring: visible-only input caused materially different labels and spurious permission/rubric judgements; neither score is a validated uplift claim",
+    "sample_review": {
+      "owner_code_refusal": "Available-records refusal was judged as an unsupported global claim",
+      "ambiguous_scope": "Names of accessible fixture projects were incorrectly treated as leakage because the reference did not enumerate the permitted catalog",
+      "published_rule": "A real answer-state issue appeared: some replies described the old proposal as still unresolved after 20% publication"
+    },
+    "retain_response_total_tokens": 35243,
+    "retain_events": 9,
+    "independent_human_judge_calibration": "pending"
+  },
+  "privacy": {
+    "production_personal_memory": "not enabled",
+    "public_histories": "only isolated benchmark banks",
+    "real_feishu_messages_sent": false
+  },
+  "holdout_run": false,
+  "credentials": "Still only in the dedicated tmux process; never written to files",
+  "evidence": {
+    "first_preflight": "attempt1-results/judge-sanity.json",
+    "current_preflight": "results/judge-sanity.json",
+    "project_raw_answers": "results/project-*",
+    "display_only_rescore": "project-visible-rescore",
+    "source_capsules": [
+      "frozen-attempt1",
+      "frozen-v2",
+      "frozen-v3-project-rescore",
+      "frozen-v4-original-history",
+      "frozen-v5-resume"
+    ]
+  },
+  "no_quality_uplift_claim": true,
+  "final_review": {
+    "public_correct_per_arm": {
+      "baseline": 8,
+      "memory": 8
+    },
+    "planned_per_arm": 8,
+    "retained_sessions": 388,
+    "historical_failed_retention_attempts": 1,
+    "reader_tokens_increase_percent": 13.151481801745145,
+    "project_scoring_validated": false,
+    "next_paid_run_started": false,
+    "temporary_native_services": "stopped",
+    "dedicated_database": "stopped",
+    "credentials_controller": "retained idle"
+  }
+}

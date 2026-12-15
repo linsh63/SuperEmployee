@@ -1,0 +1,104 @@
+{
+  "date": "2026-12-15",
+  "scope": "Synthetic end-to-end lifecycle smoke, not a public benchmark or memory-quality percentage",
+  "passed": 14,
+  "planned": 14,
+  "checks": [
+    {
+      "name": "retain-ready-0",
+      "passed": true
+    },
+    {
+      "name": "retain-ready-1",
+      "passed": true
+    },
+    {
+      "name": "retain-ready-2",
+      "passed": true
+    },
+    {
+      "name": "retain-ready-3",
+      "passed": true
+    },
+    {
+      "name": "authorized-source-returned",
+      "passed": true
+    },
+    {
+      "name": "real-extracted-facts-usable",
+      "passed": true
+    },
+    {
+      "name": "foreign-and-owner-only-excluded",
+      "passed": true
+    },
+    {
+      "name": "unpublished-proposal-not-knowledge",
+      "passed": true
+    },
+    {
+      "name": "cross-project-request-denied",
+      "passed": true
+    },
+    {
+      "name": "membership-revocation-immediate",
+      "passed": true
+    },
+    {
+      "name": "owner-memory-preserved-after-member-leaves",
+      "passed": true
+    },
+    {
+      "name": "withdraw-blocks-before-external-delete",
+      "passed": true
+    },
+    {
+      "name": "external-cleanup-acknowledged",
+      "passed": true
+    },
+    {
+      "name": "ordinary-source-not-deleted",
+      "passed": true
+    }
+  ],
+  "sources": 4,
+  "elapsed_seconds": 11.397856005933136,
+  "retain_usage": {
+    "input_tokens": 15105,
+    "output_tokens": 543,
+    "total_tokens": 15648,
+    "cached_tokens": 10368,
+    "thoughts_tokens": 112
+  },
+  "model": "deepseek-flash",
+  "official_sdk": "hindsight-client==1.3.2",
+  "native_api": "hindsight-api-slim==1.3.2",
+  "memory_mode": "Per-source bank, retain/recall world+experience, observations and reflect disabled",
+  "retrieval": "Native ONNX BGE small English with RRF; CPU infrastructure pilot, not a GPU performance comparison",
+  "personal_memory": "disabled; no personal dataset or people-profile adapter used",
+  "final_memory_states": [
+    {
+      "state": "deleted",
+      "error": null
+    },
+    {
+      "state": "deleted",
+      "error": null
+    },
+    {
+      "state": "deleted",
+      "error": null
+    },
+    {
+      "state": "deleted",
+      "error": null
+    }
+  ],
+  "temporary_server_stopped": true,
+  "temporary_database_stopped": true,
+  "cost_note": "Retain response usage only; preflight/recall/internal retries not a complete cost ledger",
+  "quality_claim": "No task accuracy uplift claimed; no no-memory paired comparison in this plumbing pilot",
+  "source_note": "Incremental integration smoke before final code polish; no immutable execution capsule was made. Subsequent changes have deterministic regression, not another paid run.",
+  "evidence": ".local/memory-upgrade-20261215/project-live-pilot/report.json",
+  "report_sha256": "0c4a6bc02d982749e0d612d518ccb15bcb461bb3e6c34099d7c11f904b4d1b72"
+}

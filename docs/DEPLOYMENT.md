@@ -4,6 +4,8 @@
 
 以下命令从后端仓库根目录执行；前端位于单独的仓库。
 
+后端开发阶段可通过[终端 Chat 和本地 GPU 工作台说明](BACKEND_WORKBENCH.md)试用，不需要启动前端。下面的 API 部署配置仍保留，当前后端研发的设备选择另按工作台配置。
+
 ## 本地部署
 
 ### 1. 环境与安装
@@ -20,6 +22,8 @@ python -m pip install -r requirements.txt
 ```
 
 `requirements.txt` 统一包含后端、LangGraph、检索索引及通用数据和评测工具的依赖，默认不安装 FastEmbed、ONNX Runtime、模型下载工具或 CUDA。
+
+实验性项目记忆为可选依赖，默认关闭。需要时单独安装 `hindsight-client==1.3.2`，配置私有 Hindsight 服务并运行独立记忆 Worker；不替换原业务数据库，不接入个人画像。配置、正常登录的终端入口和已知边界见[项目记忆闭环](experiments/project-memory-lifecycle.md)。
 
 ### 2. 模型与运行配置
 

@@ -1,0 +1,139 @@
+{
+  "date": "2026-12-15",
+  "status": "completed",
+  "scope": "8-question stratified custom Dev pilot from public LongMemEval-S, not the 500-question official benchmark",
+  "model_configuration": {
+    "reader": "deepseek-flash",
+    "judge": "gpt-5.6-terra",
+    "embedding": "BAAI/bge-small-en-v1.5",
+    "embedding_device": "cuda",
+    "reranker": "BAAI/bge-reranker-v2-m3-fp16",
+    "reranker_device": "cuda",
+    "native_embedding": "Same GPU embedder via private compatible transport",
+    "native_retrieval": "Native semantic/lexical/temporal/graph with RRF, then shared external reranker",
+    "observations": false,
+    "reflect": false
+  },
+  "history_policy": "User-approved original complete histories and timestamps; same policy in both public arms; product guards unchanged",
+  "arms": {
+    "raw_history_hybrid_common_rerank": {
+      "planned": 8,
+      "completed": 8,
+      "failed": 0,
+      "correct": 8,
+      "accuracy_on_this_pilot": 1.0,
+      "answerable_questions": 6,
+      "complete_gold_session_hits": 6,
+      "reader_usage": {
+        "prompt_tokens": 24744,
+        "completion_tokens": 698,
+        "total_tokens": 25442
+      },
+      "judge_usage": {
+        "prompt_tokens": 1852,
+        "completion_tokens": 40,
+        "total_tokens": 1892
+      },
+      "reader_seconds_p50": 1.484608003986068,
+      "reader_seconds_sum": 61.76313745602965,
+      "context_text_characters": 64140,
+      "context_items": 128,
+      "task_labels": {
+        "07b6f563": true,
+        "dccbc061": true,
+        "60bf93ed": true,
+        "e61a7584": true,
+        "2133c1b5_abs": true,
+        "8464fc84": true,
+        "gpt4_f49edff3": true,
+        "982b5123_abs": true
+      }
+    },
+    "hindsight_recall_common_rerank": {
+      "planned": 8,
+      "completed": 8,
+      "failed": 0,
+      "correct": 8,
+      "accuracy_on_this_pilot": 1.0,
+      "answerable_questions": 6,
+      "complete_gold_session_hits": 6,
+      "reader_usage": {
+        "prompt_tokens": 27943,
+        "completion_tokens": 845,
+        "total_tokens": 28788
+      },
+      "judge_usage": {
+        "prompt_tokens": 1999,
+        "completion_tokens": 40,
+        "total_tokens": 2039
+      },
+      "reader_seconds_p50": 2.347381266474258,
+      "reader_seconds_sum": 23.53999950096477,
+      "context_text_characters": 41716,
+      "context_items": 128,
+      "task_labels": {
+        "07b6f563": true,
+        "dccbc061": true,
+        "60bf93ed": true,
+        "e61a7584": true,
+        "2133c1b5_abs": true,
+        "8464fc84": true,
+        "gpt4_f49edff3": true,
+        "982b5123_abs": true
+      }
+    }
+  },
+  "paired": {
+    "improved": 0,
+    "regressed": 0,
+    "unchanged": 8,
+    "accuracy_delta": 0.0,
+    "inference_note": "Both 8/8; no observed accuracy gain or degradation. The raw paired bootstrap [0,0] is degenerate because all 8 paired differences are zero, not a valid guarantee of equal population performance."
+  },
+  "retention": {
+    "successful_sessions": 388,
+    "final_failed_sessions": 0,
+    "historical_failed_attempts": 1,
+    "input_tokens": 6528486,
+    "output_tokens": 643955,
+    "total_tokens": 7172441,
+    "cached_tokens": 5154176,
+    "thoughts_tokens": 930573,
+    "known_tokens_including_thoughts": 8103014,
+    "meter_note": "Pinned SDK total_tokens explicitly excludes thoughts. cached_tokens are a subset of input, not an additional token count. Earlier progress/cap used the raw SDK total, so the nominal 8M meter undercounted known thought tokens.",
+    "successful_retain_seconds_sum": 8545.42982709792,
+    "successful_retain_seconds_p50": 20.762827668513637,
+    "unknown_costs": "Failure/transport retry usage, all native recall costs, preflight controls and previous failed experiment attempts are not a complete bill; no currency estimate."
+  },
+  "reader_total_token_delta_fraction": 0.13151481801745146,
+  "context_text_char_delta_fraction": -0.34961022762706584,
+  "latency_note": "Do not compare total case times: memory cases include incremental cold retain and some resume from cache; raw-history baseline rebuilds local indexes. Reader averages also contain network outliers and different prompt-cache hits. Warm-query superiority was not established.",
+  "cap_correction": {
+    "nominal_resume_cap": 8000000,
+    "raw_sdk_count_at_finish": 7172441,
+    "known_count_with_thoughts": 8103014,
+    "over_nominal_cap_known_tokens": 103014,
+    "action": "Before another paid run, normalize native input+visible+thoughts for budgeting; preserve the original ledger and raw progress fields."
+  },
+  "project_result_status": "24 completed replies, but original 11/12 vs 11/12 and display-only rescore 7/12 vs 10/12 disagree and contain identified rubric/visibility errors. No validated project uplift.",
+  "interpretation": {
+    "current_level": "Both methods solved this small selected pilot under the configured judge; no generalization claim.",
+    "relative_baseline": "Equal task correctness; materially higher memory-ingestion cost and 13.15% higher captured Reader tokens.",
+    "headroom": "Not estimable from an 8/8 ceiling sample. Both found all required source sessions for the six answerable tasks, a coarse diagnostic only.",
+    "decision": "Keep memory lifecycle work experimental/default-off; fix scoring, authority/state resolution and cost accounting before scaling. No automatic full-Dev/holdout run."
+  },
+  "limits": [
+    "Observations/reflect disabled: not the full Hindsight native configuration or published SOTA reproduction",
+    "Model/API identity recorded as deepseek-flash; exact underlying model version not independently confirmed",
+    "Independent human judge calibration pending",
+    "No repeated-run stability claim",
+    "No measured long-term query-reuse amortization"
+  ],
+  "evidence": {
+    "root": ".local/memory-evaluation-20261215",
+    "successful_checkpoint_hashes_preserved": 287,
+    "public_summary_sha256": "4a32bc9424223d046fd2b5cbf1614e67b815196a5498f62a6e466a7f9cf0c1d5"
+  },
+  "holdout_run": false,
+  "personal_memory_in_product": false
+}

@@ -1,0 +1,29 @@
+{
+  "duretrieval": {
+    "scope": "C-MTEB DuRetrieval original dev queries over the complete original corpus",
+    "license": "Not specified by upstream dataset card; local evaluation only, raw data not redistributed",
+    "files": [
+      {"repo": "C-MTEB/DuRetrieval", "revision": "a1a333e290fe30b10f3f56498e3a0d911a693ced", "remote": "data/corpus-00000-of-00001-19b9e924cb33e4d5.parquet", "file": "corpus.parquet", "bytes": 64412709, "sha256": "d4b4eb51b63549ef0851a15fc63c2a61b703dce95e3727b535a08f7ba1d14424"},
+      {"repo": "C-MTEB/DuRetrieval", "revision": "a1a333e290fe30b10f3f56498e3a0d911a693ced", "remote": "data/queries-00000-of-00001-7c7edb40be6b560c.parquet", "file": "queries.parquet", "bytes": 118461, "sha256": "62ac55e764bffd4ffceb0aa51e7a536a0e5932f23c8606566906db6a9efb4b94"},
+      {"repo": "C-MTEB/DuRetrieval-qrels", "revision": "497b7bd1bbb25cb3757ff34d95a8be50a3de2279", "remote": "data/dev-00000-of-00001-d3c385852a7c0c9d.parquet", "file": "qrels.parquet", "bytes": 420443, "sha256": "c87e7c16f535a98b29ee0ebf6977639c793e3bd149c04634a1810273cfd3c3e5"}
+    ]
+  },
+  "longmemeval-s": {
+    "scope": "LongMemEval_S cleaned, original English timestamped histories, 500 questions",
+    "license": "MIT; https://huggingface.co/datasets/xiaowu0162/longmemeval-cleaned",
+    "files": [
+      {"repo": "xiaowu0162/longmemeval-cleaned", "revision": "98d7416c24c778c2fee6e6f3006e7a073259d48f", "remote": "longmemeval_s_cleaned.json", "file": "longmemeval.json", "bytes": 277383467, "sha256": "d6f21ea9d60a0d56f34a05b609c79c88a451d2ae03597821ea3d5a9678c3a442"},
+      {"url": "https://raw.githubusercontent.com/xiaowu0162/LongMemEval/9e0b455f4ef0e2ab8f2e582289761153549043fc/src/evaluation/evaluate_qa.py", "file": "evaluate_qa.py", "bytes": 7436, "sha256": "ecce9c4c79dc89d99534ac17b383a5cbb5b9f0c69ee98adaf0684742e3d95251"},
+      {"url": "https://raw.githubusercontent.com/xiaowu0162/LongMemEval/9e0b455f4ef0e2ab8f2e582289761153549043fc/LICENSE", "file": "LICENSE", "bytes": 1062, "sha256": "d3c4b9aa54759df6ded337978a6f3b55b75615e5e4525c3b82d7e2627d4b9732"}
+    ]
+  },
+  "longmemeval-oracle": {
+    "scope": "LongMemEval Oracle, evidence-only histories, diagnostic only; not an S score",
+    "license": "MIT; https://huggingface.co/datasets/xiaowu0162/longmemeval-cleaned",
+    "files": [
+      {"repo": "xiaowu0162/longmemeval-cleaned", "revision": "98d7416c24c778c2fee6e6f3006e7a073259d48f", "remote": "longmemeval_oracle.json", "file": "longmemeval.json", "bytes": 15388478, "sha256": "821a2034d219ab45846873dd14c14f12cfe7776e73527a483f9dac095d38620c"},
+      {"url": "https://raw.githubusercontent.com/xiaowu0162/LongMemEval/9e0b455f4ef0e2ab8f2e582289761153549043fc/src/evaluation/evaluate_qa.py", "file": "evaluate_qa.py", "bytes": 7436, "sha256": "ecce9c4c79dc89d99534ac17b383a5cbb5b9f0c69ee98adaf0684742e3d95251"},
+      {"url": "https://raw.githubusercontent.com/xiaowu0162/LongMemEval/9e0b455f4ef0e2ab8f2e582289761153549043fc/LICENSE", "file": "LICENSE", "bytes": 1062, "sha256": "d3c4b9aa54759df6ded337978a6f3b55b75615e5e4525c3b82d7e2627d4b9732"}
+    ]
+  }
+}

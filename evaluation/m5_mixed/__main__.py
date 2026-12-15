@@ -76,6 +76,7 @@ def _run_metadata(manifest, split, model, judge, *, timeout):
     )}
     retrieval.update({name: os.environ[name] for name in (
         "HARNESS_EMBEDDING_PROVIDER", "HARNESS_EMBEDDING_MODEL", "HARNESS_RERANK_PROVIDER", "HARNESS_RERANK_MODEL",
+        "HARNESS_EMBEDDING_DEVICE",
     ) if name in os.environ})
     if os.environ.get("HARNESS_EMBEDDING_PROVIDER", "").strip().lower() == "siliconflow":
         retrieval["HARNESS_EMBEDDING_MODEL"] = os.environ.get("HARNESS_EMBEDDING_MODEL", "BAAI/bge-m3")
