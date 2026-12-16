@@ -233,6 +233,8 @@ class MixedIngestion:
             connection.execute("INSERT INTO source_applicability VALUES (?, ?)", (source, SHARED_PROJECT))
         connection.execute("INSERT INTO source_projections(source_id, segment_id) VALUES (?, ?)", (source, segment_id))
         self.store.jobs.enqueue(connection, source, actor["id"], request_id)
+        from harness.schedule.intake import enqueue_source
+        enqueue_source(connection,source)
         return source
 
     @staticmethod
@@ -247,7 +249,8 @@ class MixedIngestion:
             WHERE project_id = ? AND user_id = ? AND observed_at <= ?
             ORDER BY observed_at DESC, id DESC LIMIT 1
         """, (segment.project_ids[0], provenance["author_id"], observed_at)).fetchone() if provenance else None
-        verified = role is not None and role["role"] == "owner"
+        from harness.schedule.intake import project_team
+        verified = role is not None and role["role"] == "owner" and project_team(connection,segment.project_ids[0]) is None
         kind = segment.kind
         if kind == "decision":
             kind = "owner_decision" if verified else "reported_decision"
@@ -310,6 +313,9 @@ class MixedIngestion:
         try:
             with self.store.database.connect() as connection:
                 _, projects = self._projects(connection, job)
+                from harness.schedule.intake import project_team
+                fixed_scope = (len(projects) == 1 and project_team(connection,projects[0]['id']) is not None
+                    and not connection.execute('SELECT 1 FROM teams WHERE shared_project_id=?',(projects[0]['id'],)).fetchone())
                 bound_project = connection.execute("""
                     SELECT project_id FROM feishu_meeting_archives WHERE container_id = ? AND active = 1
                 """, (job["id"],)).fetchone() if job["kind"] == "meeting" else None
@@ -317,12 +323,13 @@ class MixedIngestion:
             units = split_units(raw, structured=PurePosixPath(job["name"]).suffix.lower() == ".json", kind=job["kind"])
             if bound_project and [project["id"] for project in projects] == [bound_project["project_id"]]:
                 # A verified Team binding fixes the source scope. Index the utterance intact as evidence.
-                segments = [Segment(unit.text, unit.origin, "fact", (bound_project["project_id"],), "source_binding")
+                segments = [Segment(unit.text, unit.origin, "fact", (projects[0]['id'],), "source_binding")
                             for unit in units]
             else:
                 workers = CHAT_WORKERS if job["kind"] == "chat" and job["attempts"] == 1 else 1
                 segments, _ = classify(units, projects, self.model, before_call=before_call, workers=workers,
-                                       review_scope=job["kind"] == "document", review_relations=job["kind"] != "chat")
+                                       review_scope=job["kind"] == "document", review_relations=job["kind"] != "chat",
+                                       fixed_project_id=projects[0]['id'] if fixed_scope else None)
             digests = [self.store.blobs.put(item.text.encode("utf-8"))
                        if item.kind == "fact" or item.kind in CHANGE_KINDS else None
                        for item in segments]

@@ -308,6 +308,8 @@ class BackendStore:
                     raise StoreError(404, "not_found")
                 connection.execute("INSERT INTO source_applicability VALUES (?, ?)", (source_id, applicable_project))
             job_id = self.jobs.enqueue(connection, source_id, actor["id"], request_id)
+            from harness.schedule.intake import enqueue_source
+            enqueue_source(connection,source_id)
         return {"id": source_id, "job_id": job_id, "status": "queued"}
 
     def list_sources(self, actor, project):

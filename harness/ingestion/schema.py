@@ -174,6 +174,7 @@ PROJECTION_ACCESS += """ AND NOT EXISTS (
         )
     )
 )"""
+
 PROJECTION_ACCESS += """ AND NOT EXISTS (
     SELECT 1 FROM room_source_grants grant_for_room
     JOIN feishu_room_origins origin ON origin.room_id=grant_for_room.room_id
@@ -188,4 +189,34 @@ PROJECTION_ACCESS += """ AND NOT EXISTS (
     JOIN segments g ON g.id = p.segment_id
     JOIN inactive_feishu_message_projects f ON f.container_id = g.container_id AND f.project_id = s.project_id
     WHERE p.source_id = s.id
+)"""
+
+# A derived review source inherits its original source's current reader gates.
+# Keep one bound actor parameter for every existing caller. The inner checks use
+# correlated viewer IDs, including Space revisions and dynamic external grants.
+_BASE_PROJECTION_ACCESS = PROJECTION_ACCESS
+_SELF_REVIEW_ACCESS = _BASE_PROJECTION_ACCESS.replace('SELECT ? AS user_id', 'SELECT review_viewer.user_id AS user_id')
+_ORIGIN_REVIEW_ACCESS = _SELF_REVIEW_ACCESS.replace('s.', 'review_origin.')
+_DEPENDENCY_REVIEW_ACCESS = _SELF_REVIEW_ACCESS.replace('s.', 'review_dependency.')
+PROJECTION_ACCESS = f"""EXISTS (
+    SELECT 1 FROM (SELECT ? AS user_id) review_viewer
+    WHERE {_SELF_REVIEW_ACCESS} AND NOT EXISTS (
+        SELECT 1 FROM schedule_review_publications review_link WHERE review_link.source_id=s.id
+          AND NOT EXISTS (
+            SELECT 1 FROM sources review_origin WHERE review_origin.id=review_link.origin_source_id
+              AND review_origin.digest=review_link.origin_digest AND review_origin.status='ready'
+              AND review_origin.project_id=s.project_id AND review_origin.visibility=s.visibility
+              AND {_ORIGIN_REVIEW_ACCESS}
+              AND NOT EXISTS (
+                SELECT 1 FROM schedule_review_dependencies dependency
+                WHERE dependency.review_id=review_link.review_id AND NOT EXISTS (
+                    SELECT 1 FROM sources review_dependency WHERE review_dependency.id=dependency.source_id
+                      AND review_dependency.digest=dependency.source_digest AND review_dependency.status='ready'
+                      AND review_dependency.project_id=s.project_id
+                      AND (review_dependency.visibility='project' OR s.visibility='owners')
+                      AND {_DEPENDENCY_REVIEW_ACCESS}
+                )
+              )
+          )
+    )
 )"""

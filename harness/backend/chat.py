@@ -258,7 +258,7 @@ class Chat:
         return title
 
     def ask(self, actor, team_id, session_id, question, request_id, *, on_event=None,
-            on_title_task=None, include_timeline=False):
+            on_title_task=None, include_timeline=False, project_scope=None):
         question = question.strip()
         if not question:
             raise StoreError(422, "invalid_question")
@@ -266,6 +266,11 @@ class Chat:
         with self._turn(actor, team_id, session_id, question, generate_title=callable(generate)) as (
             conversation, projects, initial, created,
         ):
+            if project_scope is not None:
+                requested = frozenset(project_scope)
+                if not requested or not requested <= projects:
+                    raise StoreError(404,'not_found')
+                projects = requested
             if created and callable(generate):
                 task = _title_pool.submit(self._generate_title, generate, actor, team_id, session_id, question)
                 if on_title_task:

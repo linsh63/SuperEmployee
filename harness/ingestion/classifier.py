@@ -14,7 +14,7 @@ from harness.backend.store import SHARED_PROJECT, StoreError
 from harness.qa.chunking import _sentence_ranges, json_record_ranges
 
 
-PROMPT_VERSION = "mixed-attribution-v10"
+PROMPT_VERSION = "mixed-attribution-v11"
 BATCH_SIZE = 12
 BATCH_CHARS = 2000
 NEARBY = 2
@@ -415,10 +415,12 @@ def _review_relations(units, projects, model, before_call, resolved, refs, names
 
 
 def classify(units, projects, model, *, before_call=lambda: None, workers=1, review_scope=False,
-             review_relations=False):
+             review_relations=False, fixed_project_id=None):
     """Run rules, short model windows and at most one targeted supplement per unit."""
     names = project_names(projects)
     allowed = {project["id"] for project in projects}
+    if fixed_project_id is not None and allowed != {fixed_project_id}:
+        raise ValueError('A bound classification requires exactly the fixed project')
     positions = {unit.id: i for i, unit in enumerate(units)}
     resolved = {}
     refs = {}
@@ -445,6 +447,8 @@ def classify(units, projects, model, *, before_call=lambda: None, workers=1, rev
                            "context_ids": [units[j].id for j in contexts[i]]} for i in batch],
                 "context": [{"id": units[j].id, "text": units[j].text} for j in context_ids],
             }
+            if fixed_project_id is not None:
+                payload['bound_project_id'] = fixed_project_id
             if repair:
                 for row, index in zip(payload["units"], batch, strict=True):
                     row["initial_scope"] = [{"kind": part.kind, "project_ids": list(part.project_ids)}
@@ -455,6 +459,10 @@ def classify(units, projects, model, *, before_call=lambda: None, workers=1, rev
             before_call()
             try:
                 prompt = INSTRUCTIONS
+                if fixed_project_id is not None:
+                    prompt += ('\n本条来源只有一个已绑定项目，bound_project_id 是服务端确定的项目范围。'
+                               '无需重新推断项目。仅判断内容性质、逐字原文及承接关系；'
+                               'fact 或变更记录沿用该项目，noise 和无法形成明确记录的 ambiguous 仍保留其性质。')
                 if repair:
                     prompt += ("\n请重新核对这些单位的原文、项目 ID 和引证。完整单位使用 null。"
                                "拆分时引文必须能逐字定位，禁止补写或改写。")
@@ -493,6 +501,12 @@ def classify(units, projects, model, *, before_call=lambda: None, workers=1, rev
             for i in batch:
                 unit = units[i]
                 try:
+                    if (fixed_project_id is not None and isinstance(by_id.get(unit.id),dict)
+                            and isinstance(by_id[unit.id].get('parts'),list)):
+                        for part in by_id[unit.id].get('parts',[]):
+                            if (isinstance(part,dict) and isinstance(part.get('kind'),str)
+                                    and part['kind'] in {'fact',*CHANGE_KINDS}):
+                                part['project_ids'] = [fixed_project_id]
                     row = Attribution.model_validate(by_id.get(unit.id))
                     context = {units[j].id: j for j in contexts[i]}
                     parts = _parts(unit, row, allowed, context, positions, names)

@@ -1,0 +1,213 @@
+{
+  "date": "2026-12-16",
+  "branch": "feat/unified-writing-schedule",
+  "scope": "Low-autonomy unified writing and authenticated Schedule backend; functional release plus component-level semantic diagnostic",
+  "functional_status": "passed",
+  "semantic_admission_status": "coverage insufficient for a reliability or automation-uplift claim",
+  "implementation": [
+    "Shared intake registration in source import, Space revision and mixed-source projection transactions",
+    "Single-project scope fixed by the server, with semantic/noise classification preserved",
+    "Immutable declarative review statements, verbatim origin quotes and source digests",
+    "Distinct current members agree-minus-oppose >= 2; transactional publication and locking",
+    "Current ACL/source dependency gates before retrieval, history/readback and derived memory",
+    "Pending oldest-first and reviewed newest-first with project filtering and scoped cursors",
+    "Individual approval notices/acknowledgements and explicit reconsideration links",
+    "Linked legacy matter/publication follow-through for multi-project evidence",
+    "Personal one-off/weekly reminders and project-scoped full Chat reports",
+    "Private run records, optimistic revisions, idempotent creation, cancellation fences and restart handling",
+    "Normal authenticated terminal trials"
+  ],
+  "functional_tests": {
+    "total": 724,
+    "passed": 724,
+    "groups": [
+      {
+        "group": 0,
+        "tests": 215,
+        "seconds": 236.976,
+        "status": "passed",
+        "log": ".local/unified-writing-20261216/release-group-0.log",
+        "sha256": "a1047d22a78cb641e76b0d4ee55e304c24691f6124efcd61c396a981a61bb83e"
+      },
+      {
+        "group": 1,
+        "tests": 260,
+        "seconds": 288.267,
+        "status": "passed",
+        "log": ".local/unified-writing-20261216/release-group-1.log",
+        "sha256": "c9bd4817600c3dbc5989de5b67911855a7a2b48731b162340293d6e7f74badea"
+      },
+      {
+        "group": 2,
+        "tests": 249,
+        "seconds": 269.849,
+        "status": "passed",
+        "log": ".local/unified-writing-20261216/release-group-2.log",
+        "sha256": "fbad85587a7ff141f5913067761fc6da06d3c7443845368ed3dfca7e71d0e82a"
+      }
+    ],
+    "source_fingerprints_verified_before_and_after": true,
+    "baseline_invocation_tests": 693,
+    "baseline_status": "passed",
+    "timing_note": "Three independent test processes; group duration is not product latency or a before/after speed comparison"
+  },
+  "semantic_diagnostic": {
+    "scope": "Low-autonomy change-admission component, not full-context project attribution, actual review correctness, public benchmark or memory quality",
+    "planned": 60,
+    "completed": 60,
+    "precision": 0.96,
+    "recall": 0.6666666666666666,
+    "false_positive_rate": 0.041666666666666664,
+    "tp": 24,
+    "fp": 1,
+    "fn": 12,
+    "tn": 23,
+    "quote_shape_valid": 60,
+    "returned_tokens": 22811,
+    "model": "deepseek-flash",
+    "by_original_kind": {
+      "cancellation": {
+        "planned": 8,
+        "correct": 1,
+        "predicted_review": 1
+      },
+      "fact": {
+        "planned": 16,
+        "correct": 16,
+        "predicted_review": 0
+      },
+      "noise": {
+        "planned": 8,
+        "correct": 7,
+        "predicted_review": 1
+      },
+      "owner_decision": {
+        "planned": 7,
+        "correct": 5,
+        "predicted_review": 5
+      },
+      "proposal": {
+        "planned": 8,
+        "correct": 5,
+        "predicted_review": 5
+      },
+      "schedule_change": {
+        "planned": 5,
+        "correct": 5,
+        "predicted_review": 5
+      },
+      "suspected_rule_change": {
+        "planned": 8,
+        "correct": 8,
+        "predicted_review": 8
+      }
+    },
+    "seconds_sum": 78.60696368815843,
+    "interpretation": "Component diagnostic under fixed low-autonomy policy. No same-input legacy-policy baseline, no full-context/whole-system or memory-uplift claim.",
+    "unreported_retry_usage": "unknown",
+    "prompt_tuned_after_results": false,
+    "failed_ids": [
+      "mixed-01-chat-1-r052",
+      "mixed-02-chat-1-r084",
+      "mixed-03-chat-1-r009",
+      "mixed-02-chat-1-r024",
+      "mixed-06-meeting-2-r004",
+      "mixed-04-meeting-2-r004",
+      "mixed-05-meeting-2-r003",
+      "mixed-06-meeting-2-r003",
+      "mixed-01-meeting-3-r003",
+      "mixed-03-chat-1-r068",
+      "mixed-01-meeting-2-r003",
+      "mixed-03-meeting-2-r003",
+      "mixed-02-meeting-2-r003"
+    ],
+    "protocol": {
+      "name": "Original M5 Dev record-level write-admission diagnostic",
+      "planned": 60,
+      "distribution": {
+        "fact": 16,
+        "noise": 8,
+        "proposal": 8,
+        "suspected_rule_change": 8,
+        "owner_decision": 7,
+        "cancellation": 8,
+        "schedule_change": 5
+      },
+      "selection": "Fixed hash seed, class strata selected before predictions; unchanged UTF-8 source spans",
+      "input": "Only original record text and an empty supplied_rules list; no Gold labels or project attribution inferred from Gold",
+      "metrics": [
+        "review precision",
+        "review recall",
+        "false positive rate",
+        "quote validity",
+        "latency",
+        "returned token usage"
+      ],
+      "model_call_cap": 64,
+      "returned_token_cap": 100000,
+      "scope": "Low-autonomy change-admission component, not full-context project attribution, actual review correctness, public benchmark or memory quality",
+      "baseline": "Original annotation reference; historical raw classification results are not a directly comparable admission policy baseline",
+      "decision_rule": "Report all planned outcomes and per-category metrics. Do not tune the prompt or resample based on this run.",
+      "runtime_sha256": "25be88fb26c31a19b347b980a2ecc8ea2533d2abeea1889923b826affb2b7923",
+      "gold_sha256": "9fbacee09919c001c296f043a0d9408542023387195210c2f09fb63dd6da4511"
+    },
+    "keyword_reference": {
+      "scope": "Post-hoc diagnostic on the same 60 fixed original records using existing classifier expressions, not a statement extractor or a predeclared promotion gate",
+      "tp": 18,
+      "fp": 0,
+      "fn": 18,
+      "tn": 24,
+      "precision": 1.0,
+      "recall": 0.5,
+      "false_positive_rate": 0.0,
+      "model_calls": 0,
+      "used_to_retune_prompt": false
+    }
+  },
+  "cost": {
+    "captured_model_tokens": 22811,
+    "native_memory_retain_calls": 0,
+    "judge_calls": 0,
+    "live_feishu_mutations": 0,
+    "unreported_retry_cost": "unknown"
+  },
+  "scope_boundaries": {
+    "frontend": "User will implement the Schedule UI against the documented API",
+    "personal_memory_learning": "deferred",
+    "team_auto_approval_learning": "deferred",
+    "historical_sources": "Explicit opt-in intake; no automatic backfill in existing workspaces",
+    "legacy_harness": "Historical projects without a team keep their frozen Owner/publication contract",
+    "team_projects": "New team writes use member review; direct Owner publish returns member_review_required",
+    "negative_vote_policy": "No automatic rejection rule has been set; reviews remain pending until net approval threshold",
+    "task_delivery": "Authenticated personal run records; external messaging is a later integration"
+  },
+  "current_limits": [
+    "Raw-record semantic admission recall 66.7% on the fixed 60-case diagnostic, with most cancellation cases missed",
+    "Record-level policy-mapped annotations are a component proxy, not a complete review-admission gold standard",
+    "Verbatim quotations and valid statement shapes do not prove semantic entailment",
+    "Automatic synonym/topic consolidation remains model-dependent and needs broader evaluation",
+    "Unclassified direct sources can require extra model calls; shared-worker throughput has not been load-tested",
+    "Expired task leases are reported as failed; unreported in-flight model cost and external exactly-once effects are not claimed"
+  ],
+  "data_integrity": {
+    "original_m5_dev_full_manifest": "verified",
+    "original_public_memory_summary_sha256": "4a32bc9424223d046fd2b5cbf1614e67b815196a5498f62a6e466a7f9cf0c1d5",
+    "original_public_memory_result_unchanged": true,
+    "production_data_opened_or_migrated": false
+  },
+  "verification_artifacts": {
+    "release_source_manifest_sha256": "5bcbb17b11a8e31b06eeeb25cef3ad9bcb5242016d8dd0f8b39c8d26fecb8aba",
+    "runtime_sha256": "25be88fb26c31a19b347b980a2ecc8ea2533d2abeea1889923b826affb2b7923",
+    "gold_sha256": "9fbacee09919c001c296f043a0d9408542023387195210c2f09fb63dd6da4511",
+    "immutable_model_capsule": ".local/memory-evaluation-20261215/frozen-v9-writing-admission",
+    "evidence_root": ".local/unified-writing-20261216",
+    "api_document": "docs/API-SCHEDULE.md",
+    "protocol_document": "docs/experiments/unified-writing-schedule.md"
+  },
+  "interpretation": {
+    "current_level": "Functional backend contracts pass the existing and added regression suite; semantic admission has measured omissions",
+    "relative_reference": "The post-hoc keyword reference catches fewer positive records at higher precision; no predeclared semantic uplift comparison",
+    "headroom": "Category-level cancellation/proposal recall, full-context admission validity, stable topic mapping and worker throughput require subsequent research",
+    "decision": "Use the backend for low-autonomy integration and human review; preserve current outputs and evaluate systematic admission improvements under a new protocol"
+  }
+}

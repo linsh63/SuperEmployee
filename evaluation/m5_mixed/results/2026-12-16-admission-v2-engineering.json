@@ -1,0 +1,50 @@
+{
+  "date": "2026-12-16",
+  "scope": "Three-way write-admission backend engineering only",
+  "full_regression": {
+    "passed": 745,
+    "groups": [
+      {
+        "count": 236,
+        "seconds": 226.139,
+        "passed": true
+      },
+      {
+        "count": 260,
+        "seconds": 264.51,
+        "passed": true
+      },
+      {
+        "count": 249,
+        "seconds": 239.115,
+        "passed": true
+      }
+    ],
+    "source_manifest": ".local/write-admission-v2-validation/source-manifest.json"
+  },
+  "final_prompt_validation": {
+    "passed": 52,
+    "seconds": 73.159,
+    "overlaps_full_regression": true,
+    "change_since_full_regression": "Only removal of sample-like wording in the generic prompt; execution logic unchanged."
+  },
+  "final_source_hashes_verified": 222,
+  "real_model_evaluation_started": false,
+  "original_dataset_and_results_preserved": true,
+  "prepared_records": 60,
+  "features": [
+    "explicit per-claim review/no_review/needs_context",
+    "stored missing context and explicit authenticated recheck",
+    "per-attempt audit history",
+    "bounded authorized project context",
+    "exact pending statement evidence append without vote reset",
+    "source dependency ACL/digest gates",
+    "target-only quote and numeric/qualifier guards"
+  ],
+  "limits": [
+    "candidate withdrawal authority not finalized; no automatic closing",
+    "program guards do not prove semantic entailment",
+    "exact-statement dedup does not cover all paraphrases",
+    "original Dev has no real review registry; component scores are not end-to-end correctness"
+  ]
+}

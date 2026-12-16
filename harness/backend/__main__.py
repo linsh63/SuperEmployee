@@ -29,21 +29,28 @@ class BackgroundWorker:
         changes = ChangeService(store, qa)
         self.tasks = TaskService(changes)
         self.inbox = InboxService(changes)
+        from harness.schedule.personal import PersonalSchedules
+        self.personal_schedules = PersonalSchedules(store,qa)
         if qa is not None:
             self.regressions = RegressionService(changes)
             self.mixed = MixedIngestion(store, qa.model)
             self.matters = MatterService(store, qa.model, inbox=self.inbox)
+            from harness.schedule.writing import WritingService
+            self.writing = WritingService(store,qa.model)
 
     def process_next(self):
         imported = self.store.process_next()
         dispatched = self.tasks.process_next()
         delivered = self.inbox.process_next()
         work = imported or dispatched or delivered
+        scheduled = self.personal_schedules.process_next()
+        work = work or scheduled
         if self.qa is not None:
             indexed = self.qa.retriever.index_next()
             attributed = self.mixed.process_next()
             linked = self.matters.process_next() if self.qa.model is not None else False
-            work = work or indexed or attributed or linked
+            written = self.writing.process_next()
+            work = work or indexed or attributed or linked or written
             if not work and self.qa.model is not None:
                 work = self.regressions.process_next(self.qa)
         return work

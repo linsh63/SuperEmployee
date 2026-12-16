@@ -1,0 +1,546 @@
+{
+  "experiment": "review-admission-v1-retest",
+  "date": "2026-12-16",
+  "state": "completed_after_offline_format_normalization",
+  "scope": "Original fixed 60-record M5 Dev component diagnostic, not public benchmark or end-to-end product accuracy.",
+  "reference": {
+    "version": "review-admission-v1-reference-1",
+    "distribution": {
+      "no_review": 33,
+      "review": 18,
+      "needs_context": 9
+    },
+    "agreement_count": 54,
+    "disagreements": 6,
+    "review_claims": 21
+  },
+  "reference_provenance": "Developer Agent draft + model review (57 blind records and 3 policy calibration examples) + developer adjudication before new SUT predictions. Developer saw old diagnostics. Not human Gold or fully blinded 60-record annotation.",
+  "arms": {
+    "keyword": {
+      "planned": 60,
+      "confusion": {
+        "review": {
+          "review": 10,
+          "no_review": 8,
+          "needs_context": 0,
+          "invalid": 0,
+          "failed": 0
+        },
+        "no_review": {
+          "review": 5,
+          "no_review": 28,
+          "needs_context": 0,
+          "invalid": 0,
+          "failed": 0
+        },
+        "needs_context": {
+          "review": 3,
+          "no_review": 6,
+          "needs_context": 0,
+          "invalid": 0,
+          "failed": 0
+        }
+      },
+      "reference_distribution": {
+        "no_review": 33,
+        "review": 18,
+        "needs_context": 9
+      },
+      "correct": 38,
+      "accuracy": 0.6333333333333333,
+      "review_tp": 10,
+      "predicted_review": 18,
+      "review_precision_all": 0.5555555555555556,
+      "review_recall": 0.5555555555555556,
+      "no_review_false_positive_count": 5,
+      "no_review_false_positive_rate": 0.15151515151515152,
+      "resolved_subset": {
+        "count": 51,
+        "precision": 0.6666666666666666,
+        "accuracy": 0.7450980392156863
+      },
+      "needs_context": {
+        "count": 9,
+        "detected": 0,
+        "forced_review": 3,
+        "direct_processing": 6
+      },
+      "invalid": 0,
+      "failed": 0
+    },
+    "record_only": {
+      "planned": 60,
+      "confusion": {
+        "review": {
+          "review": 11,
+          "no_review": 7,
+          "needs_context": 0,
+          "invalid": 0,
+          "failed": 0
+        },
+        "no_review": {
+          "review": 7,
+          "no_review": 26,
+          "needs_context": 0,
+          "invalid": 0,
+          "failed": 0
+        },
+        "needs_context": {
+          "review": 1,
+          "no_review": 8,
+          "needs_context": 0,
+          "invalid": 0,
+          "failed": 0
+        }
+      },
+      "reference_distribution": {
+        "no_review": 33,
+        "review": 18,
+        "needs_context": 9
+      },
+      "correct": 37,
+      "accuracy": 0.6166666666666667,
+      "review_tp": 11,
+      "predicted_review": 19,
+      "review_precision_all": 0.5789473684210527,
+      "review_recall": 0.6111111111111112,
+      "no_review_false_positive_count": 7,
+      "no_review_false_positive_rate": 0.21212121212121213,
+      "resolved_subset": {
+        "count": 51,
+        "precision": 0.6111111111111112,
+        "accuracy": 0.7254901960784313
+      },
+      "needs_context": {
+        "count": 9,
+        "detected": 0,
+        "forced_review": 1,
+        "direct_processing": 8
+      },
+      "invalid": 0,
+      "failed": 0,
+      "claims": {
+        "produced": 29,
+        "literal_quotes_valid": 29,
+        "supported_by_original": 26,
+        "review_worthy": 19,
+        "conditions_preserved": 16,
+        "review_worthy_and_conditions_preserved": 9,
+        "duplicates": 0,
+        "covered_reference_units": 9,
+        "reference_review_units": 21,
+        "recall": 0.42857142857142855,
+        "covered_units_after_quote_shape_gate": 9,
+        "recall_after_quote_shape_gate": 0.42857142857142855
+      },
+      "returned_tokens": 22392,
+      "request_seconds": 65.6637735919794,
+      "label_sensitivity": {
+        "developer_draft": {
+          "planned": 60,
+          "confusion": {
+            "review": {
+              "review": 11,
+              "no_review": 6,
+              "needs_context": 0,
+              "invalid": 0,
+              "failed": 0
+            },
+            "no_review": {
+              "review": 6,
+              "no_review": 26,
+              "needs_context": 0,
+              "invalid": 0,
+              "failed": 0
+            },
+            "needs_context": {
+              "review": 2,
+              "no_review": 9,
+              "needs_context": 0,
+              "invalid": 0,
+              "failed": 0
+            }
+          },
+          "reference_distribution": {
+            "no_review": 32,
+            "review": 17,
+            "needs_context": 11
+          },
+          "correct": 37,
+          "accuracy": 0.6166666666666667,
+          "review_tp": 11,
+          "predicted_review": 19,
+          "review_precision_all": 0.5789473684210527,
+          "review_recall": 0.6470588235294118,
+          "no_review_false_positive_count": 6,
+          "no_review_false_positive_rate": 0.1875,
+          "resolved_subset": {
+            "count": 49,
+            "precision": 0.6470588235294118,
+            "accuracy": 0.7551020408163265
+          },
+          "needs_context": {
+            "count": 11,
+            "detected": 0,
+            "forced_review": 2,
+            "direct_processing": 9
+          },
+          "invalid": 0,
+          "failed": 0
+        },
+        "independent_model": {
+          "planned": 60,
+          "confusion": {
+            "review": {
+              "review": 12,
+              "no_review": 8,
+              "needs_context": 0,
+              "invalid": 0,
+              "failed": 0
+            },
+            "no_review": {
+              "review": 6,
+              "no_review": 25,
+              "needs_context": 0,
+              "invalid": 0,
+              "failed": 0
+            },
+            "needs_context": {
+              "review": 1,
+              "no_review": 8,
+              "needs_context": 0,
+              "invalid": 0,
+              "failed": 0
+            }
+          },
+          "reference_distribution": {
+            "no_review": 31,
+            "review": 20,
+            "needs_context": 9
+          },
+          "correct": 37,
+          "accuracy": 0.6166666666666667,
+          "review_tp": 12,
+          "predicted_review": 19,
+          "review_precision_all": 0.631578947368421,
+          "review_recall": 0.6,
+          "no_review_false_positive_count": 6,
+          "no_review_false_positive_rate": 0.1935483870967742,
+          "resolved_subset": {
+            "count": 51,
+            "precision": 0.6666666666666666,
+            "accuracy": 0.7254901960784313
+          },
+          "needs_context": {
+            "count": 9,
+            "detected": 0,
+            "forced_review": 1,
+            "direct_processing": 8
+          },
+          "invalid": 0,
+          "failed": 0
+        }
+      }
+    },
+    "context_adapter": {
+      "planned": 60,
+      "confusion": {
+        "review": {
+          "review": 15,
+          "no_review": 2,
+          "needs_context": 0,
+          "invalid": 1,
+          "failed": 0
+        },
+        "no_review": {
+          "review": 8,
+          "no_review": 25,
+          "needs_context": 0,
+          "invalid": 0,
+          "failed": 0
+        },
+        "needs_context": {
+          "review": 5,
+          "no_review": 4,
+          "needs_context": 0,
+          "invalid": 0,
+          "failed": 0
+        }
+      },
+      "reference_distribution": {
+        "no_review": 33,
+        "review": 18,
+        "needs_context": 9
+      },
+      "correct": 40,
+      "accuracy": 0.6666666666666666,
+      "review_tp": 15,
+      "predicted_review": 28,
+      "review_precision_all": 0.5357142857142857,
+      "review_recall": 0.8333333333333334,
+      "no_review_false_positive_count": 8,
+      "no_review_false_positive_rate": 0.24242424242424243,
+      "resolved_subset": {
+        "count": 51,
+        "precision": 0.6521739130434783,
+        "accuracy": 0.7843137254901961
+      },
+      "needs_context": {
+        "count": 9,
+        "detected": 0,
+        "forced_review": 5,
+        "direct_processing": 4
+      },
+      "invalid": 1,
+      "failed": 0,
+      "claims": {
+        "produced": 40,
+        "literal_quotes_valid": 38,
+        "supported_by_original": 34,
+        "review_worthy": 20,
+        "conditions_preserved": 28,
+        "review_worthy_and_conditions_preserved": 13,
+        "duplicates": 0,
+        "covered_reference_units": 13,
+        "reference_review_units": 21,
+        "recall": 0.6190476190476191,
+        "covered_units_after_quote_shape_gate": 13,
+        "recall_after_quote_shape_gate": 0.6190476190476191
+      },
+      "returned_tokens": 358935,
+      "request_seconds": 98.6512338592438,
+      "label_sensitivity": {
+        "developer_draft": {
+          "planned": 60,
+          "confusion": {
+            "review": {
+              "review": 15,
+              "no_review": 1,
+              "needs_context": 0,
+              "invalid": 1,
+              "failed": 0
+            },
+            "no_review": {
+              "review": 8,
+              "no_review": 24,
+              "needs_context": 0,
+              "invalid": 0,
+              "failed": 0
+            },
+            "needs_context": {
+              "review": 5,
+              "no_review": 6,
+              "needs_context": 0,
+              "invalid": 0,
+              "failed": 0
+            }
+          },
+          "reference_distribution": {
+            "no_review": 32,
+            "review": 17,
+            "needs_context": 11
+          },
+          "correct": 39,
+          "accuracy": 0.65,
+          "review_tp": 15,
+          "predicted_review": 28,
+          "review_precision_all": 0.5357142857142857,
+          "review_recall": 0.8823529411764706,
+          "no_review_false_positive_count": 8,
+          "no_review_false_positive_rate": 0.25,
+          "resolved_subset": {
+            "count": 49,
+            "precision": 0.6521739130434783,
+            "accuracy": 0.7959183673469388
+          },
+          "needs_context": {
+            "count": 11,
+            "detected": 0,
+            "forced_review": 5,
+            "direct_processing": 6
+          },
+          "invalid": 1,
+          "failed": 0
+        },
+        "independent_model": {
+          "planned": 60,
+          "confusion": {
+            "review": {
+              "review": 17,
+              "no_review": 2,
+              "needs_context": 0,
+              "invalid": 1,
+              "failed": 0
+            },
+            "no_review": {
+              "review": 7,
+              "no_review": 24,
+              "needs_context": 0,
+              "invalid": 0,
+              "failed": 0
+            },
+            "needs_context": {
+              "review": 4,
+              "no_review": 5,
+              "needs_context": 0,
+              "invalid": 0,
+              "failed": 0
+            }
+          },
+          "reference_distribution": {
+            "no_review": 31,
+            "review": 20,
+            "needs_context": 9
+          },
+          "correct": 41,
+          "accuracy": 0.6833333333333333,
+          "review_tp": 17,
+          "predicted_review": 28,
+          "review_precision_all": 0.6071428571428571,
+          "review_recall": 0.85,
+          "no_review_false_positive_count": 7,
+          "no_review_false_positive_rate": 0.22580645161290322,
+          "resolved_subset": {
+            "count": 51,
+            "precision": 0.7083333333333334,
+            "accuracy": 0.803921568627451
+          },
+          "needs_context": {
+            "count": 9,
+            "detected": 0,
+            "forced_review": 4,
+            "direct_processing": 5
+          },
+          "invalid": 1,
+          "failed": 0
+        }
+      }
+    },
+    "paired": {
+      "record_to_context_improved": [
+        "mixed-03-chat-1-r089",
+        "mixed-01-chat-1-r039",
+        "mixed-01-chat-1-r014",
+        "mixed-05-meeting-1-r006",
+        "mixed-02-meeting-1-r004",
+        "mixed-05-meeting-1-r004"
+      ],
+      "record_to_context_regressed": [
+        "mixed-02-chat-1-r084",
+        "mixed-02-chat-1-r024",
+        "mixed-04-meeting-1-r004"
+      ]
+    }
+  },
+  "model_api_ids": {
+    "system": "deepseek-flash",
+    "independent_annotation_and_quality": "gpt-5.6-terra",
+    "underlying_proxy_route_independently_verified": false
+  },
+  "unchanged": [
+    "runtime code",
+    "shared prompts",
+    "product database",
+    "frontend",
+    "original dataset",
+    "old results"
+  ],
+  "comparability": "Old 66.7% used different content-type labels; no before-after uplift claim.",
+  "usage": {
+    "annotation": {
+      "calls": 60,
+      "returned_tokens": 612910,
+      "request_seconds_sum": 742.874055070919
+    },
+    "reader": {
+      "calls": 120,
+      "returned_tokens": 381327,
+      "request_seconds_sum": 163.14260958111845
+    },
+    "quality": {
+      "calls": 30,
+      "returned_tokens": 219750,
+      "request_seconds_sum": 342.43162704096176
+    }
+  },
+  "returned_tokens_total": 1213987,
+  "model_requests_total": 210,
+  "retry_usage": "Unknown for transport attempts without returned usage; caps checked between requests.",
+  "completion": {
+    "state": "completed",
+    "predictions": 120,
+    "quality_records": 60,
+    "keyword_records": 60,
+    "model_run_exit_code": 1,
+    "model_run_exit_reason": "Raw unit IDs were returned instead of zero-based indices in 10 judge outputs; all model responses saved before validation.",
+    "recovery": "Offline bijective normalization, 0 extra model calls, original raw outputs and failed run retained.",
+    "model_stage_wall_seconds_estimate": 259.33200311660767,
+    "normalization": {
+      "completed": 60,
+      "recovered_parser_rejections": 10,
+      "recovered_ids": [
+        "mixed-06-document-1-r005",
+        "mixed-02-chat-1-r034",
+        "mixed-01-chat-1-r039",
+        "mixed-07-meeting-1-r004",
+        "mixed-05-meeting-1-r004",
+        "mixed-04-meeting-2-r004",
+        "mixed-06-meeting-2-r003",
+        "mixed-04-meeting-2-r003",
+        "mixed-02-meeting-3-r004",
+        "mixed-01-chat-1-r029"
+      ],
+      "additional_model_calls": 0,
+      "reference_labels_changed": false,
+      "initial_failures_preserved": true,
+      "scoring_self_checks": "passed"
+    },
+    "offline_launcher_exit_code": 0,
+    "offline_capsule": "frozen-v12-admission-offline-finalize"
+  },
+  "validations": {
+    "frozen_dev_manifest": true,
+    "holdout_opened": false,
+    "all_60_asof_inputs": true,
+    "gold_fields_in_model_inputs": false,
+    "runtime_test_hashes_unchanged": 212,
+    "full_backend_tests_rerun": false,
+    "offline_scoring_contract_checks": "passed"
+  },
+  "limits": [
+    "60 stratified synthetic Dev records, not natural traffic",
+    "6 initial labeling disagreements",
+    "single stochastic run per arm",
+    "no actual review registry or withdrawal grants supplied",
+    "no explicit needs_context in current output schema",
+    "context adapter not production integrated",
+    "no whole-system publication/ACL/lifecycle quality claim",
+    "3 reference-policy calibration examples occur in the 60 records",
+    "effective-arrangement cancellation, real pending-review dedup and short-reference context resolution lack independent coverage"
+  ],
+  "next": "Implement structured three-way admission, authoritative state lookup, candidate lifecycle authorization and target-only extraction, then fixed regression; no individual-case prompt tuning.",
+  "artifact_fingerprints": {
+    "inputs.json": "b55c39fb064b2c7bccda993e1d48b96a8cef0e6d4938e46136ec5aaffd112ec1",
+    "context-plan.json": "8e721d7c9ba13b1daff54a2737dbfe64b96a3276a524369164fbc0dedd021163",
+    "developer-draft.json": "11becbe1e12e91328013f39971e14513bb470300b01e3a9f21b3bf38f08a0303",
+    "reference.json": "eccd4a8e82517f022230c3ca98f27b53ef84a33533fc5aae87cec5e695e975af",
+    "adjudications.json": "e3e35e24349be66bfc0468f3b961d90702ef39ac162a7be6876310c0f8cade4c",
+    "annotations.csv": "509cf3ac5979dfecbad9962a37fcea04a609f7cce283519693bbddf20667ea59",
+    "retest-plan.json": "dd95ba49ac93658032744b55399fbe4d592b8ffc661a81d4b635fe93ac522474"
+  },
+  "annotation_independence": {
+    "policy_includes_sample_examples": true,
+    "calibration_record_ids": [
+      "mixed-02-chat-1-r084",
+      "mixed-05-meeting-2-r003",
+      "mixed-06-meeting-2-r004"
+    ],
+    "calibration_records": 3,
+    "blind_records": 57,
+    "blind_initial_agreement": 52,
+    "all_initial_agreement": 54,
+    "all_records": 60,
+    "policy_snapshot_sha256": "e2f49ab2984f81250b866cb3bf2c8afea69c9be4ef92e7863c14c3e50c8cac0a",
+    "note": "Independent model did not receive draft files or SUT predictions; 3 calibration records occur as examples in the supplied policy document. These are excluded from blind annotation agreement. Frozen raw experiments retained."
+  }
+}

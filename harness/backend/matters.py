@@ -246,7 +246,8 @@ class MatterService:
             return None
         state = row["state"]
         dispositions = {"owner_decision": "decided", "cancellation": "cancelled"}
-        if event["owner_verified"] and event["kind"] in dispositions:
+        from harness.schedule.intake import project_team
+        if event["owner_verified"] and event["kind"] in dispositions and project_team(connection,event['project_id']) is None:
             latest = connection.execute("""
                 SELECT e.occurred_at, e.kind FROM matter_events AS m
                 JOIN segment_change_evidence AS e ON e.source_id = m.source_id

@@ -219,6 +219,12 @@ def create_app(data_dir: Path, *, rate_limit=60, qa_model=None, embedder=None, k
     mixed = MixedIngestion(store, qa.model, knowledge_clock=knowledge_clock)
     group_answers = GroupAnswers(mixed, qa, inbox)
     matters = MatterService(store, qa.model, inbox=inbox)
+    from harness.schedule.reviews import ReviewService
+    from harness.schedule.writing import WritingService
+    reviews = ReviewService(store)
+    writing = WritingService(store,qa.model)
+    from harness.schedule.personal import PersonalSchedules
+    personal_schedules = PersonalSchedules(store,qa)
     setup = feishu_setup or configured_feishu_setup()
     meetings = FeishuMeetingImport(store, mixed, setup)
     teams = TeamService(store, setup, meetings)
@@ -270,6 +276,9 @@ def create_app(data_dir: Path, *, rate_limit=60, qa_model=None, embedder=None, k
     app.state.inbox = inbox
     app.state.mixed = mixed
     app.state.matters = matters
+    app.state.reviews = reviews
+    app.state.writing = writing
+    app.state.personal_schedules = personal_schedules
     app.state.group_answers = group_answers
     app.state.feishu_minutes = meetings
     api = APIRouter(prefix="/api/v1")
@@ -610,6 +619,8 @@ def create_app(data_dir: Path, *, rate_limit=60, qa_model=None, embedder=None, k
     api.include_router(team_routes(teams, current_user))
     api.include_router(space_routes(Space(store), current_user))
     api.include_router(chat_routes(Chat(store, qa), current_user))
+    from harness.schedule.api import schedule_routes
+    api.include_router(schedule_routes(reviews,writing,current_user,personal_schedules))
     if memory is not None:
         from harness.memory.api import memory_routes
         api.include_router(memory_routes(memory, current_user))

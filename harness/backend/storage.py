@@ -19,6 +19,7 @@ from .team_schema import INACTIVE_MESSAGE_PROJECTS_VIEW, MEETING_ARCHIVES_VIEW, 
 from .group_archives import register_archives
 from .meeting_schema import SCHEMA as MEETING_SCHEMA
 from harness.memory.schema import SCHEMA as MEMORY_SCHEMA
+from harness.schedule.schema import SCHEMA as SCHEDULE_SCHEMA
 
 
 OUTBOX_TABLE = """
@@ -239,7 +240,7 @@ class Database:
         with closing(sqlite3.connect(self.path, timeout=5)) as connection:
             connection.execute("PRAGMA journal_mode = WAL")
             connection.executescript(SCHEMA + MIXED_INGESTION_SCHEMA + MATTER_SCHEMA + FEISHU_SCHEMA + TEAM_SCHEMA
-                                     + SPACE_SCHEMA + CHAT_SCHEMA + MEETING_SCHEMA + MEMORY_SCHEMA)
+                                     + SPACE_SCHEMA + CHAT_SCHEMA + MEETING_SCHEMA + MEMORY_SCHEMA + SCHEDULE_SCHEMA)
             with connection:
                 connection.execute("BEGIN IMMEDIATE")
                 self._ensure_outbox(connection)
@@ -260,12 +261,16 @@ class Database:
                     "change_regressions": {"queue_ms": "REAL", "duration_ms": "REAL"},
                     "task_dispatches": {"queue_ms": "REAL", "duration_ms": "REAL"},
                     "qa_chunks": {"char_start": "INTEGER", "char_end": "INTEGER"},
+                    "schedule_reviews": {"created_revision":"INTEGER NOT NULL DEFAULT 0", "reviewed_revision":"INTEGER"},
                 }
                 for table, required in additions.items():
                     columns = {row[1] for row in connection.execute(f"PRAGMA table_info({table})")}
                     for column, type_ in required.items():
                         if column not in columns:
                             connection.execute(f"ALTER TABLE {table} ADD COLUMN {column} {type_}")
+                if connection.execute('SELECT 1 FROM schedule_reviews WHERE created_revision=0 LIMIT 1').fetchone():
+                    revision = connection.execute('UPDATE runtime SET revision=revision+1 WHERE singleton=1 RETURNING revision').fetchone()[0]
+                    connection.execute('UPDATE schedule_reviews SET created_revision=? WHERE created_revision=0',(revision,))
                 activation=connection.execute("SELECT sql FROM sqlite_master WHERE name='space_activate_revision'").fetchone()
                 if activation and ('archived_at' not in activation[0] or 'content_revision' not in activation[0]):
                     connection.execute('DROP TRIGGER space_activate_revision')

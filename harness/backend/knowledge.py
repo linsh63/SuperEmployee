@@ -250,6 +250,9 @@ class ChangeService:
             raise StoreError(422, "explicit_confirmation_required")
         with self.store.database.connect(write=True) as connection:
             change = self._change(connection, actor, change_id, owner=True)
+            from harness.schedule.intake import project_team
+            if project_team(connection,change['project_id']) is not None:
+                raise StoreError(409,'member_review_required')
             previous = self._publication(connection, change_id)
             if previous:
                 immediate = previous["effective_at"] == previous["published_at"]

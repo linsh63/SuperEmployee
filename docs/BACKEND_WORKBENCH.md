@@ -2,6 +2,10 @@
 
 当前阶段只改后端，前端保持稳定。终端和 HTTP API 是主要试用渠道；功能回归、真实模型能力评测和公开基准分别验收，见[评测协议讨论稿](../evaluation/PROTOCOL.md)。
 
+2026-12-16 增加统一写入与 Schedule 后端，可使用 `python -m harness.schedule --help` 试用成员审核、知悉通知和个人提醒／周报任务。接口见[Schedule API](API-SCHEDULE.md)，实现和固定 Dev 诊断见[本轮记录](experiments/unified-writing-schedule.md)。
+
+写入分诊现已增加送审、直接处理和补证三态，补证不自动创建投票项，可用 `writing-recheck` 重查。原60条的新一轮模型评测命令见[分诊评测入口](../evaluation/review_admission/README.md)，本轮尚未运行新的真实模型评测。
+
 可选项目记忆已提供独立的正常登录入口 `python -m harness.memory --help`；部署、权限边界和真实试验见[项目记忆闭环](experiments/project-memory-lifecycle.md)。默认关闭，个人上下文不接入。
 
 最近修复：[正式规则状态与评分契约](experiments/authority-and-scoring.md)。终端与网页 Chat 均会保留经授权、按知识快照确认的发布依据，区分历史提议、现行规则与后续新提议。
@@ -72,4 +76,4 @@ export HARNESS_RERANK_CACHE="$HARNESS_EMBEDDING_CACHE"
 
 先确定首批数据、任务和评分协议，校准后冻结，再保存当前系统基线。以可信聚合指标驱动优化；案例用于失败归因、边界解释和回归补充。运行版本、策略、模型、设备、预算及错误都保留，适配公开任务时说明协议差异。
 
-待确定的业务规则、Bot 策略和反馈语义，在方案定稿前不由终端入口或测试隐式决定。终端 Chat 可以复用服务端显式开启的项目记忆；该功能仍属默认关闭的实验接入，不宣称已证明任务收益。多成员投票与可配置治理尚未实现。
+终端 Chat 可以复用服务端显式开启的项目记忆，该功能仍属默认关闭的实验接入。Schedule 已提供净赞成票达到 2 后锁定的成员审核。团队偏好学习和自适应免审留待后续研发，当前写入采用保守策略。暂未确定的 Bot 策略与反馈语义继续以产品讨论为准。

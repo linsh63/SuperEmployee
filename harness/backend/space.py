@@ -57,6 +57,9 @@ ORIGINAL_ACCESS = f"""
     s.status = 'ready'
     AND s.project_id IN (SELECT value FROM json_each(:team_projects))
     AND NOT EXISTS (SELECT 1 FROM space_sources x WHERE x.source_id = s.id)
+    AND NOT EXISTS (SELECT 1 FROM schedule_review_publications publication
+        JOIN schedule_reviews review ON review.id=publication.review_id
+        WHERE publication.source_id=s.id AND review.status!='approved')
     AND (room_gate.room_id IS NULL OR s.project_id IN (SELECT key FROM json_each(:roles)))
     AND (
         (record_scope.source_id IS NULL AND EXISTS (
@@ -521,6 +524,8 @@ class Space:
             conn.execute("INSERT INTO sources VALUES (?, ?, ?, ?, ?, 'project', ?, 'queued')",
                          (source_id, project, name, digest, source_id, actor["id"]))
             self.store.jobs.enqueue(conn, source_id, actor["id"], request_id)
+            from harness.schedule.intake import enqueue_source
+            enqueue_source(conn,source_id)
             conn.execute("INSERT INTO space_sources VALUES (?, ?, ?, ?)", (source_id, item_id, version, task_id))
         self.store.database.bump_revision(conn)
         return task_id

@@ -332,8 +332,8 @@ class SQLiteRetriever:
         active, active_args = active_version("p", snapshot)
         placeholders = ", ".join("?" for _ in shortlist)
         rows = connection.execute(f"""
-            SELECT c.id, c.source_id, c.ordinal, c.body, s.project_id, s.name, p.version_id,
-                   p.rule_key, p.published_at, p.effective_at,
+            SELECT c.id, c.source_id, c.ordinal, c.body, s.project_id, s.name, s.digest, p.version_id,
+                   p.rule_key, p.published_at, p.effective_at, review_publication.review_id,
                    g.origin, g.container_id, origin.kind AS origin_kind,
                    e.kind AS change_kind, e.occurred_at, e.owner_verified,
                    COALESCE(e.occurred_at, cp.occurred_at) AS record_occurred_at,
@@ -341,6 +341,7 @@ class SQLiteRetriever:
                    me.matter_id, mt.state AS matter_state
             FROM qa_chunks AS c JOIN sources AS s ON s.id = c.source_id
             LEFT JOIN knowledge_publications AS p ON p.source_id = s.id AND {active}
+            LEFT JOIN schedule_review_publications review_publication ON review_publication.source_id=s.id
             LEFT JOIN source_projections AS xp ON xp.source_id = s.id
             LEFT JOIN segments AS g ON g.id = xp.segment_id
             LEFT JOIN containers AS origin ON origin.id = g.container_id
@@ -353,6 +354,7 @@ class SQLiteRetriever:
         """, (*active_args, *shortlist)).fetchall()
         by_id = {row["id"]: row for row in rows}
         applicability = {}
+        team_reviews = {}
         evidence = []
         for item in shortlist:
             row = by_id[item]
@@ -381,6 +383,16 @@ class SQLiteRetriever:
                 "project_id": project, "text": row["body"], "locator": locator,
                 "applicable_project_ids": applicability[source], "knowledge_version_id": row["version_id"],
             }
+            if source not in team_reviews:
+                team_reviews[source] = [dict(review) for review in connection.execute(f"""
+                    SELECT id,statement,CASE WHEN status!='pending' AND reviewed_at<=? AND reviewed_revision<=?
+                        THEN status ELSE 'pending' END AS status FROM schedule_reviews
+                    WHERE source_id=? AND source_digest=? AND queued_at<=? AND created_revision<=?
+                    AND EXISTS (SELECT 1 FROM schedule_review_publications link JOIN sources s ON s.id=link.source_id
+                        WHERE link.review_id=schedule_reviews.id AND {PROJECTION_ACCESS})
+                    ORDER BY queued_at,id""",(snapshot[1],snapshot[0],source,row['digest'],snapshot[1],snapshot[0],actor_id))]
+            if team_reviews[source]:
+                entry['team_reviews'] = team_reviews[source]
             if row['version_id'] is not None:
                 # Only the already-authorized, snapshot-active publication join
                 # can supply these fields. Source prose is never a publication.
@@ -388,6 +400,8 @@ class SQLiteRetriever:
                     'rule_key': row['rule_key'], 'published_at': row['published_at'],
                     'effective_at': row['effective_at'],
                 }
+                if row['review_id']:
+                    entry['rule_publication'].update(authority='member_vote',review_id=row['review_id'])
             if row["origin"]:
                 entry.update(origin_container_id=row["container_id"], origin_start=origin["char_start"],
                              origin_kind=row["origin_kind"])

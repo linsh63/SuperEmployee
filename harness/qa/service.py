@@ -1193,6 +1193,8 @@ class AnswerService:
                         'published_at_cst': _cst_time(publication['published_at']),
                         'effective_at_cst': _cst_time(publication['effective_at']),
                     }
+                    if publication.get('authority') == 'member_vote':
+                        row['rule_publication'].update(authority='member_vote',review_id=publication['review_id'])
             rows.append(row)
         return rows
 
@@ -1230,6 +1232,9 @@ class AnswerService:
                          for item in state["catalog"] if item["id"] in state["projects"]],
             "server_time": iso_time(state["now"]), "knowledge_at": iso_time(state["snapshot"][1]),
         }
+        if any(item.get('team_reviews') or item.get('rule_publication',{}).get('authority') == 'member_vote'
+               for item in evidence):
+            payload['team_review_policy'] = {'method':'member_net_votes','required_net_votes':2}
         if mode != "direct":
             payload.update(
                 evidence=self._response_evidence(state, evidence), required_status=required,

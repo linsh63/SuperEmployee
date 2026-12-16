@@ -197,6 +197,9 @@ class ProjectMemory:
                 AND s.project_id!='shared' AND s.id>? AND NOT EXISTS (
                     SELECT 1 FROM teams t WHERE t.shared_project_id=s.project_id)
                 AND NOT EXISTS (SELECT 1 FROM project_memory_source_settings cfg WHERE cfg.source_id=s.id AND cfg.enabled=0)
+                AND NOT EXISTS (SELECT 1 FROM schedule_review_publications publication
+                    JOIN schedule_reviews review ON review.id=publication.review_id
+                    WHERE publication.source_id=s.id AND review.status!='approved')
                 AND NOT EXISTS (SELECT 1 FROM project_memories m WHERE m.source_id=s.id
                     AND m.project_id=s.project_id AND m.source_digest=s.digest AND m.state NOT IN ('withdrawn','deleted'))
                 ORDER BY s.id LIMIT 50""", (self._discovery_cursor,)).fetchall()
@@ -345,11 +348,18 @@ class ProjectMemory:
         recorded_at = (change['occurred_at'] if change else origin_time[0] if origin_time else
                        imported_time[0] if imported_time else None)
         governed = conn.execute('SELECT 1 FROM governed_sources WHERE source_id=?', (source['id'],)).fetchone()
-        return {'source_id': source['id'], 'project_id': source['project_id'], 'source_digest': source['digest'],
+        review = conn.execute("""SELECT review.id,review.status,review.version_id FROM schedule_review_publications publication
+            JOIN schedule_reviews review ON review.id=publication.review_id WHERE publication.source_id=?""",
+            (source['id'],)).fetchone()
+        metadata = {'source_id': source['id'], 'project_id': source['project_id'], 'source_digest': source['digest'],
                 'recorded_at': recorded_at, 'governed_candidate': bool(governed),
                 'claim_kind': change['kind'] if change else 'source_record',
                 'owner_verified': bool(change['owner_verified']) if change else False,
                 'occurred_at': change['occurred_at'] if change else None}
+        if review is not None:
+            metadata.update(review_id=review['id'],review_status=review['status'],version_id=review['version_id'],
+                            publication_authority='member_vote' if review['status']=='approved' else None)
+        return metadata
 
     def _visible(self, conn, actor, project, channel, snapshot=None, role_ceiling=None):
         from harness.qa.retrieval import scope_filter

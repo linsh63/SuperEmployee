@@ -107,6 +107,9 @@ class InboxService:
         if matter["state"] != "open":
             return
         project = matter["project_id"]
+        from harness.schedule.intake import project_team
+        if project_team(connection,project) is not None:
+            return
         owners = connection.execute("SELECT id FROM users WHERE is_admin = 1") if project == SHARED_PROJECT else (
             connection.execute("SELECT user_id FROM memberships WHERE project_id = ? AND role = 'owner'", (project,))
         )
