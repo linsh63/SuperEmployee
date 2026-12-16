@@ -6,6 +6,8 @@ from tempfile import TemporaryDirectory
 import unittest
 from uuid import uuid4
 import re
+import os
+from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 from harness.backend import create_app
@@ -50,7 +52,9 @@ class ScheduleFixture(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
         self.model = WritingModel()
-        self.app = create_app(self.root, qa_model=self.model, embedder=Embedding())
+        # This fixture deliberately exercises the retained experimental three-way path.
+        with patch.dict(os.environ,{'HARNESS_WRITE_ADMISSION_MODE':'three_way'}):
+            self.app = create_app(self.root, qa_model=self.model, embedder=Embedding())
         self.client = self.enterContext(TestClient(self.app))
         self.store = self.app.state.store
         self.owner = self.store.create_user('owner@schedule.test', 'fixture-password')

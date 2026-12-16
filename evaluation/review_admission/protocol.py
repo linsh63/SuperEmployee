@@ -26,6 +26,7 @@ def parse_current(raw,payload):
 def implementation():
     root=Path(__file__).resolve().parents[2]
     files=[*Path(__file__).parent.glob('*.py'),root/'harness/schedule/admission.py',
+           root/'harness/schedule/baseline.py',
            root/'harness/schedule/context.py',root/'harness/schedule/writing.py',root/'harness/qa/providers.py',
            root/'harness/ingestion/classifier.py']
     return {str(p.relative_to(root)):file_hash(p) for p in sorted(files)}
@@ -63,7 +64,8 @@ def prepare(inputs,reference,output):
     plan={'version':VERSION,'ids':ids,'records':len(ids),'arms':list(ARMS),
           'input_sha256':file_hash(output/'inputs.json'),'reference_sha256':file_hash(output/'reference.json'),
           'implementation':implementation(),'prompt_version':PROMPT_VERSION,'prompt_sha256':digest(WRITE_PROMPT),
-          'scope':'Fixed original Dev component; current production prompt/schema/guards/context selection, but frozen source context and no real DB registry. Not whole-system or public benchmark.',
+          'scope':'Fixed original Dev component; legacy shares the production baseline, current shares the opt-in three-way prompt/schema/guards/context selection. Frozen source context, no real DB registry; not whole-system or public benchmark.',
+          'production_default':'baseline; the current arm remains the explicit three_way experiment',
           'annotation_provenance':refs.get('provenance','Provided reference; no independent-human claim'),
           'annotation_independence':json.loads(audit.read_text()) if audit.exists() else None,
           'old_results':'Retained; old type-mapping 66.7% is not a comparable admission score.',

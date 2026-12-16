@@ -1,5 +1,6 @@
 """Transactional three-way write admission; raw source import remains independent."""
 import json
+import os
 from time import time
 
 from harness.backend.store import StoreError, identifier
@@ -8,11 +9,16 @@ from .admission import Assessment, Claim, PROMPT_VERSION, WRITE_PROMPT, aggregat
 from .context import collect_context
 from .intake import enqueue_source
 from .reviews import ReviewService
+from . import baseline
+from . import layered
 
 
 class WritingService:
-    def __init__(self, store, model, *, clock=time):
+    def __init__(self, store, model, *, clock=time, admission_mode=None):
         self.store,self.model,self.clock = store,model,clock
+        self.admission_mode=admission_mode if admission_mode is not None else os.environ.get('HARNESS_WRITE_ADMISSION_MODE','baseline')
+        if self.admission_mode not in {'baseline','three_way','layered'}:
+            raise ValueError('Unknown write admission mode')
         self.reviews = ReviewService(store,clock=clock)
 
     def submit(self, actor, source_id):
@@ -40,8 +46,9 @@ class WritingService:
             return {**{key:row[key] for key in ('source_id','project_id','status','attempts','error','queued_at','completed_at')},
                     'admission':result.get('admission'),'missing_context':result.get('missing_context',[]),
                     'units':result.get('units',[]),'review_ids':result.get('review_ids',[]),
+                    'candidate_count':result.get('candidate_count',0),'state_requests':result.get('state_requests',[]),
                     'context_state':'waiting' if result.get('missing_context') else None,
-                    'prompt_version':result.get('prompt_version')}
+                    'prompt_version':result.get('prompt_version'),'admission_mode':result.get('admission_mode')}
 
     def retry(self, actor, source_id):
         return self._requeue(actor,source_id,context_only=False)
@@ -99,6 +106,16 @@ class WritingService:
         job = self._claim()
         if job is None:
             return False
+        previous=json.loads(job.get('result') or '{}')
+        mode=self.admission_mode
+        if job['attempts']>1:
+            if previous.get('admission_mode') in {'baseline','three_way','layered'}:
+                mode=previous['admission_mode']
+            elif previous.get('prompt_version')==PROMPT_VERSION:
+                mode='three_way'
+        policy=layered if mode=='layered' else baseline if mode=='baseline' else None
+        prompt=policy.WRITE_PROMPT if policy else WRITE_PROMPT
+        prompt_version=policy.PROMPT_VERSION if policy else PROMPT_VERSION
         units,calls,dependencies,payloads = [],[],{},[]
         failure = None
         try:
@@ -113,16 +130,21 @@ class WritingService:
                 target = body[part.char_start:part.char_end]
                 with self.store.database.connect() as connection:
                     actor,source,_ = self._read(connection,job)
-                    payload,used = collect_context(self.store,self.reviews,connection,actor,source,target,
-                        now=self.clock(),previous=body[:part.char_start]) if not known_fact else ({'text':target}, {})
+                    if known_fact:
+                        payload,used={'text':target},{}
+                    elif policy:
+                        payload,used=policy.payload(target),{}
+                    else:
+                        payload,used=collect_context(self.store,self.reviews,connection,actor,source,target,
+                            now=self.clock(),previous=body[:part.char_start])
                 dependencies.update(used)
                 if known_fact:
                     outcomes = [{'admission':'no_review','kind':'fact','quote':target,'reason':'复用已确定的普通事实分类',
                                  'claim':None,'missing_context':[],'existing_review_id':None}]
                 else:
-                    raw,usage = self.model.complete_json('assess_write',WRITE_PROMPT,payload,max_tokens=2800)
+                    raw,usage = self.model.complete_json('assess_write',prompt,payload,max_tokens=1800 if mode=='baseline' else 2400 if mode=='layered' else 2800)
                     calls.append(usage)
-                    outcomes = validate_assessment(raw,payload)
+                    outcomes = policy.validate_assessment(raw,payload) if policy else validate_assessment(raw,payload)
                 payloads.append({'input_sha256':fingerprint(payload),'context_source_ids':sorted(used),
                                  'target_start':part.char_start,'target_end':part.char_end,
                                  'review_snapshots':payload.get('supplied_reviews',[]),
@@ -147,6 +169,8 @@ class WritingService:
                 try:
                     connection.execute('SAVEPOINT write_finalize')
                     actor,source,_ = self._read(connection,job)
+                    if mode=='layered':
+                        dependencies.update(layered.resolve_state_requests(self.store,self.reviews,connection,actor,source,units))
                     for key,digest in dependencies.items():
                         current = self.store._source(connection,actor,key)
                         if current['digest']!=digest or current['status']!='ready':
@@ -189,7 +213,9 @@ class WritingService:
                     connection.execute('ROLLBACK TO write_finalize');connection.execute('RELEASE write_finalize')
                     failure = error.code
             missing = list(dict.fromkeys(value for outcome in units for value in outcome['missing_context']))
-            result = {'policy':'low_autonomy','prompt_version':PROMPT_VERSION,'source_digest':job['source_digest'],
+            result = {'policy':'low_autonomy','prompt_version':prompt_version,'admission_mode':mode,'source_digest':job['source_digest'],
+                      'candidate_count':sum(u['claim'] is not None for u in units),
+                      'state_requests':[u['state_request'] for u in units if u.get('state_request')],
                       'admission':aggregate(units) if units and not failure else None,'missing_context':missing,
                       'review_ids':sorted(set(ids)) if not failure else [],'usage':calls,'units':units,'inputs':payloads,
                       'project_binding_used':True}

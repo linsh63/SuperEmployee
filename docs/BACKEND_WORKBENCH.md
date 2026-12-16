@@ -4,7 +4,9 @@
 
 2026-12-16 增加统一写入与 Schedule 后端，可使用 `python -m harness.schedule --help` 试用成员审核、知悉通知和个人提醒／周报任务。接口见[Schedule API](API-SCHEDULE.md)，实现和固定 Dev 诊断见[本轮记录](experiments/unified-writing-schedule.md)。
 
-写入分诊现已增加送审、直接处理和补证三态，补证不自动创建投票项，可用 `writing-recheck` 重查。原60条的新一轮模型评测命令见[分诊评测入口](../evaluation/review_admission/README.md)，本轮尚未运行新的真实模型评测。
+写入分诊已恢复旧单条方案为新任务默认，三态保留为显式实验模式。补证不自动创建投票项，可用 `writing-recheck` 按原模式重查。阶段边界见[恢复基线](experiments/admission-baseline-stage1.md)。[评测入口](../evaluation/review_admission/README.md)中 `legacy` 对应生产基线、`current` 对应三态实验；阶段一不启动新模型评测。
+
+后续已完成[分层冻结版](experiments/admission-layered-freeze.md)：独立识别候选与状态请求，原60条各跑两次对照。召回与补证识别增加，但误送审也增加，稳定基线继续默认，分层仅显式实验。本轮已停止继续调参。
 
 可选项目记忆已提供独立的正常登录入口 `python -m harness.memory --help`；部署、权限边界和真实试验见[项目记忆闭环](experiments/project-memory-lifecycle.md)。默认关闭，个人上下文不接入。
 

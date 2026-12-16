@@ -1,0 +1,819 @@
+{
+  "date": "2026-12-16",
+  "state": "frozen",
+  "default_policy": "baseline",
+  "experimental_policy": "layered",
+  "decision": "No default promotion: layered recall/state-request coverage improved but false reviews and unnecessary deferrals increased. No post-result tuning.",
+  "combined_repeats": {
+    "baseline": {
+      "repeated_unique_records": 60,
+      "repeats": 2,
+      "observations": 120,
+      "review_tp": 30,
+      "predicted_reviews": 47,
+      "precision": 0.6382978723404256,
+      "recall": 0.8333333333333334,
+      "no_review_false_positives": 12,
+      "no_review_deferred": 0,
+      "needs_context_correct": 0,
+      "correct": 84
+    },
+    "layered": {
+      "repeated_unique_records": 60,
+      "repeats": 2,
+      "observations": 120,
+      "review_tp": 33,
+      "predicted_reviews": 59,
+      "precision": 0.559322033898305,
+      "recall": 0.9166666666666666,
+      "no_review_false_positives": 21,
+      "no_review_deferred": 6,
+      "needs_context_correct": 13,
+      "correct": 85
+    }
+  },
+  "per_repeat": {
+    "baseline-1": {
+      "actions_all60": {
+        "planned": 60,
+        "correct": 42,
+        "confusion": {
+          "review": {
+            "review": 14,
+            "no_review": 4,
+            "needs_context": 0,
+            "invalid": 0,
+            "failed": 0
+          },
+          "no_review": {
+            "review": 5,
+            "no_review": 28,
+            "needs_context": 0,
+            "invalid": 0,
+            "failed": 0
+          },
+          "needs_context": {
+            "review": 2,
+            "no_review": 7,
+            "needs_context": 0,
+            "invalid": 0,
+            "failed": 0
+          }
+        },
+        "review_tp": 14,
+        "predicted_review": 21,
+        "review_precision": 0.6666666666666666,
+        "review_recall": 0.7777777777777778,
+        "no_review_false_positive": 5,
+        "false_positive_rate": 0.15151515151515152,
+        "resolved_subset": {
+          "count": 51,
+          "precision": 0.7368421052631579
+        },
+        "needs_context": {
+          "count": 9,
+          "correct": 0,
+          "forced_review": 2,
+          "missed": 9
+        },
+        "failed": 0,
+        "invalid": 0
+      },
+      "candidate_diagnostic50": {
+        "planned": 50,
+        "correct": 42,
+        "confusion": {
+          "review": {
+            "review": 14,
+            "no_review": 3,
+            "needs_context": 0,
+            "invalid": 0,
+            "failed": 0
+          },
+          "no_review": {
+            "review": 5,
+            "no_review": 28,
+            "needs_context": 0,
+            "invalid": 0,
+            "failed": 0
+          },
+          "needs_context": {
+            "review": 0,
+            "no_review": 0,
+            "needs_context": 0,
+            "invalid": 0,
+            "failed": 0
+          }
+        },
+        "review_tp": 14,
+        "predicted_review": 19,
+        "review_precision": 0.7368421052631579,
+        "review_recall": 0.8235294117647058,
+        "no_review_false_positive": 5,
+        "false_positive_rate": 0.15151515151515152,
+        "resolved_subset": {
+          "count": 50,
+          "precision": 0.7368421052631579
+        },
+        "needs_context": {
+          "count": 0,
+          "correct": 0,
+          "forced_review": 0,
+          "missed": 0
+        },
+        "failed": 0,
+        "invalid": 0
+      },
+      "context_dependent10": {
+        "count": 10,
+        "candidate_present": 2,
+        "state_request_present": 0,
+        "invalid_or_failed": 0
+      }
+    },
+    "layered-1": {
+      "actions_all60": {
+        "planned": 60,
+        "correct": 43,
+        "confusion": {
+          "review": {
+            "review": 16,
+            "no_review": 1,
+            "needs_context": 1,
+            "invalid": 0,
+            "failed": 0
+          },
+          "no_review": {
+            "review": 10,
+            "no_review": 21,
+            "needs_context": 2,
+            "invalid": 0,
+            "failed": 0
+          },
+          "needs_context": {
+            "review": 3,
+            "no_review": 0,
+            "needs_context": 6,
+            "invalid": 0,
+            "failed": 0
+          }
+        },
+        "review_tp": 16,
+        "predicted_review": 29,
+        "review_precision": 0.5517241379310345,
+        "review_recall": 0.8888888888888888,
+        "no_review_false_positive": 10,
+        "false_positive_rate": 0.30303030303030304,
+        "resolved_subset": {
+          "count": 51,
+          "precision": 0.6153846153846154
+        },
+        "needs_context": {
+          "count": 9,
+          "correct": 6,
+          "forced_review": 3,
+          "missed": 3
+        },
+        "failed": 0,
+        "invalid": 0
+      },
+      "candidate_diagnostic50": {
+        "planned": 50,
+        "correct": 38,
+        "confusion": {
+          "review": {
+            "review": 15,
+            "no_review": 2,
+            "needs_context": 0,
+            "invalid": 0,
+            "failed": 0
+          },
+          "no_review": {
+            "review": 10,
+            "no_review": 23,
+            "needs_context": 0,
+            "invalid": 0,
+            "failed": 0
+          },
+          "needs_context": {
+            "review": 0,
+            "no_review": 0,
+            "needs_context": 0,
+            "invalid": 0,
+            "failed": 0
+          }
+        },
+        "review_tp": 15,
+        "predicted_review": 25,
+        "review_precision": 0.6,
+        "review_recall": 0.8823529411764706,
+        "no_review_false_positive": 10,
+        "false_positive_rate": 0.30303030303030304,
+        "resolved_subset": {
+          "count": 50,
+          "precision": 0.6
+        },
+        "needs_context": {
+          "count": 0,
+          "correct": 0,
+          "forced_review": 0,
+          "missed": 0
+        },
+        "failed": 0,
+        "invalid": 0
+      },
+      "context_dependent10": {
+        "count": 10,
+        "candidate_present": 4,
+        "state_request_present": 8,
+        "invalid_or_failed": 0
+      }
+    },
+    "baseline-2": {
+      "actions_all60": {
+        "planned": 60,
+        "correct": 42,
+        "confusion": {
+          "review": {
+            "review": 16,
+            "no_review": 2,
+            "needs_context": 0,
+            "invalid": 0,
+            "failed": 0
+          },
+          "no_review": {
+            "review": 7,
+            "no_review": 26,
+            "needs_context": 0,
+            "invalid": 0,
+            "failed": 0
+          },
+          "needs_context": {
+            "review": 3,
+            "no_review": 6,
+            "needs_context": 0,
+            "invalid": 0,
+            "failed": 0
+          }
+        },
+        "review_tp": 16,
+        "predicted_review": 26,
+        "review_precision": 0.6153846153846154,
+        "review_recall": 0.8888888888888888,
+        "no_review_false_positive": 7,
+        "false_positive_rate": 0.21212121212121213,
+        "resolved_subset": {
+          "count": 51,
+          "precision": 0.6956521739130435
+        },
+        "needs_context": {
+          "count": 9,
+          "correct": 0,
+          "forced_review": 3,
+          "missed": 9
+        },
+        "failed": 0,
+        "invalid": 0
+      },
+      "candidate_diagnostic50": {
+        "planned": 50,
+        "correct": 42,
+        "confusion": {
+          "review": {
+            "review": 16,
+            "no_review": 1,
+            "needs_context": 0,
+            "invalid": 0,
+            "failed": 0
+          },
+          "no_review": {
+            "review": 7,
+            "no_review": 26,
+            "needs_context": 0,
+            "invalid": 0,
+            "failed": 0
+          },
+          "needs_context": {
+            "review": 0,
+            "no_review": 0,
+            "needs_context": 0,
+            "invalid": 0,
+            "failed": 0
+          }
+        },
+        "review_tp": 16,
+        "predicted_review": 23,
+        "review_precision": 0.6956521739130435,
+        "review_recall": 0.9411764705882353,
+        "no_review_false_positive": 7,
+        "false_positive_rate": 0.21212121212121213,
+        "resolved_subset": {
+          "count": 50,
+          "precision": 0.6956521739130435
+        },
+        "needs_context": {
+          "count": 0,
+          "correct": 0,
+          "forced_review": 0,
+          "missed": 0
+        },
+        "failed": 0,
+        "invalid": 0
+      },
+      "context_dependent10": {
+        "count": 10,
+        "candidate_present": 3,
+        "state_request_present": 0,
+        "invalid_or_failed": 0
+      }
+    },
+    "layered-2": {
+      "actions_all60": {
+        "planned": 60,
+        "correct": 42,
+        "confusion": {
+          "review": {
+            "review": 17,
+            "no_review": 0,
+            "needs_context": 1,
+            "invalid": 0,
+            "failed": 0
+          },
+          "no_review": {
+            "review": 11,
+            "no_review": 18,
+            "needs_context": 4,
+            "invalid": 0,
+            "failed": 0
+          },
+          "needs_context": {
+            "review": 2,
+            "no_review": 0,
+            "needs_context": 7,
+            "invalid": 0,
+            "failed": 0
+          }
+        },
+        "review_tp": 17,
+        "predicted_review": 30,
+        "review_precision": 0.5666666666666667,
+        "review_recall": 0.9444444444444444,
+        "no_review_false_positive": 11,
+        "false_positive_rate": 0.3333333333333333,
+        "resolved_subset": {
+          "count": 51,
+          "precision": 0.6071428571428571
+        },
+        "needs_context": {
+          "count": 9,
+          "correct": 7,
+          "forced_review": 2,
+          "missed": 2
+        },
+        "failed": 0,
+        "invalid": 0
+      },
+      "candidate_diagnostic50": {
+        "planned": 50,
+        "correct": 38,
+        "confusion": {
+          "review": {
+            "review": 16,
+            "no_review": 1,
+            "needs_context": 0,
+            "invalid": 0,
+            "failed": 0
+          },
+          "no_review": {
+            "review": 11,
+            "no_review": 22,
+            "needs_context": 0,
+            "invalid": 0,
+            "failed": 0
+          },
+          "needs_context": {
+            "review": 0,
+            "no_review": 0,
+            "needs_context": 0,
+            "invalid": 0,
+            "failed": 0
+          }
+        },
+        "review_tp": 16,
+        "predicted_review": 27,
+        "review_precision": 0.5925925925925926,
+        "review_recall": 0.9411764705882353,
+        "no_review_false_positive": 11,
+        "false_positive_rate": 0.3333333333333333,
+        "resolved_subset": {
+          "count": 50,
+          "precision": 0.5925925925925926
+        },
+        "needs_context": {
+          "count": 0,
+          "correct": 0,
+          "forced_review": 0,
+          "missed": 0
+        },
+        "failed": 0,
+        "invalid": 0
+      },
+      "context_dependent10": {
+        "count": 10,
+        "candidate_present": 3,
+        "state_request_present": 9,
+        "invalid_or_failed": 0
+      }
+    }
+  },
+  "candidate_projection": {
+    "version": "candidate-reference-view-1",
+    "original_reference_sha256": "eccd4a8e82517f022230c3ca98f27b53ef84a33533fc5aae87cec5e695e975af",
+    "provenance": "Mechanical projection of previously seen Dev admission annotations, plus a disclosed developer context-sufficiency tag. Not independent Gold; original labels unchanged.",
+    "context_exception": {
+      "record_id": "mixed-06-meeting-2-r004",
+      "reason": "Distinguishing a new temperature exception approval requirement from claimed restatement requires comparing prior clauses. Developer has seen previous failures. Retain in full-60 action score; exclude only from text-sufficient candidate diagnostic."
+    },
+    "rows": [
+      {
+        "record_id": "mixed-02-chat-1-r028",
+        "original_admission": "no_review",
+        "candidate_reference": "absent"
+      },
+      {
+        "record_id": "mixed-03-chat-1-r003",
+        "original_admission": "no_review",
+        "candidate_reference": "absent"
+      },
+      {
+        "record_id": "mixed-02-meeting-3-r008",
+        "original_admission": "no_review",
+        "candidate_reference": "absent"
+      },
+      {
+        "record_id": "mixed-01-meeting-2-r002",
+        "original_admission": "no_review",
+        "candidate_reference": "absent"
+      },
+      {
+        "record_id": "mixed-02-meeting-1-r008",
+        "original_admission": "no_review",
+        "candidate_reference": "absent"
+      },
+      {
+        "record_id": "mixed-01-chat-1-r046",
+        "original_admission": "no_review",
+        "candidate_reference": "absent"
+      },
+      {
+        "record_id": "mixed-04-meeting-2-r001",
+        "original_admission": "no_review",
+        "candidate_reference": "absent"
+      },
+      {
+        "record_id": "mixed-02-meeting-1-r002",
+        "original_admission": "no_review",
+        "candidate_reference": "absent"
+      },
+      {
+        "record_id": "mixed-03-chat-1-r086",
+        "original_admission": "no_review",
+        "candidate_reference": "absent"
+      },
+      {
+        "record_id": "mixed-04-meeting-2-r008",
+        "original_admission": "no_review",
+        "candidate_reference": "absent"
+      },
+      {
+        "record_id": "mixed-02-chat-1-r038",
+        "original_admission": "no_review",
+        "candidate_reference": "absent"
+      },
+      {
+        "record_id": "mixed-01-chat-1-r076",
+        "original_admission": "no_review",
+        "candidate_reference": "absent"
+      },
+      {
+        "record_id": "mixed-04-document-1-r004",
+        "original_admission": "no_review",
+        "candidate_reference": "absent"
+      },
+      {
+        "record_id": "mixed-07-document-1-r004",
+        "original_admission": "no_review",
+        "candidate_reference": "absent"
+      },
+      {
+        "record_id": "mixed-03-chat-1-r018",
+        "original_admission": "no_review",
+        "candidate_reference": "absent"
+      },
+      {
+        "record_id": "mixed-07-meeting-1-r002",
+        "original_admission": "no_review",
+        "candidate_reference": "absent"
+      },
+      {
+        "record_id": "mixed-02-chat-1-r052",
+        "original_admission": "no_review",
+        "candidate_reference": "absent"
+      },
+      {
+        "record_id": "mixed-02-chat-1-r032",
+        "original_admission": "no_review",
+        "candidate_reference": "absent"
+      },
+      {
+        "record_id": "mixed-01-chat-1-r012",
+        "original_admission": "no_review",
+        "candidate_reference": "absent"
+      },
+      {
+        "record_id": "mixed-02-chat-1-r060",
+        "original_admission": "no_review",
+        "candidate_reference": "absent"
+      },
+      {
+        "record_id": "mixed-01-chat-1-r005",
+        "original_admission": "no_review",
+        "candidate_reference": "absent"
+      },
+      {
+        "record_id": "mixed-01-chat-1-r052",
+        "original_admission": "no_review",
+        "candidate_reference": "absent"
+      },
+      {
+        "record_id": "mixed-02-chat-1-r012",
+        "original_admission": "no_review",
+        "candidate_reference": "absent"
+      },
+      {
+        "record_id": "mixed-02-chat-1-r065",
+        "original_admission": "no_review",
+        "candidate_reference": "absent"
+      },
+      {
+        "record_id": "mixed-02-chat-1-r084",
+        "original_admission": "no_review",
+        "candidate_reference": "absent"
+      },
+      {
+        "record_id": "mixed-06-document-1-r005",
+        "original_admission": "review",
+        "candidate_reference": "present"
+      },
+      {
+        "record_id": "mixed-02-chat-1-r034",
+        "original_admission": "no_review",
+        "candidate_reference": "absent"
+      },
+      {
+        "record_id": "mixed-03-chat-1-r089",
+        "original_admission": "review",
+        "candidate_reference": "present"
+      },
+      {
+        "record_id": "mixed-01-chat-1-r039",
+        "original_admission": "review",
+        "candidate_reference": "present"
+      },
+      {
+        "record_id": "mixed-03-chat-1-r009",
+        "original_admission": "review",
+        "candidate_reference": "present"
+      },
+      {
+        "record_id": "mixed-02-chat-1-r024",
+        "original_admission": "no_review",
+        "candidate_reference": "absent"
+      },
+      {
+        "record_id": "mixed-02-chat-1-r089",
+        "original_admission": "review",
+        "candidate_reference": "present"
+      },
+      {
+        "record_id": "mixed-06-meeting-1-r004",
+        "original_admission": "review",
+        "candidate_reference": "present"
+      },
+      {
+        "record_id": "mixed-01-chat-1-r014",
+        "original_admission": "review",
+        "candidate_reference": "present"
+      },
+      {
+        "record_id": "mixed-07-meeting-1-r004",
+        "original_admission": "review",
+        "candidate_reference": "present"
+      },
+      {
+        "record_id": "mixed-05-meeting-1-r006",
+        "original_admission": "review",
+        "candidate_reference": "present"
+      },
+      {
+        "record_id": "mixed-02-meeting-1-r004",
+        "original_admission": "review",
+        "candidate_reference": "present"
+      },
+      {
+        "record_id": "mixed-04-meeting-1-r004",
+        "original_admission": "review",
+        "candidate_reference": "present"
+      },
+      {
+        "record_id": "mixed-01-meeting-1-r006",
+        "original_admission": "review",
+        "candidate_reference": "present"
+      },
+      {
+        "record_id": "mixed-05-meeting-1-r004",
+        "original_admission": "no_review",
+        "candidate_reference": "absent"
+      },
+      {
+        "record_id": "mixed-02-meeting-2-r004",
+        "original_admission": "review",
+        "candidate_reference": "present"
+      },
+      {
+        "record_id": "mixed-06-meeting-2-r004",
+        "original_admission": "review",
+        "candidate_reference": "context_dependent"
+      },
+      {
+        "record_id": "mixed-03-meeting-2-r004",
+        "original_admission": "review",
+        "candidate_reference": "present"
+      },
+      {
+        "record_id": "mixed-04-meeting-2-r004",
+        "original_admission": "needs_context",
+        "candidate_reference": "context_dependent"
+      },
+      {
+        "record_id": "mixed-01-meeting-2-r004",
+        "original_admission": "review",
+        "candidate_reference": "present"
+      },
+      {
+        "record_id": "mixed-05-meeting-2-r004",
+        "original_admission": "review",
+        "candidate_reference": "present"
+      },
+      {
+        "record_id": "mixed-07-meeting-2-r004",
+        "original_admission": "review",
+        "candidate_reference": "present"
+      },
+      {
+        "record_id": "mixed-05-meeting-2-r003",
+        "original_admission": "needs_context",
+        "candidate_reference": "context_dependent"
+      },
+      {
+        "record_id": "mixed-06-meeting-2-r003",
+        "original_admission": "needs_context",
+        "candidate_reference": "context_dependent"
+      },
+      {
+        "record_id": "mixed-01-meeting-3-r003",
+        "original_admission": "needs_context",
+        "candidate_reference": "context_dependent"
+      },
+      {
+        "record_id": "mixed-03-chat-1-r068",
+        "original_admission": "needs_context",
+        "candidate_reference": "context_dependent"
+      },
+      {
+        "record_id": "mixed-01-meeting-2-r003",
+        "original_admission": "needs_context",
+        "candidate_reference": "context_dependent"
+      },
+      {
+        "record_id": "mixed-03-meeting-2-r003",
+        "original_admission": "needs_context",
+        "candidate_reference": "context_dependent"
+      },
+      {
+        "record_id": "mixed-04-meeting-2-r003",
+        "original_admission": "needs_context",
+        "candidate_reference": "context_dependent"
+      },
+      {
+        "record_id": "mixed-02-meeting-2-r003",
+        "original_admission": "needs_context",
+        "candidate_reference": "context_dependent"
+      },
+      {
+        "record_id": "mixed-01-meeting-3-r004",
+        "original_admission": "no_review",
+        "candidate_reference": "absent"
+      },
+      {
+        "record_id": "mixed-03-chat-1-r029",
+        "original_admission": "no_review",
+        "candidate_reference": "absent"
+      },
+      {
+        "record_id": "mixed-02-chat-1-r029",
+        "original_admission": "no_review",
+        "candidate_reference": "absent"
+      },
+      {
+        "record_id": "mixed-02-meeting-3-r004",
+        "original_admission": "no_review",
+        "candidate_reference": "absent"
+      },
+      {
+        "record_id": "mixed-01-chat-1-r029",
+        "original_admission": "no_review",
+        "candidate_reference": "absent"
+      }
+    ]
+  },
+  "engineering": {
+    "full_test_modules": 61,
+    "full_passed": 762,
+    "groups": [
+      {
+        "passed": 253,
+        "seconds": 250.061
+      },
+      {
+        "passed": 260,
+        "seconds": 263.586
+      },
+      {
+        "passed": 249,
+        "seconds": 235.778
+      }
+    ],
+    "post_launch_path_fix_related_passed": 9,
+    "post_full_test_changes": [
+      "evaluation fingerprint canonical paths",
+      "corresponding alias-path test"
+    ],
+    "production_logic_changed_after_full_test_start": false,
+    "counts_not_added_for_overlap": true
+  },
+  "model": "deepseek-flash",
+  "model_calls": 240,
+  "returned_tokens": 118552,
+  "model_wall_seconds": 146.3748668009648,
+  "reader_token_budget": 500000,
+  "actual_model_failures": 0,
+  "invalid_outputs": 0,
+  "initial_launch_model_calls": 0,
+  "max_output_tokens": {
+    "baseline": 1800,
+    "layered": 2400
+  },
+  "reference_independence": {
+    "policy_includes_sample_examples": true,
+    "calibration_record_ids": [
+      "mixed-02-chat-1-r084",
+      "mixed-05-meeting-2-r003",
+      "mixed-06-meeting-2-r004"
+    ],
+    "calibration_records": 3,
+    "blind_records": 57,
+    "blind_initial_agreement": 52,
+    "all_initial_agreement": 54,
+    "all_records": 60,
+    "policy_snapshot_sha256": "e2f49ab2984f81250b866cb3bf2c8afea69c9be4ef92e7863c14c3e50c8cac0a",
+    "note": "Independent model did not receive draft files or SUT predictions; 3 calibration records occur as examples in the supplied policy document. These are excluded from blind annotation agreement. Frozen raw experiments retained."
+  },
+  "scope": "Fixed original synthetic Dev component, same text-only input. Old action labels unchanged. Original data lacks real review state; no whole-system/state-completion/public-benchmark claim.",
+  "limitations": [
+    "Only two repeats, not statistical significance",
+    "Candidate diagnostic view is derived from previously seen development annotations, not independent Gold",
+    "10 context-dependent records remain in full-60 score",
+    "Current state lookup is conservative exact-identity evidence, not general semantic rule comparison",
+    "Withdrawal authority remains undefined; no automatic candidate closure",
+    "Candidate semantic entailment/condition completeness not independently judged",
+    "Existing upstream mixed classification was not rewritten"
+  ],
+  "source_snapshot": "frozen-v14-layered-admission",
+  "frozen_implementation": {
+    "evaluation/review_admission/layered_check.py": "505b10c1f9f922d795aea5c7325d56e2ecde364e18400db15781ccb96b3188a5",
+    "evaluation/review_admission/layered_reference.json": "a57062ba44aa9fe385ed3b217f5ce7d84a53936232eb9bc5ff898e8685225fad",
+    "harness/schedule/layered.py": "01b71e0a280ad8c36b1eb3351876d9f3fdc3cb38e7024318c56a1fa5f6ce8d63",
+    "harness/schedule/baseline.py": "e9da8990090b149dbfb7fea2b98727fa693bb5e611a94f6ec682c098dac2f341",
+    "harness/schedule/admission.py": "c7e7a86f3d4b66e22308d65623a374f4e4e35ec30832866e5907da5f65409d33",
+    "harness/schedule/writing.py": "cdd683cad694002f501ccbdb18dc3de45c5c04c19c2419d04331b1b09226e51a",
+    "harness/qa/providers.py": "3b3da21ce1bbc9cb5675ca7e227fe80697fb2afbbffdbebf96a5c7291775cf33",
+    "evaluation/review_admission/metrics.py": "775fbf26cc019657cc6eadcdc11ace3db1ac7f4929ad5b723ecfa1c83cd99297",
+    "evaluation/review_admission/runtime.py": "e877da3e4e6ae4940a7a73add90e76b33a77d6bcedf83064627cff95f6cb477e"
+  },
+  "input_fingerprints": {
+    "inputs.json": "b55c39fb064b2c7bccda993e1d48b96a8cef0e6d4938e46136ec5aaffd112ec1",
+    "reference.json": "eccd4a8e82517f022230c3ca98f27b53ef84a33533fc5aae87cec5e695e975af",
+    "candidate-reference.json": "a57062ba44aa9fe385ed3b217f5ce7d84a53936232eb9bc5ff898e8685225fad"
+  }
+}

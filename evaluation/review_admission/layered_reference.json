@@ -1,0 +1,311 @@
+{
+  "version": "candidate-reference-view-1",
+  "original_reference_sha256": "eccd4a8e82517f022230c3ca98f27b53ef84a33533fc5aae87cec5e695e975af",
+  "provenance": "Mechanical projection of previously seen Dev admission annotations, plus a disclosed developer context-sufficiency tag. Not independent Gold; original labels unchanged.",
+  "context_exception": {
+    "record_id": "mixed-06-meeting-2-r004",
+    "reason": "Distinguishing a new temperature exception approval requirement from claimed restatement requires comparing prior clauses. Developer has seen previous failures. Retain in full-60 action score; exclude only from text-sufficient candidate diagnostic."
+  },
+  "rows": [
+    {
+      "record_id": "mixed-02-chat-1-r028",
+      "original_admission": "no_review",
+      "candidate_reference": "absent"
+    },
+    {
+      "record_id": "mixed-03-chat-1-r003",
+      "original_admission": "no_review",
+      "candidate_reference": "absent"
+    },
+    {
+      "record_id": "mixed-02-meeting-3-r008",
+      "original_admission": "no_review",
+      "candidate_reference": "absent"
+    },
+    {
+      "record_id": "mixed-01-meeting-2-r002",
+      "original_admission": "no_review",
+      "candidate_reference": "absent"
+    },
+    {
+      "record_id": "mixed-02-meeting-1-r008",
+      "original_admission": "no_review",
+      "candidate_reference": "absent"
+    },
+    {
+      "record_id": "mixed-01-chat-1-r046",
+      "original_admission": "no_review",
+      "candidate_reference": "absent"
+    },
+    {
+      "record_id": "mixed-04-meeting-2-r001",
+      "original_admission": "no_review",
+      "candidate_reference": "absent"
+    },
+    {
+      "record_id": "mixed-02-meeting-1-r002",
+      "original_admission": "no_review",
+      "candidate_reference": "absent"
+    },
+    {
+      "record_id": "mixed-03-chat-1-r086",
+      "original_admission": "no_review",
+      "candidate_reference": "absent"
+    },
+    {
+      "record_id": "mixed-04-meeting-2-r008",
+      "original_admission": "no_review",
+      "candidate_reference": "absent"
+    },
+    {
+      "record_id": "mixed-02-chat-1-r038",
+      "original_admission": "no_review",
+      "candidate_reference": "absent"
+    },
+    {
+      "record_id": "mixed-01-chat-1-r076",
+      "original_admission": "no_review",
+      "candidate_reference": "absent"
+    },
+    {
+      "record_id": "mixed-04-document-1-r004",
+      "original_admission": "no_review",
+      "candidate_reference": "absent"
+    },
+    {
+      "record_id": "mixed-07-document-1-r004",
+      "original_admission": "no_review",
+      "candidate_reference": "absent"
+    },
+    {
+      "record_id": "mixed-03-chat-1-r018",
+      "original_admission": "no_review",
+      "candidate_reference": "absent"
+    },
+    {
+      "record_id": "mixed-07-meeting-1-r002",
+      "original_admission": "no_review",
+      "candidate_reference": "absent"
+    },
+    {
+      "record_id": "mixed-02-chat-1-r052",
+      "original_admission": "no_review",
+      "candidate_reference": "absent"
+    },
+    {
+      "record_id": "mixed-02-chat-1-r032",
+      "original_admission": "no_review",
+      "candidate_reference": "absent"
+    },
+    {
+      "record_id": "mixed-01-chat-1-r012",
+      "original_admission": "no_review",
+      "candidate_reference": "absent"
+    },
+    {
+      "record_id": "mixed-02-chat-1-r060",
+      "original_admission": "no_review",
+      "candidate_reference": "absent"
+    },
+    {
+      "record_id": "mixed-01-chat-1-r005",
+      "original_admission": "no_review",
+      "candidate_reference": "absent"
+    },
+    {
+      "record_id": "mixed-01-chat-1-r052",
+      "original_admission": "no_review",
+      "candidate_reference": "absent"
+    },
+    {
+      "record_id": "mixed-02-chat-1-r012",
+      "original_admission": "no_review",
+      "candidate_reference": "absent"
+    },
+    {
+      "record_id": "mixed-02-chat-1-r065",
+      "original_admission": "no_review",
+      "candidate_reference": "absent"
+    },
+    {
+      "record_id": "mixed-02-chat-1-r084",
+      "original_admission": "no_review",
+      "candidate_reference": "absent"
+    },
+    {
+      "record_id": "mixed-06-document-1-r005",
+      "original_admission": "review",
+      "candidate_reference": "present"
+    },
+    {
+      "record_id": "mixed-02-chat-1-r034",
+      "original_admission": "no_review",
+      "candidate_reference": "absent"
+    },
+    {
+      "record_id": "mixed-03-chat-1-r089",
+      "original_admission": "review",
+      "candidate_reference": "present"
+    },
+    {
+      "record_id": "mixed-01-chat-1-r039",
+      "original_admission": "review",
+      "candidate_reference": "present"
+    },
+    {
+      "record_id": "mixed-03-chat-1-r009",
+      "original_admission": "review",
+      "candidate_reference": "present"
+    },
+    {
+      "record_id": "mixed-02-chat-1-r024",
+      "original_admission": "no_review",
+      "candidate_reference": "absent"
+    },
+    {
+      "record_id": "mixed-02-chat-1-r089",
+      "original_admission": "review",
+      "candidate_reference": "present"
+    },
+    {
+      "record_id": "mixed-06-meeting-1-r004",
+      "original_admission": "review",
+      "candidate_reference": "present"
+    },
+    {
+      "record_id": "mixed-01-chat-1-r014",
+      "original_admission": "review",
+      "candidate_reference": "present"
+    },
+    {
+      "record_id": "mixed-07-meeting-1-r004",
+      "original_admission": "review",
+      "candidate_reference": "present"
+    },
+    {
+      "record_id": "mixed-05-meeting-1-r006",
+      "original_admission": "review",
+      "candidate_reference": "present"
+    },
+    {
+      "record_id": "mixed-02-meeting-1-r004",
+      "original_admission": "review",
+      "candidate_reference": "present"
+    },
+    {
+      "record_id": "mixed-04-meeting-1-r004",
+      "original_admission": "review",
+      "candidate_reference": "present"
+    },
+    {
+      "record_id": "mixed-01-meeting-1-r006",
+      "original_admission": "review",
+      "candidate_reference": "present"
+    },
+    {
+      "record_id": "mixed-05-meeting-1-r004",
+      "original_admission": "no_review",
+      "candidate_reference": "absent"
+    },
+    {
+      "record_id": "mixed-02-meeting-2-r004",
+      "original_admission": "review",
+      "candidate_reference": "present"
+    },
+    {
+      "record_id": "mixed-06-meeting-2-r004",
+      "original_admission": "review",
+      "candidate_reference": "context_dependent"
+    },
+    {
+      "record_id": "mixed-03-meeting-2-r004",
+      "original_admission": "review",
+      "candidate_reference": "present"
+    },
+    {
+      "record_id": "mixed-04-meeting-2-r004",
+      "original_admission": "needs_context",
+      "candidate_reference": "context_dependent"
+    },
+    {
+      "record_id": "mixed-01-meeting-2-r004",
+      "original_admission": "review",
+      "candidate_reference": "present"
+    },
+    {
+      "record_id": "mixed-05-meeting-2-r004",
+      "original_admission": "review",
+      "candidate_reference": "present"
+    },
+    {
+      "record_id": "mixed-07-meeting-2-r004",
+      "original_admission": "review",
+      "candidate_reference": "present"
+    },
+    {
+      "record_id": "mixed-05-meeting-2-r003",
+      "original_admission": "needs_context",
+      "candidate_reference": "context_dependent"
+    },
+    {
+      "record_id": "mixed-06-meeting-2-r003",
+      "original_admission": "needs_context",
+      "candidate_reference": "context_dependent"
+    },
+    {
+      "record_id": "mixed-01-meeting-3-r003",
+      "original_admission": "needs_context",
+      "candidate_reference": "context_dependent"
+    },
+    {
+      "record_id": "mixed-03-chat-1-r068",
+      "original_admission": "needs_context",
+      "candidate_reference": "context_dependent"
+    },
+    {
+      "record_id": "mixed-01-meeting-2-r003",
+      "original_admission": "needs_context",
+      "candidate_reference": "context_dependent"
+    },
+    {
+      "record_id": "mixed-03-meeting-2-r003",
+      "original_admission": "needs_context",
+      "candidate_reference": "context_dependent"
+    },
+    {
+      "record_id": "mixed-04-meeting-2-r003",
+      "original_admission": "needs_context",
+      "candidate_reference": "context_dependent"
+    },
+    {
+      "record_id": "mixed-02-meeting-2-r003",
+      "original_admission": "needs_context",
+      "candidate_reference": "context_dependent"
+    },
+    {
+      "record_id": "mixed-01-meeting-3-r004",
+      "original_admission": "no_review",
+      "candidate_reference": "absent"
+    },
+    {
+      "record_id": "mixed-03-chat-1-r029",
+      "original_admission": "no_review",
+      "candidate_reference": "absent"
+    },
+    {
+      "record_id": "mixed-02-chat-1-r029",
+      "original_admission": "no_review",
+      "candidate_reference": "absent"
+    },
+    {
+      "record_id": "mixed-02-meeting-3-r004",
+      "original_admission": "no_review",
+      "candidate_reference": "absent"
+    },
+    {
+      "record_id": "mixed-01-chat-1-r029",
+      "original_admission": "no_review",
+      "candidate_reference": "absent"
+    }
+  ]
+}
