@@ -3,6 +3,7 @@
 from dataclasses import asdict
 from hashlib import sha256
 import json
+import os
 from pathlib import PurePosixPath
 from threading import Lock
 from time import perf_counter, time
@@ -26,10 +27,15 @@ def _json(data):
 
 
 class MixedIngestion:
-    def __init__(self, store, model, *, knowledge_clock=None):
+    def __init__(self, store, model, *, knowledge_clock=None, direct_room_binding=None):
         self.store = store
         self.model = model
         self.knowledge_clock = knowledge_clock
+        self.direct_room_binding = (
+            bool(direct_room_binding)
+            if direct_room_binding is not None
+            else os.environ.get("HARNESS_WRITE_ADMISSION_MODE") == "topic_state_machine"
+        )
 
     def _candidates(self, connection, actor, selected):
         roles = self.store._project_roles(connection, actor)
@@ -319,9 +325,15 @@ class MixedIngestion:
                 bound_project = connection.execute("""
                     SELECT project_id FROM feishu_meeting_archives WHERE container_id = ? AND active = 1
                 """, (job["id"],)).fetchone() if job["kind"] == "meeting" else None
+                room_bound = (
+                    self.direct_room_binding
+                    and job["kind"] == "chat"
+                    and fixed_scope
+                    and connection.execute("SELECT 1 FROM room_messages WHERE container_id = ?", (job["id"],)).fetchone() is not None
+                )
             raw = self.store.blobs.path(job["digest"]).read_bytes().decode("utf-8")
             units = split_units(raw, structured=PurePosixPath(job["name"]).suffix.lower() == ".json", kind=job["kind"])
-            if bound_project and [project["id"] for project in projects] == [bound_project["project_id"]]:
+            if (bound_project and [project["id"] for project in projects] == [bound_project["project_id"]]) or room_bound:
                 # A verified Team binding fixes the source scope. Index the utterance intact as evidence.
                 segments = [Segment(unit.text, unit.origin, "fact", (projects[0]['id'],), "source_binding")
                             for unit in units]

@@ -158,4 +158,33 @@ CREATE TABLE IF NOT EXISTS personal_schedule_runs (
     completed_at REAL,
     UNIQUE(schedule_id,due_at)
 );
+CREATE TABLE IF NOT EXISTS chat_topic_boards (
+    scope_key TEXT PRIMARY KEY,
+    team_id TEXT NOT NULL REFERENCES teams(id),
+    project_id TEXT NOT NULL REFERENCES projects(id),
+    room_id TEXT NOT NULL REFERENCES containers(id),
+    visibility TEXT NOT NULL CHECK(visibility IN ('project','owners')),
+    topics_json TEXT NOT NULL,
+    last_source_id TEXT REFERENCES sources(id),
+    last_message_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS chat_topic_boards_scope ON chat_topic_boards(team_id,project_id,room_id);
+CREATE TABLE IF NOT EXISTS chat_topic_windows (
+    id TEXT PRIMARY KEY,
+    scope_key TEXT NOT NULL REFERENCES chat_topic_boards(scope_key),
+    team_id TEXT NOT NULL REFERENCES teams(id),
+    project_id TEXT NOT NULL REFERENCES projects(id),
+    room_id TEXT NOT NULL REFERENCES containers(id),
+    source_ids TEXT NOT NULL,
+    window_opened_at REAL NOT NULL,
+    window_closed_at REAL NOT NULL,
+    topics_before TEXT NOT NULL,
+    topics_after TEXT NOT NULL,
+    result TEXT NOT NULL,
+    review_ids TEXT NOT NULL,
+    usage TEXT NOT NULL,
+    completed_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS chat_topic_windows_scope ON chat_topic_windows(scope_key,completed_at DESC);
 """
