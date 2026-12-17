@@ -95,6 +95,29 @@ class SessionStateUnitTests(unittest.TestCase):
         self.assertEqual(match_project_selection("实体服务接口重构新增返回什么状态码？", self.catalog), [])
         self.assertEqual(match_project_selection("先不用了。", self.catalog), [])
 
+        # Project names containing conjunctions ('与') or Chinese enumeration commas ('、') must NOT break.
+        rich_catalog = [
+            {"id": "p1", "name": "年中618促销与用户运营专项", "aliases": ["618专项"]},
+            {"id": "p2", "name": "旗舰店季度推广与电商运营专项", "aliases": ["旗舰店专项"]},
+            {"id": "p3", "name": "行政固资、物资采购与库存盘点专项", "aliases": ["行政固资"]},
+        ]
+        self.assertEqual(
+            [p["id"] for p in match_project_selection(
+                "对比 年中618促销与用户运营专项 和 旗舰店季度推广与电商运营专项", rich_catalog
+            )],
+            ["p1", "p2"],
+        )
+        self.assertEqual(
+            [p["id"] for p in match_project_selection(
+                "行政固资、物资采购与库存盘点专项、年中618促销与用户运营专项", rich_catalog
+            )],
+            ["p3", "p1"],
+        )
+        self.assertEqual(
+            match_project_selection("年中618促销与用户运营专项的预算总额是多少？", rich_catalog),
+            [],
+        )
+
     def test_match_project_selection_respects_candidate_filter(self):
         self.assertEqual(
             match_project_selection("实体服务接口重构", self.catalog, candidate_project_ids=["p618", "pflag"]),
@@ -442,9 +465,13 @@ class ChatSessionStateIntegrationTests(unittest.TestCase):
         classify = PROMPTS["classify_request"].casefold()
         self.assertIn("onboarding", classify)
         self.assertIn("table", classify)
+        self.assertIn("facility/venue booking", classify)
         self.assertIn("without searching", classify)
         self.assertNotIn("general industry advice", classify)
         self.assertIn("project_ids", PROMPTS["contextualize_question"])
+        respond = PROMPTS["respond"].casefold()
+        self.assertIn("without a published version or explicit current-validity confirmation", respond)
+        self.assertIn("still use answered", respond)
 
     def test_interpret_normalizes_unknown_enums_and_degrades_gracefully_instead_of_502(self):
         # 1) Non-enum intent/time_focus and mixed question_parts should normalize without 502.

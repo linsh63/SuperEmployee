@@ -262,7 +262,7 @@ def configured_reranker(embedder):
     raise ValueError("Unknown reranker provider")
 
 
-PROMPT_VERSION = "m3-qa-v49-chat-session-state"
+PROMPT_VERSION = "m3-qa-v50-chat-session-state"
 CHAT_SUMMARY_PROMPT = (
     'Condense the supplied verified answer into one short sentence in its language. Return JSON {"summary":"..."}; '
     "Aim for 20 to 45 Chinese characters and never exceed 72 characters. Answer the central question directly; "
@@ -302,7 +302,8 @@ PROMPTS = {
         "resolution can handle it. A request for a specific project's existing procedure, decision, threshold, "
         "or named record is a team-evidence request even if its name is unfamiliar or the user never says "
         "'search'. In this team workspace, questions asking about any named table, sheet, document, campaign "
-        "material, store/project metric, onboarding/IT/Admin/HR/reimbursement policy, or whether a detail "
+        "material, store/project metric, facility/venue booking, status/approval workflow, internal "
+        "operational or onboarding/IT/Admin/HR/reimbursement policy, or whether a detail "
         "appears in records are team_evidence requests (even if the user does not explicitly say 'our team'). "
         "Never claim a document or table is absent from team records in reply without searching—choose work "
         "(team_evidence) so retrieval can check. Project identification and permissions are handled later. For work, include the matching "
@@ -493,6 +494,9 @@ PROMPTS = {
         "A new proposed change can still be pending while the published rule remains effective. "
         "These rules take precedence over the intent-specific authority and pending rules below. Use answered "
         "when the records answer what was asked and insufficient_evidence for a genuinely missing detail. "
+        "In records_only mode, when visible records state the requested rule, procedure, or baseline data "
+        "without a published version or explicit current-validity confirmation, still use answered to report "
+        "what the records state (noting any unverified publication status rather than returning insufficient_evidence). "
         "Separate project claims and distinguish proposals from confirmed arrangements. "
         "When evidence_first is true, the server has already chosen scope from evidence. Only clarify when "
         "required_status says so. If scope_issue.reason is evidence_conflict, plausible evidence matches more than "

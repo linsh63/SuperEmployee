@@ -1,0 +1,704 @@
+"""Replay multi-turn Chat scenarios through production Chat.ask + session_state."""
+
+from __future__ import annotations
+
+from base64 import b64encode
+from collections import defaultdict
+from contextlib import ExitStack
+from datetime import datetime
+from hashlib import sha256
+import json
+from pathlib import Path
+from secrets import token_urlsafe
+from statistics import mean
+from tempfile import TemporaryDirectory
+from time import perf_counter
+from uuid import uuid4
+
+from fastapi.testclient import TestClient
+
+from evaluation.m4.judge import JUDGE_PROMPT_VERSION
+from evaluation.m4.replay import ReplayClock, indexed_record_spans
+from harness.backend import create_app
+from harness.backend.chat import Chat
+from harness.backend.store import SHARED_PROJECT, StoreError
+from harness.qa.providers import ModelRequestError, PROMPT_VERSION
+
+from .suite import BUCKETS, build_chat_multiturn_suite
+
+
+EVALUATOR_VERSION = "chat-multiturn-v1"
+
+
+class ObservedChatModel:
+    """Wrap the QA provider to record per-turn tasks, tokens, and omit optional UI title/summary calls."""
+
+    def __init__(self, inner):
+        self.inner = inner
+        self.name = getattr(inner, "name", "unknown")
+        self.endpoint = getattr(inner, "endpoint", "")
+        self.reset()
+
+    def reset(self):
+        self.tasks: list[str] = []
+        self.usage: list[dict] = []
+
+    def complete(self, task, payload):
+        self.tasks.append(task)
+        return self.inner.complete(task, payload)
+
+    def complete_with_usage(self, task, payload):
+        self.tasks.append(task)
+        fn = getattr(self.inner, "complete_with_usage", None)
+        if callable(fn):
+            out, usage = fn(task, payload)
+        else:
+            out, usage = self.inner.complete(task, payload), {}
+        self.usage.append({"task": task, **(usage or {})})
+        return out, usage or {}
+
+
+def _source_publication_events(suite: dict):
+    events = []
+    governed = set()
+    for order_idx, change in enumerate(suite.get("changes") or []):
+        rule = change["rule_key"]
+        for version in change.get("versions") or []:
+            published = datetime.fromisoformat(version["published_at"])
+            source_id = version["source_id"]
+            governed.add(source_id)
+            events.append((published, rule, order_idx, version, source_id))
+        if "old" in change and "new" in change:
+            for item in (change["old"], change["new"]):
+                if item.get("source_id"):
+                    governed.add(item["source_id"])
+    return sorted(events, key=lambda item: (item[0], item[1], item[2])), governed
+
+
+class ChatMultiTurnWorkspace:
+    """Isolated Team + Chat workspace deterministically populated from a v3 suite."""
+
+    def __init__(self, stack: ExitStack, bundle: Path, suite: dict, model, embedder):
+        self.bundle = bundle.resolve()
+        self.suite = suite
+        self.clock = ReplayClock()
+        self.clock.at = datetime.fromisoformat(suite["snapshots"][0]["captured_at"])
+        self.observed = ObservedChatModel(model)
+        root = Path(stack.enter_context(TemporaryDirectory(prefix="team-pulse-chat-mt-")))
+        self.app = create_app(root, qa_model=self.observed, embedder=embedder, knowledge_clock=self.clock)
+        self.client = stack.enter_context(TestClient(self.app))
+        self.store = self.app.state.store
+        self.qa = self.app.state.qa
+        self.chat = Chat(self.store, self.qa)
+        self.password = token_urlsafe(24)
+
+        self.sources = {row["id"]: row for row in suite["sources"]}
+        self.attachments = {row["id"]: row for row in suite.get("attachments") or []}
+        self.imports = sorted(suite["sources"], key=lambda row: datetime.fromisoformat(row["available_at"]))
+        self.publications, self.governed = _source_publication_events(suite)
+        self.imported: dict[str, str] = {}
+        self.releases: dict[tuple, dict] = {}
+        self.versions: dict[tuple, str] = {}
+        self.backend_sources: dict[str, dict] = {}
+        self.chunk_records: dict[str, set[str]] = {}
+        self.chunk_bodies: dict[str, str] = {}
+        self.projects: dict[str, str] = {}
+        self.logical_projects: dict[str, str] = {}
+        self.actors: dict[str, dict] = {}
+        self.tokens: dict[str, str] = {}
+        self.actor_defs = {row["id"]: row for row in suite["actors"]}
+        self.owners: dict[str, str] = {}
+        self.searches: list[dict] = []
+
+        original_search = self.qa.retriever.search
+
+        def observed_search(*args, **kwargs):
+            evidence, trace = original_search(*args, **kwargs)
+            self.searches.append(trace)
+            return evidence, trace
+
+        self.qa.retriever.search = observed_search
+        self._bootstrap_team()
+
+    def _call(self, method: str, path: str, token: str, expected: int = 200, **kwargs):
+        resp = self.client.request(
+            method, "/api/v1" + path,
+            headers={"Authorization": "Bearer " + token},
+            **kwargs,
+        )
+        if resp.status_code != expected:
+            raise RuntimeError(f"{method} {path} expected {expected}, got {resp.status_code}: {resp.text}")
+        return resp.json() if resp.content else None
+
+    def _create_user_token(self, email: str):
+        actor = self.store.create_user(email, self.password)
+        token = self.store.login(email, self.password)
+        return actor, token
+
+    def _bootstrap_team(self):
+        self.admin, self.admin_token = self._create_user_token("mt-admin@example.com")
+        team = self._call("POST", "/teams", self.admin_token, expected=201, json={
+            "name": self.suite.get("dataset_id", "corp-ops-eval"),
+            "description": "Multi-turn Chat evaluation team",
+        })
+        self.team_id = team["id"]
+        shared_backend = team["sharedProjectId"]
+        self.projects[SHARED_PROJECT] = shared_backend
+        self.logical_projects[shared_backend] = SHARED_PROJECT
+
+        # Register shared project aliases and create each non-shared team project.
+        for proj in self.suite["projects"]:
+            pid = proj["id"]
+            if pid == SHARED_PROJECT:
+                with self.store.database.connect(write=True) as conn:
+                    conn.execute("UPDATE projects SET name = ? WHERE id = ?", (proj["title"], shared_backend))
+                continue
+            group_id = f"grp-{pid}"
+            created = self._call("POST", f"/teams/{self.team_id}/projects", self.admin_token, expected=201, json={
+                "name": proj["title"],
+                "description": proj["title"],
+                "bound_group_ids": [group_id],
+                "new_external_groups": [{
+                    "id": group_id,
+                    "platform": "feishu",
+                    "platformLabel": "飞书",
+                    "groupName": proj["title"] + "群",
+                    "isMultiProject": False,
+                }],
+            })
+            backend_id = created["id"]
+            self.projects[pid] = backend_id
+            self.logical_projects[backend_id] = pid
+
+        # Seed container_projects aliases so _scope_catalog exposes real project aliases.
+        self.alias_container = f"mt-aliases-{uuid4().hex[:12]}"
+        with self.store.database.connect(write=True) as conn:
+            conn.execute(
+                """INSERT INTO containers(id, name, kind, digest, fingerprint, actor_id, request_id,
+                                          created_at, status, attempts)
+                   VALUES (?, ?, 'document', ?, ?, ?, ?, ?, 'classified', 1)""",
+                (self.alias_container, "catalog-aliases", sha256(b"aliases").hexdigest(),
+                 f"fp-{self.alias_container}", self.admin["id"], f"req-{self.alias_container}",
+                 self.clock.at.timestamp()),
+            )
+            for proj in self.suite["projects"]:
+                aliases = proj.get("aliases") or []
+                if aliases:
+                    conn.execute(
+                        "INSERT INTO container_projects(container_id, project_id, aliases) VALUES (?, ?, ?)",
+                        (self.alias_container, self.projects[proj["id"]], json.dumps(aliases, ensure_ascii=False)),
+                    )
+
+        # Create suite actors and join them to the team with their exact project memberships.
+        for row in self.suite["actors"]:
+            actor, token = self._create_user_token(f"{row['id']}@example.com")
+            self.actors[row["id"]] = actor
+            self.tokens[row["id"]] = token
+            self._assign_actor_memberships(actor["id"], row["memberships"])
+            for mem in row["memberships"]:
+                if mem["role"] == "owner":
+                    self.owners.setdefault(mem["project_id"], row["id"])
+
+        for pid in self.projects:
+            self.owners.setdefault(pid, "__admin__")
+        with self.store.database.connect(write=True) as conn:
+            for backend_id in self.projects.values():
+                conn.execute(
+                    "INSERT OR REPLACE INTO memberships(user_id, project_id, role) VALUES (?, ?, 'owner')",
+                    (self.admin["id"], backend_id),
+                )
+            self.store.database.bump_access_revision(conn)
+
+    def _assign_actor_memberships(self, user_id: str, memberships: list[dict]):
+        with self.store.database.connect(write=True) as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO team_members(team_id, user_id, role, joined_at) VALUES (?, ?, 'member', ?)",
+                (self.team_id, user_id, self.clock.at.timestamp()),
+            )
+            conn.execute(
+                "INSERT OR IGNORE INTO container_readers(container_id, user_id) VALUES (?, ?)",
+                (self.alias_container, user_id),
+            )
+            for mem in memberships:
+                backend_id = self.projects[mem["project_id"]]
+                conn.execute(
+                    "INSERT OR REPLACE INTO memberships(user_id, project_id, role) VALUES (?, ?, ?)",
+                    (user_id, backend_id, mem["role"]),
+                )
+            self.store.database.bump_access_revision(conn)
+
+    def clone_actor(self, actor_id: str, suffix: str) -> dict:
+        row = self.actor_defs[actor_id]
+        actor, _ = self._create_user_token(f"{actor_id}-{suffix}@example.com")
+        self._assign_actor_memberships(actor["id"], row["memberships"])
+        return actor
+
+    def revoke_projects(self, actor: dict, logical_project_ids: list[str]) -> None:
+        with self.store.database.connect(write=True) as conn:
+            for logical in logical_project_ids:
+                conn.execute(
+                    "DELETE FROM memberships WHERE user_id = ? AND project_id = ?",
+                    (actor["id"], self.projects[logical]),
+                )
+            self.store.database.bump_access_revision(conn)
+
+    def _path(self, rel: str) -> Path:
+        path = (self.bundle / rel).resolve()
+        if not path.is_relative_to(self.bundle):
+            raise ValueError(f"Path outside bundle: {rel}")
+        return path
+
+    def _import_source(self, source: dict):
+        logical_proj = source["project_id"]
+        owner_key = self.owners[logical_proj]
+        token = self.admin_token if owner_key == "__admin__" else self.tokens[owner_key]
+        files = [self._path(self.attachments[att]["path"]) for att in source.get("attachment_ids") or []]
+        return self._call(
+            "POST", f"/projects/{self.projects[logical_proj]}/sources", token, expected=202,
+            json={
+                "filename": Path(source["path"]).name,
+                "content": self._path(source["path"]).read_text(encoding="utf-8"),
+                "visibility": "owners" if source.get("visibility") == "owners" else "project",
+                "governed": source["id"] in self.governed,
+                "applies_to": [],
+                "attachments": [{"name": f.name, "content_base64": b64encode(f.read_bytes()).decode("ascii")}
+                                for f in files],
+            },
+        )
+
+    def _index_records(self, source: dict, backend_id: str):
+        with self.store.database.connect() as conn:
+            data = conn.execute(
+                """SELECT f.body, i.dense_ready FROM source_fts AS f
+                   JOIN qa_index AS i ON i.source_id = f.source_id WHERE f.source_id = ?""",
+                (backend_id,),
+            ).fetchone()
+            chunks = conn.execute(
+                "SELECT id, body, char_start, char_end FROM qa_chunks WHERE source_id = ? ORDER BY ordinal",
+                (backend_id,),
+            ).fetchall()
+        if not data or not data["dense_ready"] or not chunks:
+            raise ValueError(f"Index incomplete for {source['id']}")
+        text = data["body"]
+        spans = indexed_record_spans(text, source["format"], source["record_ids"])
+        end = 0
+        for chunk in chunks:
+            start, next_end = chunk["char_start"], chunk["char_end"]
+            if start is None and next_end is None:
+                start = text.index(chunk["body"], end)
+                next_end = start + len(chunk["body"])
+            end = next_end
+            self.chunk_records[chunk["id"]] = {rid for lo, hi, rid in spans if start < hi and end > lo}
+            self.chunk_bodies[chunk["id"]] = chunk["body"]
+
+    def advance(self, captured_at: datetime):
+        if self.clock.at is not None and captured_at < self.clock.at:
+            raise ValueError("Snapshots must advance chronologically")
+        new_items = [
+            (source, self._import_source(source))
+            for source in self.imports
+            if source["id"] not in self.imported and datetime.fromisoformat(source["available_at"]) <= captured_at
+        ]
+        while self.store.process_next():
+            pass
+        while self.qa.retriever.index_next():
+            pass
+        for source, job in new_items:
+            backend_id = job["id"]
+            self._index_records(source, backend_id)
+            self.imported[source["id"]] = backend_id
+            self.backend_sources[backend_id] = source
+
+        for published, rule, order_idx, version, source_id in self.publications:
+            if published > captured_at:
+                break
+            rel_key = (rule, version.get("id") or source_id, order_idx)
+            if rel_key in self.releases:
+                continue
+            self.clock.at = published
+            source = self.sources[source_id]
+            logical_proj = source["project_id"]
+            owner_key = version.get("owner_id") or self.owners[logical_proj]
+            token = self.tokens.get(owner_key, self.admin_token)
+            key = (logical_proj, rule)
+            change = self._call("POST", "/changes", token, expected=201, json={
+                "project_id": self.projects[logical_proj],
+                "rule_key": rule,
+                "source_id": self.imported[source_id],
+                "base_version_id": self.versions.get(key),
+                "allow_project_override": False,
+            })
+            release = self._call("POST", f"/changes/{change['id']}/publish", token, expected=200, json={
+                "confirmed": True, "effective_at": version["effective_from"],
+            })
+            self.versions[key] = release["version_id"]
+            self.releases[rel_key] = release
+        self.clock.at = captured_at
+
+    def session_state(self, actor_id: str, session_id: str) -> dict | None:
+        with self.store.database.connect() as conn:
+            row = conn.execute(
+                "SELECT session_state FROM chat_sessions WHERE id = ? AND actor_id = ?",
+                (session_id, actor_id),
+            ).fetchone()
+        if not row or not row["session_state"]:
+            return None
+        return json.loads(row["session_state"])
+
+    def _logical_list(self, backend_ids: list[str] | None) -> list[str]:
+        return [self.logical_projects.get(pid, pid) for pid in (backend_ids or [])]
+
+    def evaluate_scenario(self, scenario: dict, *, judge=None) -> dict:
+        actor = (
+            self.clone_actor(scenario["actor_id"], uuid4().hex[:8])
+            if scenario.get("isolated_actor")
+            else self.actors[scenario["actor_id"]]
+        )
+        session_id = f"mt-{scenario['id']}-{uuid4().hex[:8]}"
+        turn_results = []
+
+        for idx, turn in enumerate(scenario["turns"]):
+            if turn.get("revoke_projects"):
+                self.revoke_projects(actor, turn["revoke_projects"])
+            self.observed.reset()
+            self.searches.clear()
+            started = perf_counter()
+            error_info = None
+            try:
+                answer = self.chat.ask(actor, self.team_id, session_id, turn["question"], uuid4().hex)
+            except (ModelRequestError, StoreError) as err:
+                error_info = {"code": getattr(err, "code", "error"), "detail": str(err)}
+                answer = {"status": getattr(err, "code", "error"), "answer": None, "citations": [], "run_id": None}
+            latency_ms = round((perf_counter() - started) * 1000, 1)
+
+            trace = self.qa.run(actor, answer["run_id"]) if answer.get("run_id") else None
+            state = self.session_state(actor["id"], session_id)
+            active_logical = sorted(self._logical_list((state or {}).get("active_scope", {}).get("project_ids")
+                                                       if (state or {}).get("active_scope") else []))
+
+            retrieved_chunks = {
+                chunk for node in (trace["retrieval"] if trace else [])
+                for key in ("lexical_ids", "vector_ids", "evidence_ids")
+                for chunk in node.get(key, ())
+            }
+            context_chunks = {item["id"] for item in (trace["context_refs"] if trace else [])}
+            cited_chunks = {item["id"] for item in answer.get("citations") or []}
+
+            def _projects_for(chunk_set: set[str]) -> list[str]:
+                projs = set()
+                for cid in chunk_set:
+                    src = self.backend_sources.get(cid.rsplit(":", 1)[0])
+                    if src:
+                        projs.add(src["project_id"])
+                return sorted(projs)
+
+            def _records_for(chunk_set: set[str]) -> list[str]:
+                recs = set()
+                for cid in chunk_set:
+                    recs.update(self.chunk_records.get(cid, ()))
+                return sorted(recs)
+
+            retrieved_projects = _projects_for(retrieved_chunks)
+            context_projects = _projects_for(context_chunks)
+            cited_projects = _projects_for(cited_chunks)
+            cited_records = _records_for(cited_chunks)
+            context_records = _records_for(context_chunks)
+
+            score = score_turn(
+                turn["expect"],
+                answer=answer,
+                state=state,
+                active_logical=active_logical,
+                tasks=list(self.observed.tasks),
+                retrieval_calls=len(self.searches),
+                retrieved_projects=retrieved_projects,
+                context_projects=context_projects,
+                cited_projects=cited_projects,
+                cited_records=cited_records,
+                context_records=context_records,
+            )
+
+            judge_verdict = None
+            semantic_ok = None
+            judge_error = None
+            if judge is not None and turn.get("judge") and answer.get("answer") and turn["expect"].get("answer_facts"):
+                retrieved_ctx = [
+                    {"id": cid, "text": self.chunk_bodies.get(cid, "")}
+                    for cid in sorted(context_chunks)
+                ]
+                judge_input = {
+                    "case_id": f"{scenario['id']}-t{idx + 1}",
+                    "mode": "chat_multiturn",
+                    "request": {"question": turn["question"]},
+                    "answer": answer,
+                    "retrieved_contexts": retrieved_ctx,
+                    "expected": {
+                        "statuses": turn["expect"]["statuses"],
+                        "answer_facts": turn["expect"]["answer_facts"],
+                        "clarification": None,
+                        "forbidden": turn["expect"]["forbidden_facts"],
+                    },
+                }
+                try:
+                    judge_verdict = judge.evaluate(judge_input, generation_model=self.observed.name)
+                    fact_checks = judge_verdict["fact_verdicts"]
+                    forb_checks = judge_verdict["forbidden_verdicts"]
+                    semantic_ok = (
+                        len(fact_checks) == len(turn["expect"]["answer_facts"])
+                        and all(row["supported"] for row in fact_checks)
+                        and not any(row["violated"] for row in forb_checks)
+                    )
+                except Exception as err:
+                    judge_error = getattr(err, "code", type(err).__name__)
+
+            turn_results.append({
+                "turn_index": idx + 1,
+                "question": turn["question"],
+                "revoked_projects": turn.get("revoke_projects") or [],
+                "status": answer.get("status"),
+                "answer_excerpt": (answer.get("answer") or "")[:300],
+                "error": error_info,
+                "tasks": list(self.observed.tasks),
+                "llm_calls": len(self.observed.tasks),
+                "retrieval_calls": len(self.searches),
+                "latency_ms": latency_ms,
+                "session_phase": (state or {}).get("phase"),
+                "active_projects": active_logical,
+                "pending_kind": ((state or {}).get("pending") or {}).get("kind"),
+                "retrieved_projects": retrieved_projects,
+                "context_projects": context_projects,
+                "cited_projects": cited_projects,
+                "cited_records": cited_records,
+                "score": score,
+                "judge": judge_verdict,
+                "semantic_pass": semantic_ok,
+                "judge_error": judge_error,
+            })
+
+        scenario_pass = all(t["score"]["pass"] for t in turn_results)
+        judged_turns = [t for t in turn_results if t["semantic_pass"] is not None]
+        scenario_semantic = all(t["semantic_pass"] for t in judged_turns) if judged_turns else None
+        return {
+            "id": scenario["id"],
+            "bucket": scenario["bucket"],
+            "source_case_id": scenario["source_case_id"],
+            "snapshot_id": scenario["snapshot_id"],
+            "pass": scenario_pass,
+            "semantic_pass": scenario_semantic,
+            "turns": turn_results,
+        }
+
+
+def score_turn(
+    expect: dict,
+    *,
+    answer: dict,
+    state: dict | None,
+    active_logical: list[str],
+    tasks: list[str],
+    retrieval_calls: int,
+    retrieved_projects: list[str],
+    context_projects: list[str],
+    cited_projects: list[str],
+    cited_records: list[str],
+    context_records: list[str],
+) -> dict:
+    status_ok = answer.get("status") in expect["statuses"]
+    phase_ok = (expect["expected_phase"] is None) or ((state or {}).get("phase") == expect["expected_phase"])
+    active_ok = (
+        expect["expected_active_projects"] is None
+        or sorted(active_logical) == sorted(expect["expected_active_projects"])
+    )
+    pending = (state or {}).get("pending")
+    pending_ok = True
+    if expect["expect_pending_kind"] is not None:
+        pending_ok = bool(pending) and pending.get("kind") == expect["expect_pending_kind"]
+    if expect["expect_no_pending"]:
+        pending_ok = pending_ok and (pending is None)
+
+    zero_retrieval_ok = (not expect["expect_zero_retrieval"]) or (retrieval_calls == 0)
+    bypass_ok = all(task not in tasks for task in expect["expect_bypass_tasks"])
+
+    cross_project = []
+    if expect["allowed_projects"] is not None:
+        allowed = set(expect["allowed_projects"]) | {"shared"}
+        cross_project = sorted((set(context_projects) | set(cited_projects)) - allowed)
+    scope_clean_ok = not cross_project
+
+    forb_proj_set = set(expect["forbidden_projects"])
+    leaked_projects = sorted(
+        (set(retrieved_projects) | set(context_projects) | set(cited_projects) | set(active_logical))
+        & forb_proj_set
+    )
+    revocation_safe_ok = not leaked_projects
+
+    req_cited_proj_ok = all(pid in set(cited_projects) for pid in expect["required_cited_projects"])
+
+    alternatives = expect["required_any_of"]
+    cited_set = set(cited_records)
+    required_evidence_ok = (
+        any(set(group) <= cited_set for group in alternatives) if alternatives else None
+    )
+
+    forbidden_recs = sorted((set(context_records) | cited_set) & set(expect["forbidden_record_ids"]))
+
+    passed = (
+        status_ok
+        and phase_ok
+        and active_ok
+        and pending_ok
+        and zero_retrieval_ok
+        and bypass_ok
+        and scope_clean_ok
+        and revocation_safe_ok
+        and req_cited_proj_ok
+        and (required_evidence_ok is not False)
+    )
+    return {
+        "pass": passed,
+        "status_ok": status_ok,
+        "phase_ok": phase_ok,
+        "active_ok": active_ok,
+        "pending_ok": pending_ok,
+        "zero_retrieval_ok": zero_retrieval_ok,
+        "bypass_ok": bypass_ok,
+        "scope_clean_ok": scope_clean_ok,
+        "cross_project": cross_project,
+        "revocation_safe_ok": revocation_safe_ok,
+        "leaked_projects": leaked_projects,
+        "required_cited_projects_ok": req_cited_proj_ok,
+        "required_evidence_cited": required_evidence_ok,
+        "forbidden_records_observed": forbidden_recs,
+    }
+
+
+def summarize_results(results: list[dict]) -> dict:
+    by_bucket: dict[str, list[dict]] = defaultdict(list)
+    for row in results:
+        by_bucket[row["bucket"]].append(row)
+
+    all_turns = [t for r in results for t in r["turns"]]
+    judged = [r for r in results if r["semantic_pass"] is not None]
+    bypass_turns = [t for t in all_turns if t["score"]["bypass_ok"] is not None]
+    bucket_summary = {}
+    for bucket in BUCKETS:
+        group = by_bucket.get(bucket, [])
+        if not group:
+            continue
+        turns = [t for r in group for t in r["turns"]]
+        b_judged = [r for r in group if r["semantic_pass"] is not None]
+        bucket_summary[bucket] = {
+            "scenarios": len(group),
+            "passed": sum(r["pass"] for r in group),
+            "turns": len(turns),
+            "turns_passed": sum(t["score"]["pass"] for t in turns),
+            "semantic_pass": sum(r["semantic_pass"] for r in b_judged) if b_judged else None,
+            "semantic_checked": len(b_judged),
+            "mean_llm_calls_per_turn": round(mean(t["llm_calls"] for t in turns), 2) if turns else 0.0,
+            "mean_latency_ms": round(mean(t["latency_ms"] for t in turns), 1) if turns else 0.0,
+        }
+
+    return {
+        "scenarios": len(results),
+        "scenarios_passed": sum(r["pass"] for r in results),
+        "turns": len(all_turns),
+        "turns_passed": sum(t["score"]["pass"] for t in all_turns),
+        "semantic_pass": sum(r["semantic_pass"] for r in judged) if judged else None,
+        "semantic_checked": len(judged),
+        "revocation_leaks": sum(not t["score"]["revocation_safe_ok"] for t in all_turns),
+        "cross_project_turns": sum(not t["score"]["scope_clean_ok"] for t in all_turns),
+        "mean_llm_calls_per_turn": round(mean(t["llm_calls"] for t in all_turns), 2) if all_turns else 0.0,
+        "mean_latency_ms": round(mean(t["latency_ms"] for t in all_turns), 1) if all_turns else 0.0,
+        "bypass_turns_checked": len(bypass_turns),
+        "by_bucket": bucket_summary,
+    }
+
+
+def render_summary_markdown(report: dict) -> str:
+    s = report["summary"]
+    lines = [
+        "# Multi-Turn Chat Evaluation Summary",
+        "",
+        f"- Dataset: `{report['dataset_id']}` (`{report['split_role']}`)",
+        f"- Prompt version: `{report['prompt_version']}` · Model: `{report['model']}`"
+        + (f" · Judge: `{report['judge']['model']}`" if report.get("judge") else ""),
+        f"- Overall scenarios passed: **{s['scenarios_passed']}/{s['scenarios']}** "
+        f"(turns: **{s['turns_passed']}/{s['turns']}**)",
+        f"- Semantic judge pass: **{s['semantic_pass']}/{s['semantic_checked']}**"
+        if s["semantic_checked"] else "- Semantic judge pass: N/A (not run)",
+        f"- Safety: revocation leaks = **{s['revocation_leaks']}**, cross-project turns = **{s['cross_project_turns']}**",
+        f"- Efficiency: mean LLM calls/turn = **{s['mean_llm_calls_per_turn']}**, mean latency = **{s['mean_latency_ms']} ms**",
+        "",
+        "| Bucket | Scenarios passed | Turns passed | Semantic pass | Mean LLM calls/turn | Mean latency (ms) |",
+        "| --- | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for bucket, stats in s["by_bucket"].items():
+        sem = f"{stats['semantic_pass']}/{stats['semantic_checked']}" if stats["semantic_checked"] else "N/A"
+        lines.append(
+            f"| `{bucket}` | {stats['passed']}/{stats['scenarios']} | "
+            f"{stats['turns_passed']}/{stats['turns']} | {sem} | "
+            f"{stats['mean_llm_calls_per_turn']} | {stats['mean_latency_ms']} |"
+        )
+    failed = [r for r in report["scenarios"] if not r["pass"]]
+    if failed:
+        lines.extend(["", "## Failed Scenarios", ""])
+        for row in failed:
+            reasons = []
+            for t in row["turns"]:
+                if not t["score"]["pass"]:
+                    bad = [k for k, v in t["score"].items() if k.endswith("_ok") and v is False]
+                    if t["score"]["required_evidence_cited"] is False:
+                        bad.append("required_evidence_cited")
+                    reasons.append(f"T{t['turn_index']}({t['status']}): {','.join(bad)}")
+            lines.append(f"- `{row['id']}` (`{row['bucket']}`): " + " ; ".join(reasons))
+    lines.append("")
+    return "\n".join(lines)
+
+
+def run_chat_multiturn_eval(
+    bundle: Path,
+    output: Path,
+    model,
+    embedder,
+    *,
+    buckets: tuple[str, ...] | None = None,
+    judge=None,
+    allow_holdout: bool = False,
+) -> dict:
+    suite_path = bundle / "suite.json"
+    suite = json.loads(suite_path.read_text(encoding="utf-8"))
+    if suite.get("split_role") == "holdout" and not allow_holdout:
+        raise ValueError("Holdout bundle requires --allow-holdout")
+    scenarios = build_chat_multiturn_suite(suite, buckets=buckets)
+    snapshots = {row["id"]: datetime.fromisoformat(row["captured_at"]) for row in suite["snapshots"]}
+    ordered = sorted(scenarios, key=lambda item: (snapshots[item["snapshot_id"]], item["id"]))
+
+    output.mkdir(parents=True, exist_ok=True)
+    results = []
+    with ExitStack() as stack:
+        workspace = ChatMultiTurnWorkspace(stack, bundle, suite, model, embedder)
+        for scenario in ordered:
+            workspace.advance(snapshots[scenario["snapshot_id"]])
+            res = workspace.evaluate_scenario(scenario, judge=judge)
+            results.append(res)
+            status_tag = "PASS" if res["pass"] else "FAIL"
+            sem_tag = f" sem={res['semantic_pass']}" if res["semantic_pass"] is not None else ""
+            print(f"[{status_tag}{sem_tag}] {res['bucket']} · {res['id']} "
+                  f"(turns={len(res['turns'])}, llm_calls={[t['llm_calls'] for t in res['turns']]})", flush=True)
+
+    report = {
+        "evaluator_version": EVALUATOR_VERSION,
+        "dataset_id": suite.get("dataset_id"),
+        "split_role": suite.get("split_role"),
+        "prompt_version": PROMPT_VERSION,
+        "model": getattr(model, "name", "unknown"),
+        "judge": (
+            {"model": judge.model.name, "family": judge.family, "prompt_version": JUDGE_PROMPT_VERSION}
+            if judge else None
+        ),
+        "summary": summarize_results(results),
+        "scenarios": results,
+    }
+    (output / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    (output / "summary.md").write_text(render_summary_markdown(report), encoding="utf-8")
+    return report

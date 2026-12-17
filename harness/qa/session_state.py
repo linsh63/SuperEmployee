@@ -56,6 +56,60 @@ def _strip_selection_wrappers(text):
         cleaned = updated
 
 
+def _match_multi_project_sequence(text, catalog, allowed):
+    """Match 2+ catalog project names separated only by connectors/punctuation.
+
+    Matches longest catalog names first so punctuation or conjunctions inside
+    real project names (e.g. '行政固资、物资采购与库存盘点专项') are never split.
+    """
+    norm_text = normalize_project_key(text)
+    if not norm_text:
+        return []
+    key_to_items = {}
+    for item in catalog:
+        for raw_name in (item["name"], *item.get("aliases", ())):
+            key = normalize_project_key(raw_name)
+            if key:
+                key_to_items.setdefault(key, []).append(item)
+    unique_keys = sorted(key_to_items.keys(), key=len, reverse=True)
+
+    matched = []
+    seen = set()
+    pos = 0
+    length = len(norm_text)
+    while pos < length:
+        if matched:
+            sep = _SEPARATORS.match(norm_text, pos)
+            if not sep or sep.end() == pos:
+                return []
+            pos = sep.end()
+            lead = _LEADING_FILLERS.match(norm_text, pos)
+            if lead:
+                pos = lead.end()
+        found_key = None
+        for key in unique_keys:
+            if norm_text.startswith(key, pos):
+                found_key = key
+                break
+        if found_key is None:
+            return []
+        candidates = key_to_items[found_key]
+        if len(candidates) != 1:
+            return []
+        item = candidates[0]
+        if allowed is not None and item["id"] not in allowed:
+            return []
+        pos += len(found_key)
+        if item["id"] not in seen:
+            seen.add(item["id"])
+            matched.append(item)
+        # Allow optional trailing punctuation/filler at the very end of the string.
+        tail = norm_text[pos:]
+        if tail and not _strip_selection_wrappers(tail):
+            pos = length
+    return matched if len(matched) >= 2 else []
+
+
 def match_project_selection(question, catalog, *, candidate_project_ids=None):
     """Deterministically match a pure single- or multi-project selection reply."""
     if not question or not catalog:
@@ -72,21 +126,7 @@ def match_project_selection(question, catalog, *, candidate_project_ids=None):
     if single is not None:
         return [single] if allowed is None or single["id"] in allowed else []
 
-    parts = [part for part in _SEPARATORS.split(cleaned) if part.strip()]
-    if len(parts) < 2:
-        return []
-    matched = []
-    seen = set()
-    for part in parts:
-        item = _exact_match(part, catalog) or _exact_match(_strip_selection_wrappers(part), catalog)
-        if item is None:
-            return []
-        if allowed is not None and item["id"] not in allowed:
-            return []
-        if item["id"] not in seen:
-            seen.add(item["id"])
-            matched.append(item)
-    return matched if len(matched) >= 2 else []
+    return _match_multi_project_sequence(cleaned, catalog, allowed)
 
 
 def format_resumed_question(projects, original_question, *, compare=False):

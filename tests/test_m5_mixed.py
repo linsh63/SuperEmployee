@@ -412,3 +412,37 @@ class ReplayTests(unittest.TestCase):
         self.assertFalse(semantic_pass(verdict, expected))
         verdict["forbidden_verdicts"][0]["violated"] = False
         self.assertTrue(semantic_pass(verdict, expected))
+
+    def test_judge_existing_report_scores_qa_rows_into_fresh_output_without_replaying(self):
+        from evaluation.m5_mixed.__main__ import judge_existing_report
+
+        unjudged_dir = self.root / "unjudged"
+        unjudged = run_replay(
+            self.dataset, self.runtime, self.gold, self.manifest,
+            select_checkpoints(self.runtime), unjudged_dir,
+            SimpleNamespace(name="deepseek-chat", endpoint="https://example.test"),
+            worker_factory=lambda *args, **kwargs: contextlib.nullcontext(Worker(self.gold["records"][0]["record_id"])),
+        )
+        self.assertEqual(unjudged["status"], "completed")
+        self.assertIsNone(unjudged["summary"]["raw_rag"]["semantic_pass"])
+
+        stub_judge = SimpleNamespace(
+            family="openai",
+            model=SimpleNamespace(name="gpt-4o-mini", endpoint="https://judge.test", timeout=30),
+            evaluate=lambda row, generation_model: {
+                "fact_verdicts": [{"supported": True} for _ in row["expected"]["answer_facts"]],
+                "forbidden_verdicts": [{"index": i, "violated": False} for i in range(len(row["expected"]["forbidden"]))],
+                "clarification_or_refusal_adequate": True,
+            },
+        )
+        judged_dir = self.root / "judged"
+        judged = judge_existing_report(
+            unjudged_dir / "report.json", self.runtime, self.gold, self.manifest, judged_dir, stub_judge
+        )
+        self.assertEqual(judged["status"], "completed")
+        self.assertEqual(judged["summary"]["raw_rag"]["judged"], 1)
+        self.assertEqual(judged["summary"]["raw_rag"]["semantic_pass"], 1)
+        self.assertEqual(judged["summary"]["raw_rag"]["verified_task_pass"], 1)
+        self.assertIn("Semantic pass", (judged_dir / "summary.md").read_text(encoding="utf-8"))
+        # Original unjudged report remains immutable.
+        self.assertIsNone(json.loads((unjudged_dir / "report.json").read_text(encoding="utf-8"))["judge"])

@@ -185,15 +185,17 @@ def _summary_text(report):
         "# Mixed-source benchmark comparison", "",
         f"`{report['split']}` split · {report['completed_rows']}/{report['planned_rows']} rows "
         f"· `{report['status']}`", "",
-        "| Baseline | QA | Status match | Strict evidence/status pass | Verified task pass | "
+        "| Baseline | QA | Status match | Strict evidence/status pass | Semantic pass | Verified task pass | "
         "Cross-project context | Unsupported write | Unsupported delivery |",
-        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for mode, values in report["summary"].items():
         hits = values["qa_with_cross_project_records"]
+        semantic = values.get("semantic_pass")
         verified = values["verified_task_pass"]
         lines.append(
             f"| {mode} | {values['qa']} | {values['status_ok']} | {values['deterministic_pass']} | "
+            f"{semantic if semantic is not None else 'N/A'} | "
             f"{verified if verified is not None else 'N/A'} | {hits['context'] if hits is not None else 'N/A'} | "
             f"{values['write_not_supported']} | {values['delivery_not_supported']} |"
         )
@@ -367,6 +369,95 @@ def run_replay(dataset, runtime, gold, manifest, checkpoints, output, model, jud
     return report
 
 
+def judge_existing_report(source_report_path: Path, runtime, gold, manifest, output: Path, judge):
+    """Apply an independent judge to QA rows of an existing completed report into a fresh output dir."""
+    source_path = source_report_path.resolve()
+    if not source_path.is_file():
+        raise ValueError(f"source report does not exist: {source_path}")
+    if source_path.parent == output.resolve():
+        raise ValueError("--output must be a separate directory from --judge-report to preserve source artifacts")
+    source = json.loads(source_path.read_bytes())
+    if source.get("dataset_id") != manifest["dataset_id"] or source.get("bundle_sha256") != manifest["bundle_sha256"]:
+        raise ValueError("source report dataset or bundle_sha256 does not match the selected dataset")
+    if source.get("split") != runtime["split"]:
+        raise ValueError("source report split does not match --split")
+    generation_model = (source.get("qa") or {}).get("model") or ""
+    if judge.family == infer_model_family(generation_model):
+        raise ValueError("the judge and baseline generator must use different model families")
+    modes = tuple(source.get("modes") or list((source.get("summary") or {}).keys()))
+    metadata = {
+        key: source[key]
+        for key in ("dataset_id", "bundle_sha256", "split", "baseline_commit", "evaluator_version",
+                    "qa", "retrieval_configuration", "chain_ids", "checkpoint_ids", "modes", "current_harness")
+        if key in source
+    }
+    metadata["judge"] = {
+        **_model_key(judge.model),
+        "family": judge.family,
+        "prompt_version": JUDGE_PROMPT_VERSION,
+        "timeout_seconds": getattr(judge.model, "timeout", None),
+    }
+    metadata["judged_from_report"] = str(source_path)
+    by_checkpoint = {checkpoint["id"]: checkpoint for checkpoint in runtime["checkpoints"]}
+    expected = {entry["id"]: entry for entry in gold["checkpoints"]}
+    rows = []
+    with _output_lock(output):
+        results = _prepare_output(output, metadata)
+        completed = False
+        error = None
+        try:
+            for source_row in source.get("rows", []):
+                checkpoint = by_checkpoint[source_row["checkpoint_id"]]
+                mode = source_row["mode"]
+                path = _checkpoint_file(results, mode, checkpoint)
+                if path.is_file():
+                    row = json.loads(path.read_bytes())
+                    cached = True
+                else:
+                    row = json.loads(json.dumps(source_row))
+                    cached = False
+                changed = _apply_judge(row, checkpoint, expected[checkpoint["id"]], judge, generation_model)
+                if changed or not cached:
+                    _atomic_json(path, row)
+                rows.append(row)
+                if row["kind"] == "qa":
+                    verdict_label = (
+                        f"semantic={row.get('semantic_pass')}" if "judge" in row
+                        else f"judge_error={row.get('judge_error')}" if "judge_error" in row
+                        else "skipped"
+                    )
+                    print(f"{checkpoint['id']} [{mode}] {verdict_label}{' (cached)' if cached and not changed else ''}",
+                          flush=True)
+            for row in rows:
+                if row.get("judge_error") not in RETRYABLE_JUDGE_ERRORS:
+                    continue
+                checkpoint = by_checkpoint[row["checkpoint_id"]]
+                if _apply_judge(row, checkpoint, expected[checkpoint["id"]], judge, generation_model):
+                    _atomic_json(_checkpoint_file(results, row["mode"], checkpoint), row)
+                    print(f"{checkpoint['id']} [{row['mode']}] judge retry: "
+                          f"{row.get('judge_error', 'completed')}", flush=True)
+            completed = True
+        except (OSError, ValueError, RuntimeError) as failure:
+            error = str(failure)
+            raise
+        finally:
+            summary = aggregate(rows, judged=True, modes=modes)
+            report = {
+                **metadata,
+                "status": ("partial_judge" if any(v["judge_errors"] for v in summary.values()) else "completed")
+                if completed else "incomplete",
+                "error": error,
+                "planned_rows": source.get("planned_rows", len(rows)),
+                "completed_rows": len(rows),
+                "baselines": source.get("baselines", {}),
+                "summary": summary,
+                "rows": rows,
+            }
+            _atomic_json(output / "report.json", report)
+            _atomic_text(output / "summary.md", _summary_text(report))
+    return report
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dataset", type=Path)
@@ -382,6 +473,8 @@ def main(argv=None):
     parser.add_argument("--plan", action="store_true", help="validate and list checkpoints without running models")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--judge", action="store_true", help="add independent answer judgments")
+    parser.add_argument("--judge-report", type=Path,
+                        help="judge QA rows from an existing completed report.json into a fresh --output directory")
     mode_selection = parser.add_mutually_exclusive_group()
     mode_selection.add_argument("--include-current", action="store_true", help="include current Harness in replay")
     mode_selection.add_argument("--current-only", action="store_true", help="evaluate only current Harness")
@@ -392,6 +485,32 @@ def main(argv=None):
     args = parser.parse_args(argv)
     chain_ids = sorted(set(args.chain))
     checkpoint_ids = sorted(set(args.checkpoint))
+    if args.judge_report:
+        if args.split == "holdout" and not args.allow_holdout:
+            parser.error("holdout requires --allow-holdout")
+        if args.output is None:
+            parser.error("--judge-report requires an explicit fresh --output directory")
+        judge_timeout = args.judge_timeout if args.judge_timeout is not None else 70
+        if judge_timeout < 1:
+            parser.error("timeouts must be positive")
+        dataset = (args.dataset or DEFAULT_CURRENT_DATASET).resolve()
+        try:
+            runtime, gold, manifest = load_dataset(dataset, args.split)
+        except (OSError, ValueError, KeyError) as error:
+            parser.error(str(error))
+        output = args.output.resolve()
+        v3_frozen = Path(".local/synthesis/zh-enterprise-v3-max").resolve()
+        if output.is_relative_to(dataset) or output.is_relative_to(v3_frozen):
+            parser.error("evaluation output must be outside frozen dataset directories")
+        judge, _ = configured_judges(timeout=judge_timeout)
+        if judge is None:
+            parser.error("--judge-report requires JUDGE_API_KEY, JUDGE_BASE_URL and JUDGE_MODEL")
+        try:
+            report = judge_existing_report(args.judge_report, runtime, gold, manifest, output, judge)
+        except (OSError, ValueError, RuntimeError) as error:
+            parser.exit(1, f"{parser.prog}: {error}\n")
+        print(f"Report: {output / 'report.json'}")
+        return 0 if report["status"] == "completed" else 1
     if not (args.pilot or args.all or chain_ids or checkpoint_ids):
         parser.error("select --pilot, --all, --chain CHAIN_ID, or --checkpoint CHECKPOINT_ID")
     if checkpoint_ids and args.split != "dev":
