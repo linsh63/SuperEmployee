@@ -2,6 +2,7 @@
 
 import json
 import logging
+import os
 import re
 from collections import Counter
 from collections.abc import Callable
@@ -64,6 +65,10 @@ PENDING_KINDS = {"proposal", "suspected_rule_change"}
 RESOLVING_KINDS = {"owner_decision", "cancellation"}
 PROJECT_CLARIFICATION_REASONS = {"evidence_conflict", "scope_unresolved"}
 PENDING_CLARIFICATION_REASONS = PROJECT_CLARIFICATION_REASONS | {"work_scope_unresolved"}
+
+
+def _evidence_reuse_enabled():
+    return os.environ.get("HARNESS_CHAT_EVIDENCE_REUSE", "").strip().lower() in {"1", "true", "yes", "on"}
 
 
 def _cst_time(timestamp):
@@ -383,6 +388,8 @@ class Turn(TypedDict, total=False):
     subject_texts: list
     question_parts: list[str]
     time_focus: str
+    working_set_reused: bool
+    evidence_reused: bool
 
 
 def public_scope(projects):
@@ -823,6 +830,29 @@ class AnswerService:
             return "respond"
         return "route" if state.get("project_first") else "retrieve"
 
+    def _eligible_working_sources(self, state):
+        if (not _evidence_reuse_enabled() or state["retried"] or not state["search_first"]
+                or state["evidence_mode"] != "records" or state["requested_time"]
+                or state.get("intent") != "current" or not state["projects"]):
+            return []
+        refs = (state.get("session_state") or {}).get("working_refs")
+        if not isinstance(refs, dict):
+            return []
+        if refs.get("knowledge_revision") != state["snapshot"][0]:
+            return []
+        if set(refs.get("project_ids") or ()) != set(state["projects"]):
+            return []
+        sources = [sid for sid in dict.fromkeys(refs.get("source_ids") or ()) if isinstance(sid, str) and sid]
+        if not sources or len(sources) > 20:
+            return []
+        with measure("auth"), self.store.database.connect() as connection:
+            visible = self.retriever.evidence_visible(
+                connection, state["actor"], state["projects"],
+                [{"source_id": sid} for sid in sources],
+                snapshot=state["snapshot"], role_ceiling=state.get("role_ceiling"),
+            )
+        return sources if visible else []
+
     def _retrieve(self, state):
         role_ceiling = state.get("role_ceiling")
         authorization = {}
@@ -830,6 +860,7 @@ class AnswerService:
             with measure("auth"), self.store.database.connect() as connection:
                 self._require_projects(connection, state["actor"], state["projects"], role_ceiling=role_ceiling)
             authorization["role_ceiling"] = role_ceiling
+        working_sources = self._eligible_working_sources(state)
         if state["search_first"]:
             records_only = state["evidence_mode"] == "records"
             limits = {"all": 12} if records_only else {"knowledge": 8, "decisions": 5, "pending_changes": 4}
@@ -843,6 +874,27 @@ class AnswerService:
             groups = [(scope, {}) for scope in scopes]
         found = {item["id"]: item for item in state["evidence"]}
         records = list(state["retrieval"])
+        if working_sources:
+            reused_found = {}
+            reused_records = []
+            for projects, options in groups:
+                evidence, trace = self.retriever.search(
+                    state["actor"], projects, state["query"], snapshot=state["snapshot"],
+                    source_ids=working_sources, **authorization, **options,
+                )
+                for item in evidence:
+                    reused_found[item["id"]] = item
+                reused_records.append({
+                    "query": state["query"], **trace, "working_set_reuse": True,
+                    **({"channel": options["channel"], "stage": "retrieve"} if options else {}),
+                })
+            if reused_found:
+                found.update(reused_found)
+                records.extend(reused_records)
+                return {
+                    "evidence": list(found.values()), "retrieval": records,
+                    "working_set_reused": True, "evidence_reused": True,
+                }
         for projects, options in groups:
             evidence, trace = self.retriever.search(
                 state["actor"], projects, state["query"], snapshot=state["snapshot"], **authorization, **options,
@@ -874,7 +926,7 @@ class AnswerService:
             for item in extra:
                 found.setdefault(item['id'], item)
             records.append({'query':state['query'], **trace})
-        return {"evidence": list(found.values()), "retrieval": records}
+        return {"evidence": list(found.values()), "retrieval": records, "working_set_reused": False}
 
     @staticmethod
     def _scope_catalog(connection, state):
@@ -943,6 +995,7 @@ class AnswerService:
             "pending": {"question": pending["question"], "candidate_project_ids": candidates} if pending else None,
             "history": contextual_history,
         }
+        active_ids = []
         active_scope = (state.get("session_state") or {}).get("active_scope")
         if isinstance(active_scope, dict):
             active_ids = [pid for pid in active_scope.get("project_ids") or [] if pid in projects]
@@ -973,10 +1026,22 @@ class AnswerService:
                 pid in projects and (not candidates or pid in candidates) for pid in chosen
             ):
                 return self._resume_project_question(state, pending, chosen, query)
-            if not pending and (not named or named == self._named_projects(query, catalog)):
-                return {"question": query, "query": query, "latest_question": question}
-            if not pending and named:
-                return {}
+            if not pending:
+                history_project_ids = {
+                    pid for turn in contextual_history for pid in turn.get("project_ids", []) if pid in projects
+                }
+                grounded_pool = named | set(active_ids) | history_project_ids
+                newly_named = named - set(active_ids)
+                if (chosen and all(pid in projects and pid in grounded_pool for pid in chosen)
+                        and (not newly_named or bool(set(chosen) & newly_named))):
+                    return {
+                        "question": query, "query": query, "latest_question": question,
+                        "confirmed_projects": chosen,
+                    }
+                if not named or named == self._named_projects(query, catalog):
+                    return {"question": query, "query": query, "latest_question": question}
+                if named:
+                    return {}
         return {"projects": [], "scope_issue": {"reason": "scope_unresolved", "candidate_project_ids": candidates}}
 
     @staticmethod
@@ -1704,22 +1769,32 @@ class AnswerService:
                 and (not state["search_first"] or state["projects"]))
 
     def _after_response(self, state):
-        if self._can_retry(state) and self._retry_query(state, [state["draft"].followup_query]):
-            return "retry"
+        if self._can_retry(state):
+            if self._retry_query(state, [state["draft"].followup_query]):
+                return "retry"
+            if state.get("working_set_reused") and state["draft"].status == "insufficient_evidence":
+                return "retry"
         return "end"
 
     def _after_verification(self, state):
-        if (state["search_first"] and state["evidence_mode"] == "records" and self._can_retry(state)
-                and self._retry_query(state, state.get("unanswered_question_parts", []))):
-            return "retry"
+        if state["search_first"] and state["evidence_mode"] == "records" and self._can_retry(state):
+            if self._retry_query(state, state.get("unanswered_question_parts", [])):
+                return "retry"
+            if state.get("working_set_reused") and state["draft"].status == "insufficient_evidence":
+                return "retry"
         return "end"
 
     def _prepare_retry(self, state):
         if emit := state.get("on_event"):
             emit("reset", {})
         missing = self._retry_query(state, state.get("unanswered_question_parts", []))
-        update = {"query": missing or self._retry_query(state, [state["draft"].followup_query]),
-                  "retried": True, "retry_from_status": state["draft"].status}
+        fallback_query = (
+            missing
+            or self._retry_query(state, [state["draft"].followup_query])
+            or (state["query"] if state.get("working_set_reused") else "")
+        )
+        update = {"query": fallback_query, "retried": True, "retry_from_status": state["draft"].status,
+                  "working_set_reused": False}
         if state["search_first"] and state["evidence_mode"] == "records":
             update.update(retry_trigger="citation_verification" if missing else "answer",
                           retry_context=self._retry_context(state))
@@ -1924,6 +1999,8 @@ class AnswerService:
             record["continued_from_run_id"] = state["continued_from_run_id"]
         if state.get("session_state_reset"):
             record["session_state_reset"] = state["session_state_reset"]
+        if state.get("evidence_reused"):
+            record["evidence_reused"] = True
         if (classify and status == "clarify" and state["scope_issue"]
                 and state["scope_issue"]["reason"] in PENDING_CLARIFICATION_REASONS):
             pending = state.get("pending_project")

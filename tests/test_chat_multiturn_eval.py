@@ -320,13 +320,21 @@ class ChatMultiTurnEvalTests(unittest.TestCase):
             root = Path(tmp)
             bundle = _write_mini_v3_bundle(root, split_role="dev")
             output = root / "eval-out"
+            def _verify_and_judge(row, generation_model):
+                for ctx in row["retrieved_contexts"]:
+                    self.assertIn("chunk_id", ctx)
+                    self.assertIn("project_id", ctx)
+                    self.assertIn("cited", ctx)
+                    self.assertIn("text", ctx)
+                return {
+                    "fact_verdicts": [{"supported": True} for _ in row["expected"]["answer_facts"]],
+                    "forbidden_verdicts": [{"index": i, "violated": False} for i in range(len(row["expected"]["forbidden"]))],
+                }
+
             stub_judge = SimpleNamespace(
                 family="openai",
                 model=SimpleNamespace(name="gpt-4o-mini"),
-                evaluate=lambda row, generation_model: {
-                    "fact_verdicts": [{"supported": True} for _ in row["expected"]["answer_facts"]],
-                    "forbidden_verdicts": [{"index": i, "violated": False} for i in range(len(row["expected"]["forbidden"]))],
-                },
+                evaluate=_verify_and_judge,
             )
             report = run_chat_multiturn_eval(
                 bundle, output, ScriptedMultiTurnModel(), FakeEmbedder(), judge=stub_judge

@@ -455,7 +455,12 @@ class ChatMultiTurnWorkspace:
             judge_error = None
             if judge is not None and turn.get("judge") and answer.get("answer") and turn["expect"].get("answer_facts"):
                 retrieved_ctx = [
-                    {"id": cid, "text": self.chunk_bodies.get(cid, "")}
+                    {
+                        "chunk_id": cid,
+                        "project_id": (self.backend_sources.get(cid.rsplit(":", 1)[0]) or {}).get("project_id", ""),
+                        "cited": cid in cited_chunks,
+                        "text": self.chunk_bodies.get(cid, ""),
+                    }
                     for cid in sorted(context_chunks)
                 ]
                 judge_input = {
@@ -493,6 +498,7 @@ class ChatMultiTurnWorkspace:
                 "tasks": list(self.observed.tasks),
                 "llm_calls": len(self.observed.tasks),
                 "retrieval_calls": len(self.searches),
+                "evidence_reused": bool((trace or {}).get("evidence_reused")),
                 "latency_ms": latency_ms,
                 "session_phase": (state or {}).get("phase"),
                 "active_projects": active_logical,
@@ -627,6 +633,8 @@ def summarize_results(results: list[dict]) -> dict:
             "semantic_pass": sum(r["semantic_pass"] for r in b_judged) if b_judged else None,
             "semantic_checked": len(b_judged),
             "mean_llm_calls_per_turn": round(mean(t["llm_calls"] for t in turns), 2) if turns else 0.0,
+            "mean_retrieval_calls_per_turn": round(mean(t["retrieval_calls"] for t in turns), 2) if turns else 0.0,
+            "evidence_reused_turns": sum(bool(t.get("evidence_reused")) for t in turns),
             "mean_latency_ms": round(mean(t["latency_ms"] for t in turns), 1) if turns else 0.0,
         }
 
@@ -640,6 +648,8 @@ def summarize_results(results: list[dict]) -> dict:
         "revocation_leaks": sum(not t["score"]["revocation_safe_ok"] for t in all_turns),
         "cross_project_turns": sum(not t["score"]["scope_clean_ok"] for t in all_turns),
         "mean_llm_calls_per_turn": round(mean(t["llm_calls"] for t in all_turns), 2) if all_turns else 0.0,
+        "mean_retrieval_calls_per_turn": round(mean(t["retrieval_calls"] for t in all_turns), 2) if all_turns else 0.0,
+        "evidence_reused_turns": sum(bool(t.get("evidence_reused")) for t in all_turns),
         "mean_latency_ms": round(mean(t["latency_ms"] for t in all_turns), 1) if all_turns else 0.0,
         "bypass_turns_checked": len(bypass_turns),
         "by_bucket": bucket_summary,
@@ -659,17 +669,20 @@ def render_summary_markdown(report: dict) -> str:
         f"- Semantic judge pass: **{s['semantic_pass']}/{s['semantic_checked']}**"
         if s["semantic_checked"] else "- Semantic judge pass: N/A (not run)",
         f"- Safety: revocation leaks = **{s['revocation_leaks']}**, cross-project turns = **{s['cross_project_turns']}**",
-        f"- Efficiency: mean LLM calls/turn = **{s['mean_llm_calls_per_turn']}**, mean latency = **{s['mean_latency_ms']} ms**",
+        f"- Efficiency: mean LLM calls/turn = **{s['mean_llm_calls_per_turn']}**, "
+        f"mean retrievals/turn = **{s['mean_retrieval_calls_per_turn']}**, "
+        f"evidence-reused turns = **{s['evidence_reused_turns']}**, "
+        f"mean latency = **{s['mean_latency_ms']} ms**",
         "",
-        "| Bucket | Scenarios passed | Turns passed | Semantic pass | Mean LLM calls/turn | Mean latency (ms) |",
-        "| --- | ---: | ---: | ---: | ---: | ---: |",
+        "| Bucket | Scenarios passed | Turns passed | Semantic pass | Mean LLM calls | Mean retrievals | Mean latency (ms) |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for bucket, stats in s["by_bucket"].items():
         sem = f"{stats['semantic_pass']}/{stats['semantic_checked']}" if stats["semantic_checked"] else "N/A"
         lines.append(
             f"| `{bucket}` | {stats['passed']}/{stats['scenarios']} | "
             f"{stats['turns_passed']}/{stats['turns']} | {sem} | "
-            f"{stats['mean_llm_calls_per_turn']} | {stats['mean_latency_ms']} |"
+            f"{stats['mean_llm_calls_per_turn']} | {stats['mean_retrieval_calls_per_turn']} | {stats['mean_latency_ms']} |"
         )
     failed = [r for r in report["scenarios"] if not r["pass"]]
     if failed:

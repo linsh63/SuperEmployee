@@ -1,4 +1,5 @@
 import json
+import os
 import sqlite3
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -466,9 +467,11 @@ class ChatSessionStateIntegrationTests(unittest.TestCase):
         self.assertIn("onboarding", classify)
         self.assertIn("table", classify)
         self.assertIn("facility/venue booking", classify)
+        self.assertIn("never use reply to ask the user to name a project", classify)
         self.assertIn("without searching", classify)
         self.assertNotIn("general industry advice", classify)
         self.assertIn("project_ids", PROMPTS["contextualize_question"])
+        self.assertIn("stays on active_project_ids", PROMPTS["contextualize_question"])
         respond = PROMPTS["respond"].casefold()
         self.assertIn("without a published version or explicit current-validity confirmation", respond)
         self.assertIn("still use answered", respond)
@@ -523,6 +526,168 @@ class ChatSessionStateIntegrationTests(unittest.TestCase):
             with db.connect() as migrated:
                 cols = {row[1] for row in migrated.execute("PRAGMA table_info(chat_sessions)")}
             self.assertIn("session_state", cols)
+
+    def test_s3_followup_with_grounded_project_ids_skips_select_projects_and_workspace_probes(self):
+        def handler(task, payload):
+            if task == "contextualize_question":
+                return {
+                    "action": "continue",
+                    "query": "活动计划预算总额的具体构成是什么？",
+                    "project_ids": [self.p618],
+                }
+            return None
+
+        self.model.handler = handler
+        turn1 = self.chat.ask(self.actor, self.team_id, "s-s3-fast", "618 大促上线预算总额是多少？", "req-s3-1")
+        self.assertEqual(turn1["status"], "answered")
+
+        self.model.calls.clear()
+        turn2 = self.chat.ask(self.actor, self.team_id, "s-s3-fast", "具体构成呢？", "req-s3-2")
+        self.assertEqual(turn2["status"], "answered")
+        tasks = [task for task, _ in self.model.calls]
+        self.assertIn("contextualize_question", tasks)
+        self.assertNotIn("select_projects", tasks)
+        self.assertEqual([c["source_id"] for c in turn2["citations"]], [self.s618])
+        trace = self.qa.run(self.actor, turn2["run_id"])
+        self.assertEqual([node["project_ids"] for node in trace["retrieval"]], [[self.p618]])
+
+    def test_s3_scope_narrow_honors_newly_named_project_and_rejects_sticky_or_ungrounded_ids(self):
+        turn1 = self.chat.ask(self.actor, self.team_id, "s-s3-guard", "618 大促上线预算总额是多少？", "req-s3g-1")
+        self.assertEqual(turn1["status"], "answered")
+
+        # Case A: explicit switch/narrow mentioning both old and new project honors newly named target and skips probes.
+        def narrow_handler(task, payload):
+            if task == "contextualize_question":
+                return {
+                    "action": "continue",
+                    "query": "旗舰店季度推广10月目标是多少？",
+                    "project_ids": [self.pflag],
+                }
+            return None
+
+        self.model.handler = narrow_handler
+        self.model.calls.clear()
+        turn2 = self.chat.ask(
+            self.actor, self.team_id, "s-s3-guard",
+            "618 大促上线先不看了，旗舰店季度推广的10月目标是多少？", "req-s3g-2",
+        )
+        self.assertEqual(turn2["status"], "answered")
+        self.assertNotIn("select_projects", [t for t, _ in self.model.calls])
+        self.assertEqual([c["source_id"] for c in turn2["citations"]], [self.sflag])
+
+        # Case B: sticky old project_ids ignoring newly named pother must be rejected and fall back to select_projects.
+        def sticky_handler(task, payload):
+            if task == "contextualize_question":
+                return {
+                    "action": "continue",
+                    "query": "实体服务接口重构新增返回什么状态码？",
+                    "project_ids": [self.pflag],
+                }
+            if task == "select_projects":
+                probes = payload.get("evidence") or []
+                other_ids = [item["id"] for item in probes if item["project_id"] == self.pother][:1]
+                return {
+                    "action": "select", "project_ids": [self.pother], "scope_reference": "specific",
+                    "direct_evidence": {self.pother: other_ids}, "plausible_evidence": {},
+                }
+            return None
+
+        self.model.handler = sticky_handler
+        self.model.calls.clear()
+        turn3 = self.chat.ask(
+            self.actor, self.team_id, "s-s3-guard",
+            "实体服务接口重构新增返回什么状态码？", "req-s3g-3",
+        )
+        self.assertEqual(turn3["status"], "answered")
+        self.assertEqual([c["source_id"] for c in turn3["citations"]], [self.sother])
+
+        # Case C: ungrounded hallucinated project_id (not in named | active | history) must fall back safely.
+        def ungrounded_handler(task, payload):
+            if task == "contextualize_question":
+                return {
+                    "action": "continue",
+                    "query": "再补充下接口返回细节",
+                    "project_ids": [self.p618],
+                }
+            if task == "select_projects":
+                probes = payload.get("evidence") or []
+                other_ids = [item["id"] for item in probes if item["project_id"] == self.pother][:1]
+                return {
+                    "action": "select", "project_ids": [self.pother], "scope_reference": "specific",
+                    "direct_evidence": {self.pother: other_ids}, "plausible_evidence": {},
+                }
+            return None
+
+        # Start fresh session where only pother is in active_scope/history so p618 is completely ungrounded.
+        self.model.handler = None
+        self.chat.ask(self.actor, self.team_id, "s-s3-ungrounded", "实体服务接口重构新增返回什么状态码？", "req-s3u-1")
+        self.model.handler = ungrounded_handler
+        self.model.calls.clear()
+        turn_u2 = self.chat.ask(self.actor, self.team_id, "s-s3-ungrounded", "还有其他返回细节吗？", "req-s3u-2")
+        self.assertEqual(turn_u2["status"], "answered")
+        self.assertIn("select_projects", [t for t, _ in self.model.calls])
+        self.assertEqual([c["source_id"] for c in turn_u2["citations"]], [self.sother])
+
+    def test_s3_working_set_evidence_reuse_hits_same_source_and_rolls_back_on_miss_or_revision_bump(self):
+        s618_extra = self._ingest(self.p618, "618上线窗口.md", "618 大促上线正式开卖时间为 6 月 18 日零点整。")
+
+        def handler(task, payload):
+            if task == "contextualize_question":
+                return {
+                    "action": "continue",
+                    "query": payload["question"],
+                    "project_ids": [self.p618],
+                }
+            if task == "respond":
+                q = payload["question"]
+                evidence = payload.get("evidence") or []
+                if "开卖时间" in q:
+                    matching = [item for item in evidence if "零点整" in item["text"]]
+                    if not matching:
+                        return {
+                            "status": "insufficient_evidence",
+                            "answer_parts": [{"text": "当前片段未包含开卖时间。", "citation_ids": []}],
+                        }
+                    return {
+                        "status": "answered",
+                        "answer_parts": [{"text": matching[0]["text"], "citation_ids": [matching[0]["id"]]}],
+                    }
+                if "预算总额" in q:
+                    matching = [item for item in evidence if "10000" in item["text"]]
+                    if matching:
+                        return {
+                            "status": "answered",
+                            "answer_parts": [{"text": matching[0]["text"], "citation_ids": [matching[0]["id"]]}],
+                        }
+            return None
+
+        self.model.handler = handler
+        with patch.dict(os.environ, {"HARNESS_CHAT_EVIDENCE_REUSE": "1"}):
+            # Turn 1 grounds working_refs on s618 (budget doc only).
+            t1 = self.chat.ask(self.actor, self.team_id, "s-s3-reuse", "618 大促上线预算总额是多少？", "req-r1")
+            self.assertEqual(t1["status"], "answered")
+            self.assertEqual([c["source_id"] for c in t1["citations"]], [self.s618])
+
+            # Turn 2 asks another question answered by s618 -> hits working_set_reuse without scanning s618_extra.
+            t2 = self.chat.ask(self.actor, self.team_id, "s-s3-reuse", "预算总额再确认下是多少？", "req-r2")
+            self.assertEqual(t2["status"], "answered")
+            trace2 = self.qa.run(self.actor, t2["run_id"])
+            self.assertTrue(trace2.get("evidence_reused"))
+            self.assertTrue(any(node.get("working_set_reuse") for node in trace2["retrieval"]))
+
+            # Turn 3 asks about 开卖时间 (in s618_extra, NOT s618) -> CRAG local rollback expands to full p618!
+            t3 = self.chat.ask(self.actor, self.team_id, "s-s3-reuse", "那正式开卖时间是几点？", "req-r3")
+            self.assertEqual(t3["status"], "answered")
+            self.assertEqual([c["source_id"] for c in t3["citations"]], [s618_extra])
+            trace3 = self.qa.run(self.actor, t3["run_id"])
+            self.assertEqual(trace3.get("retry_from_status"), "insufficient_evidence")
+
+            # Ingesting a new source bumps knowledge_revision -> working_refs invalidated, no stale reuse.
+            self._ingest(self.p618, "618补充说明.md", "618 大促上线补充说明：客服排班提前一小时。")
+            t4 = self.chat.ask(self.actor, self.team_id, "s-s3-reuse", "预算总额是多少？", "req-r4")
+            self.assertEqual(t4["status"], "answered")
+            trace4 = self.qa.run(self.actor, t4["run_id"])
+            self.assertFalse(trace4.get("evidence_reused", False))
 
 
 if __name__ == "__main__":

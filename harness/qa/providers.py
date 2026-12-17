@@ -262,7 +262,7 @@ def configured_reranker(embedder):
     raise ValueError("Unknown reranker provider")
 
 
-PROMPT_VERSION = "m3-qa-v50-chat-session-state"
+PROMPT_VERSION = "m3-qa-v51-chat-session-state"
 CHAT_SUMMARY_PROMPT = (
     'Condense the supplied verified answer into one short sentence in its language. Return JSON {"summary":"..."}; '
     "Aim for 20 to 45 Chinese characters and never exceed 72 characters. Answer the central question directly; "
@@ -299,7 +299,9 @@ PROMPTS = {
         "question in reply to determine that, using the user's own wording. A work_scope_clarification followup "
         "means the need for team access has not yet been established. When the user supplies it, choose the matching "
         "work_reason. If the need for team access is clear but the project is missing, choose work so project "
-        "resolution can handle it. A request for a specific project's existing procedure, decision, threshold, "
+        "resolution can handle it. Never use reply to ask the user to name a project, policy, or document first "
+        "when answering depends on internal company/team rules or records—choose work (team_evidence) directly. "
+        "A request for a specific project's existing procedure, decision, threshold, "
         "or named record is a team-evidence request even if its name is unfamiliar or the user never says "
         "'search'. In this team workspace, questions asking about any named table, sheet, document, campaign "
         "material, store/project metric, facility/venue booking, status/approval workflow, internal "
@@ -322,6 +324,9 @@ PROMPTS = {
         "takes precedence over history. For a pending project choice return the project_id only when the latest "
         "message identifies a project from the supplied catalog by name or alias; when a pending choice or "
         "comparison targets multiple catalog projects, return project_ids (array of catalog IDs). "
+        "When action is continue without a pending choice, also return the target catalog project ID(s) in "
+        "project_ids whenever the follow-up stays on active_project_ids or explicitly switches/narrows to "
+        "specific catalog projects; leave project_ids empty if the target scope is still uncertain. "
         "active_project_ids, when supplied, shows the projects locked in recent authorized turns. If the latest message attempts "
         "to answer a pending project question but the choice is missing, ambiguous, or outside the catalog, choose "
         "clarify. Keep a clear independent request as new. Resolve references using history only for the query. "
