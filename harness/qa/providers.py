@@ -262,7 +262,7 @@ def configured_reranker(embedder):
     raise ValueError("Unknown reranker provider")
 
 
-PROMPT_VERSION = "m3-qa-v51-chat-session-state"
+PROMPT_VERSION = "m3-qa-v52-chat-session-state"
 CHAT_SUMMARY_PROMPT = (
     'Condense the supplied verified answer into one short sentence in its language. Return JSON {"summary":"..."}; '
     "Aim for 20 to 45 Chinese characters and never exceed 72 characters. Answer the central question directly; "
@@ -326,7 +326,10 @@ PROMPTS = {
         "comparison targets multiple catalog projects, return project_ids (array of catalog IDs). "
         "When action is continue without a pending choice, also return the target catalog project ID(s) in "
         "project_ids whenever the follow-up stays on active_project_ids or explicitly switches/narrows to "
-        "specific catalog projects; leave project_ids empty if the target scope is still uncertain. "
+        "specific catalog projects; include only the project(s) needed to answer the latest question—do not "
+        "keep an already-finished or background project unless the latest question compares or asks about it; "
+        "leave project_ids empty if the target scope is still uncertain. "
+        "conversation_summary, when supplied, briefly summarizes earlier authorized turns before history. "
         "active_project_ids, when supplied, shows the projects locked in recent authorized turns. If the latest message attempts "
         "to answer a pending project question but the choice is missing, ambiguous, or outside the catalog, choose "
         "clarify. Keep a clear independent request as new. Resolve references using history only for the query. "

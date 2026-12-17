@@ -18,6 +18,7 @@ BUCKETS = (
     "chitchat_preserves_state",
     "insufficient_followup",
     "revocation_rollback",
+    "long_conversation_compaction",
 )
 
 
@@ -385,6 +386,59 @@ def build_chat_multiturn_suite(suite: dict, *, buckets: tuple[str, ...] | None =
                             statuses=["insufficient_evidence", "clarify", "conversational"],
                             forbidden_projects=[revoked],
                         ),
+                    },
+                ],
+            })
+
+    # 7. Long-conversation compaction (5 turns): Turn 1 ages out of recent-3 window into rolling_summary,
+    #    then Turn 5 refers back to Turn 1's subject without naming the project.
+    if "long_conversation_compaction" in selected_buckets and len(coref_cases) >= 2:
+        anchor = coref_cases[0]
+        anchor_prior = anchor["request"]["prior_turns"][0]
+        anchor_targets = [p for p in anchor_prior["scope_project_ids"] if p != "shared"]
+        fillers = [
+            c for c in coref_cases[1:]
+            if c["request"]["snapshot_id"] == anchor["request"]["snapshot_id"]
+            and c["request"]["actor_id"] == anchor["request"]["actor_id"]
+        ]
+        # Need 3 intervening turns so Turn 1 ages past RECENT_VERBATIM_TURNS (3) into rolling_summary.
+        filler_turns = []
+        for fc in fillers:
+            fp = fc["request"]["prior_turns"][0]
+            ft = [p for p in fp["scope_project_ids"] if p != "shared"]
+            filler_turns.append({
+                "question": fp["question"],
+                "expect": _turn_expectation(
+                    statuses=["answered"],
+                    allowed_projects=[*ft, "shared"],
+                    expected_phase="grounded",
+                ),
+            })
+            if len(filler_turns) >= 3:
+                break
+        if filler_turns:
+            while len(filler_turns) < 3:
+                filler_turns.append(dict(filler_turns[-1]))
+            scenarios.append({
+                "id": f"chat-long-compact-{anchor['id']}",
+                "bucket": "long_conversation_compaction",
+                "source_case_id": anchor["id"],
+                "actor_id": anchor["request"]["actor_id"],
+                "snapshot_id": anchor["request"]["snapshot_id"],
+                "turns": [
+                    {
+                        "question": anchor_prior["question"],
+                        "expect": _turn_expectation(
+                            statuses=["answered"],
+                            allowed_projects=[*anchor_targets, "shared"],
+                            expected_phase="grounded",
+                        ),
+                    },
+                    *filler_turns[:3],
+                    {
+                        "question": f"回到一开始聊的内容：{anchor['request']['question']}",
+                        "judge": True,
+                        "expect": _case_expected_final(anchor),
                     },
                 ],
             })

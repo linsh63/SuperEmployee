@@ -8,6 +8,9 @@ from harness.backend.store import SHARED_PROJECT
 
 
 SESSION_STATE_VERSION = 1
+MAX_ROLLING_SUMMARY_CHARS = 400
+RECENT_VERBATIM_TURNS = 3
+MAX_HISTORY_ANSWER_CHARS = 360
 _SEPARATORS = re.compile(r"\s*(?:、|，|,|/|&|\+|以及|还有|加上|和|与|跟|\band\b|\bvs\.?\b)\s*", re.IGNORECASE)
 _LEADING_FILLERS = re.compile(
     r"^(?:请(?:帮我)?|帮我|我想|我要|麻烦|查一下|看一下|查询|查看|对比一下|比较一下|对比|比较|分别|选择|选|看|查|就是|是)\s*",
@@ -167,6 +170,69 @@ def serialize_session_state(state):
     return json.dumps(state, ensure_ascii=False)
 
 
+def compact_text(text, max_chars):
+    cleaned = " ".join((text or "").split())
+    if len(cleaned) <= max_chars:
+        return cleaned
+    return cleaned[: max(1, max_chars - 1)].rstrip() + "…"
+
+
+def build_rolling_summary(overflow_turns, *, revision):
+    """Build a bounded, permission-tagged summary from turns older than the recent window."""
+    if not overflow_turns:
+        return None
+    entries = []
+    project_ids = []
+    source_ids = []
+    seen_projects = set()
+    seen_sources = set()
+    for turn in overflow_turns[-6:]:
+        question = compact_text(turn.get("question") or "", 48)
+        if not question:
+            continue
+        brief = compact_text(turn.get("summary") or turn.get("answer") or "", 56)
+        status = turn.get("status")
+        if brief:
+            line = f"问：{question} → {brief}"
+        elif status and status != "answered":
+            line = f"问：{question}（{status}）"
+        else:
+            line = f"问：{question}"
+        entries.append((line, turn))
+    if not entries:
+        return None
+    # Keep the newest overflow entries that fit inside MAX_ROLLING_SUMMARY_CHARS.
+    selected = []
+    total = 0
+    for line, turn in reversed(entries):
+        extra = len(line) + (1 if selected else 0)
+        if selected and total + extra > MAX_ROLLING_SUMMARY_CHARS:
+            break
+        if not selected and len(line) > MAX_ROLLING_SUMMARY_CHARS:
+            line = compact_text(line, MAX_ROLLING_SUMMARY_CHARS)
+            extra = len(line)
+        selected.append((line, turn))
+        total += extra
+    selected.reverse()
+    for _line, turn in selected:
+        for pid in turn.get("projects") or turn.get("project_ids") or ():
+            if isinstance(pid, str) and pid and pid not in seen_projects:
+                seen_projects.add(pid)
+                project_ids.append(pid)
+        for ref in turn.get("context_refs") or ():
+            sid = ref.get("source_id") if isinstance(ref, dict) else None
+            if isinstance(sid, str) and sid and sid not in seen_sources:
+                seen_sources.add(sid)
+                source_ids.append(sid)
+    return {
+        "text": "\n".join(line for line, _ in selected),
+        "project_ids": project_ids,
+        "source_ids": source_ids,
+        "turn_count": len(selected),
+        "knowledge_revision": revision,
+    }
+
+
 def validate_session_state(state, visible_project_ids, *, current_revision=None):
     """Validate persisted session state against live membership and revision."""
     if not isinstance(state, dict):
@@ -178,6 +244,9 @@ def validate_session_state(state, visible_project_ids, *, current_revision=None)
         "active_scope": dict(state["active_scope"]) if isinstance(state.get("active_scope"), dict) else None,
         "pending": dict(state["pending"]) if isinstance(state.get("pending"), dict) else None,
         "working_refs": dict(state["working_refs"]) if isinstance(state.get("working_refs"), dict) else None,
+        "rolling_summary": (
+            dict(state["rolling_summary"]) if isinstance(state.get("rolling_summary"), dict) else None
+        ),
     }
     reset_reason = None
 
@@ -201,6 +270,19 @@ def validate_session_state(state, visible_project_ids, *, current_revision=None)
         if stale_revision or any(pid not in visible for pid in ref_projects):
             cleaned["working_refs"] = None
 
+    summary = cleaned["rolling_summary"]
+    if summary is not None:
+        summary_projects = summary.get("project_ids") or []
+        stale_summary = (
+            current_revision is not None and summary.get("knowledge_revision") != current_revision
+        )
+        if (
+            not summary.get("text")
+            or stale_summary
+            or any(pid not in visible for pid in summary_projects)
+        ):
+            cleaned["rolling_summary"] = None
+
     return cleaned, reset_reason
 
 
@@ -217,10 +299,12 @@ def next_session_state(
     knowledge_at,
     citations,
     revision,
+    rolling_summary=None,
 ):
     if status == "failed":
         return previous
     base = previous if isinstance(previous, dict) else None
+    summary = rolling_summary if rolling_summary is not None else (base.get("rolling_summary") if base else None)
 
     if request_type == "reply":
         if base is None:
@@ -232,6 +316,7 @@ def next_session_state(
                 "active_scope": base.get("active_scope"),
                 "pending": None,
                 "working_refs": base.get("working_refs"),
+                "rolling_summary": summary,
             }
         return base
 
@@ -255,6 +340,7 @@ def next_session_state(
                 "knowledge_at": knowledge_at,
             },
             "working_refs": None,
+            "rolling_summary": summary,
         }
 
     if status in {"answered", "insufficient_evidence", "pending_confirmation"} and projects:
@@ -271,6 +357,7 @@ def next_session_state(
             "active_scope": active_scope,
             "pending": None,
             "working_refs": working_refs,
+            "rolling_summary": summary,
         }
 
     return base

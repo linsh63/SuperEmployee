@@ -17,9 +17,14 @@ from pydantic import AwareDatetime, BaseModel, BeforeValidator, Field, Validatio
 from harness.backend.knowledge import iso_time
 from harness.backend.runtime import measure, request_started_at, timings
 from harness.backend.store import SHARED_PROJECT, StoreError
+from .memory_slot import filter_memory_items, memory_context_enabled
 from .providers import PROMPT_VERSION, AnswerOutputError, ModelRequestError, RunFailure
 from .retrieval import RETRIEVAL_STAGE_ID_FIELDS, SQLiteRetriever
 from .session_state import (
+    MAX_HISTORY_ANSWER_CHARS,
+    RECENT_VERBATIM_TURNS,
+    build_rolling_summary,
+    compact_text,
     format_resumed_question,
     match_project_selection,
     next_session_state,
@@ -390,6 +395,8 @@ class Turn(TypedDict, total=False):
     time_focus: str
     working_set_reused: bool
     evidence_reused: bool
+    rolling_summary: dict | None
+    memory_context: list[dict]
 
 
 def public_scope(projects):
@@ -405,6 +412,7 @@ class AnswerService:
         self.retriever = SQLiteRetriever(store, embedder)
         self.knowledge_clock = knowledge_clock
         self.project_memory = None
+        self.memory_provider = None
         self._graph = None
 
     def _workflow(self):
@@ -542,14 +550,14 @@ class AnswerService:
                 })
         return history[-4:]
 
-    def _contextual_turns(self, actor, conversation, projects, snapshot, *, role_ceiling=None):
-        with self.store.database.connect() as connection:
-            rows = connection.execute("""
+    def _contextual_window(self, actor, conversation, projects, snapshot, *, role_ceiling=None, connection=None):
+        def _load(conn):
+            rows = conn.execute("""
                 SELECT record FROM qa_runs WHERE conversation_id = ? AND actor_id = ?
-                ORDER BY created_at DESC LIMIT 8
+                ORDER BY created_at DESC LIMIT 12
             """, (conversation, actor["id"])).fetchall()
             if not rows:
-                return []
+                return [], None
             turns = []
             for row in reversed(rows):
                 turn = json.loads(row["record"])
@@ -563,19 +571,49 @@ class AnswerService:
                     continue
                 refs = turn.get("context_refs") or []
                 if refs and not self.retriever.evidence_visible(
-                    connection, actor, projects, refs, snapshot=snapshot, role_ceiling=role_ceiling,
+                    conn, actor, projects, refs, snapshot=snapshot, role_ceiling=role_ceiling,
                 ):
                     continue
-                item = {"question": turn.get("resolved_question") or turn["question"], "project_ids": turn_projects}
+                item = {
+                    "question": turn.get("resolved_question") or turn["question"],
+                    "project_ids": turn_projects,
+                    "answer": turn.get("answer") or "",
+                    "summary": turn.get("summary") or "",
+                    "context_refs": refs,
+                }
                 if status != "answered":
                     item["status"] = status
                 turns.append(item)
-        return turns[-4:]
+            overflow = turns[:-RECENT_VERBATIM_TURNS] if len(turns) > RECENT_VERBATIM_TURNS else []
+            recent = [
+                {"question": item["question"], "project_ids": item["project_ids"],
+                 **({"status": item["status"]} if "status" in item else {})}
+                for item in turns[-RECENT_VERBATIM_TURNS:]
+            ]
+            summary = build_rolling_summary(overflow, revision=snapshot[0]) if overflow else None
+            return recent, summary
+
+        if connection is not None:
+            return _load(connection)
+        with self.store.database.connect() as conn:
+            return _load(conn)
+
+    def _contextual_turns(self, actor, conversation, projects, snapshot, *, role_ceiling=None):
+        recent, _summary = self._contextual_window(
+            actor, conversation, projects, snapshot, role_ceiling=role_ceiling,
+        )
+        return recent
 
     @staticmethod
     def _model_history(history):
-        return [{"question": row["question"], "answer": row["answer"], "projects": row["projects"]}
-                for row in history]
+        return [
+            {
+                "question": row["question"],
+                "answer": compact_text(row["answer"], MAX_HISTORY_ANSWER_CHARS),
+                "projects": row["projects"],
+            }
+            for row in history[-RECENT_VERBATIM_TURNS:]
+        ]
 
     def _complete(self, state, task, payload, *, on_delta=None, on_part=None):
         metrics = state["model_metrics"]
@@ -853,6 +891,49 @@ class AnswerService:
             )
         return sources if visible else []
 
+    def _fetch_memory_context(self, state):
+        if (not memory_context_enabled() or self.memory_provider is None
+                or state["mode"] != "harness" or not state["projects"]):
+            return [], None
+        role_ceiling = state.get("role_ceiling")
+        try:
+            raw = self.memory_provider.fetch_context(
+                state["actor"], list(state["projects"]), state["query"],
+                snapshot=state["snapshot"], role_ceiling=role_ceiling,
+            )
+        except StoreError as error:
+            if error.status in {401, 403, 404}:
+                raise
+            return [], {"stage": "memory_context", "project_ids": list(state["projects"]),
+                        "memory_status": "unavailable", "error": error.code}
+        except Exception as error:
+            logger.warning("memory_context provider error: %s", type(error).__name__)
+            return [], {"stage": "memory_context", "project_ids": list(state["projects"]),
+                        "memory_status": "unavailable", "error": type(error).__name__}
+        if not raw:
+            return [], None
+        with measure("auth"), self.store.database.connect() as connection:
+            def _visible(project_id, source_ids):
+                return self.retriever.evidence_visible(
+                    connection, state["actor"], [project_id],
+                    [{"source_id": sid} for sid in source_ids],
+                    snapshot=state["snapshot"], role_ceiling=role_ceiling,
+                )
+
+            try:
+                accepted = filter_memory_items(
+                    raw, locked_project_ids=list(state["projects"]), check_sources_visible=_visible,
+                )
+            except ValidationError:
+                logger.warning("memory_context validation failed")
+                return [], {"stage": "memory_context", "project_ids": list(state["projects"]),
+                            "memory_status": "unavailable", "error": "invalid_memory_item"}
+        return accepted, ({"stage": "memory_context", "project_ids": list(state["projects"]),
+                           "item_count": len(accepted),
+                           "memory_sources": list(dict.fromkeys(
+                               sid for item in accepted for sid in item.get("source_ids", ())
+                           ))} if accepted else None)
+
     def _retrieve(self, state):
         role_ceiling = state.get("role_ceiling")
         authorization = {}
@@ -891,9 +972,13 @@ class AnswerService:
             if reused_found:
                 found.update(reused_found)
                 records.extend(reused_records)
+                memory_items, mem_trace = self._fetch_memory_context(state)
+                if mem_trace:
+                    records.append({"query": state["query"], **mem_trace})
                 return {
                     "evidence": list(found.values()), "retrieval": records,
                     "working_set_reused": True, "evidence_reused": True,
+                    "memory_context": memory_items,
                 }
         for projects, options in groups:
             evidence, trace = self.retriever.search(
@@ -926,7 +1011,13 @@ class AnswerService:
             for item in extra:
                 found.setdefault(item['id'], item)
             records.append({'query':state['query'], **trace})
-        return {"evidence": list(found.values()), "retrieval": records, "working_set_reused": False}
+        memory_items, mem_trace = self._fetch_memory_context(state)
+        if mem_trace:
+            records.append({"query": state["query"], **mem_trace})
+        return {
+            "evidence": list(found.values()), "retrieval": records,
+            "working_set_reused": False, "memory_context": memory_items,
+        }
 
     @staticmethod
     def _scope_catalog(connection, state):
@@ -995,6 +1086,9 @@ class AnswerService:
             "pending": {"question": pending["question"], "candidate_project_ids": candidates} if pending else None,
             "history": contextual_history,
         }
+        summary = state.get("rolling_summary")
+        if isinstance(summary, dict) and summary.get("text"):
+            payload["conversation_summary"] = summary["text"]
         active_ids = []
         active_scope = (state.get("session_state") or {}).get("active_scope")
         if isinstance(active_scope, dict):
@@ -1030,6 +1124,10 @@ class AnswerService:
                 history_project_ids = {
                     pid for turn in contextual_history for pid in turn.get("project_ids", []) if pid in projects
                 }
+                if isinstance(summary, dict):
+                    history_project_ids.update(
+                        pid for pid in summary.get("project_ids") or () if pid in projects
+                    )
                 grounded_pool = named | set(active_ids) | history_project_ids
                 newly_named = named - set(active_ids)
                 if (chosen and all(pid in projects and pid in grounded_pool for pid in chosen)
@@ -1422,6 +1520,13 @@ class AnswerService:
                          for item in state["catalog"] if item["id"] in state["projects"]],
             "server_time": iso_time(state["now"]), "knowledge_at": iso_time(state["snapshot"][1]),
         }
+        if not issue:
+            summary = state.get("rolling_summary")
+            if (isinstance(summary, dict) and summary.get("text")
+                    and set(summary.get("project_ids") or ()).issubset(state["projects"])):
+                payload["conversation_summary"] = summary["text"]
+            if mem_ctx := state.get("memory_context"):
+                payload["memory_context"] = mem_ctx
         if any(item.get('team_reviews') or item.get('rule_publication',{}).get('authority') == 'member_vote'
                for item in evidence):
             payload['team_review_policy'] = {'method':'member_net_votes','required_net_votes':2}
@@ -1920,10 +2025,30 @@ class AnswerService:
                                              requested_time=state["requested_time"], include_change_turns=search_first,
                                              role_ceiling=state.get("role_ceiling"))
             if classify:
-                state["contextual_turns"] = self._contextual_turns(
+                recent_turns, live_summary = self._contextual_window(
                     actor, conversation_id, selected, snapshot, role_ceiling=state.get("role_ceiling"),
                 )
-        if classify and work and (state.get("pending_project") or state["history"] or state.get("contextual_turns")):
+                state["contextual_turns"] = recent_turns
+                if live_summary is not None:
+                    state["rolling_summary"] = live_summary
+                elif isinstance(state.get("session_state"), dict):
+                    cached_summary = state["session_state"].get("rolling_summary")
+                    if isinstance(cached_summary, dict) and cached_summary.get("text"):
+                        summary_sources = cached_summary.get("source_ids") or []
+                        with measure("auth"), self.store.database.connect() as connection:
+                            ok = not summary_sources or self.retriever.evidence_visible(
+                                connection, actor, selected,
+                                [{"source_id": sid} for sid in summary_sources],
+                                snapshot=snapshot, role_ceiling=state.get("role_ceiling"),
+                            )
+                        if ok:
+                            state["rolling_summary"] = cached_summary
+                        else:
+                            state["session_state"] = {**state["session_state"], "rolling_summary": None}
+        if classify and work and (
+            state.get("pending_project") or state["history"]
+            or state.get("contextual_turns") or state.get("rolling_summary")
+        ):
             contextualize = self._processing_step("query_contextualization", self._contextualize_question)
             state.update(contextualize(state))
         if classify and work:
@@ -2001,6 +2126,8 @@ class AnswerService:
             record["session_state_reset"] = state["session_state_reset"]
         if state.get("evidence_reused"):
             record["evidence_reused"] = True
+        if state.get("memory_context"):
+            record["memory_context_ids"] = [item["id"] for item in state["memory_context"]]
         if (classify and status == "clarify" and state["scope_issue"]
                 and state["scope_issue"]["reason"] in PENDING_CLARIFICATION_REASONS):
             pending = state.get("pending_project")
@@ -2032,6 +2159,13 @@ class AnswerService:
                 (run_id, conversation, actor["id"], time(), json.dumps(record, ensure_ascii=False)),
             )
             if conversation.startswith("chat:") and not failure:
+                persisted_summary = state.get("rolling_summary")
+                if classify and work and selected:
+                    _recent_after, computed_summary = self._contextual_window(
+                        actor, conversation, selected, state["snapshot"],
+                        role_ceiling=state.get("role_ceiling"), connection=connection,
+                    )
+                    persisted_summary = computed_summary
                 updated_state = next_session_state(
                     state.get("session_state"),
                     status=status,
@@ -2044,6 +2178,7 @@ class AnswerService:
                     knowledge_at=iso_time(state["snapshot"][1]) if state["requested_time"] else None,
                     citations=citations,
                     revision=state["snapshot"][0],
+                    rolling_summary=persisted_summary,
                 )
                 connection.execute(
                     "UPDATE chat_sessions SET session_state = ? WHERE conversation_id = ? AND actor_id = ?",

@@ -689,6 +689,107 @@ class ChatSessionStateIntegrationTests(unittest.TestCase):
             trace4 = self.qa.run(self.actor, t4["run_id"])
             self.assertFalse(trace4.get("evidence_reused", False))
 
+    def test_s4_rolling_summary_compacts_overflow_turns_and_invalidates_on_revocation(self):
+        seen_contextualize = []
+        seen_respond = []
+
+        def handler(task, payload):
+            if task == "contextualize_question":
+                seen_contextualize.append(payload)
+                if "回到一开始" in payload["question"]:
+                    return {
+                        "action": "continue",
+                        "query": "618 大促上线预算总额是多少？",
+                        "project_ids": [self.p618],
+                    }
+                return {"action": "new", "query": ""}
+            if task == "respond":
+                seen_respond.append(payload)
+            return None
+
+        self.model.handler = handler
+        # 4 turns -> Turn 1 overflows past RECENT_VERBATIM_TURNS (3) into persisted rolling_summary.
+        self.chat.ask(self.actor, self.team_id, "s-s4-long", "618 大促上线预算总额是多少？", "req-s4-1")
+        self.chat.ask(self.actor, self.team_id, "s-s4-long", "旗舰店季度推广的10月目标是多少？", "req-s4-2")
+        self.chat.ask(self.actor, self.team_id, "s-s4-long", "实体服务接口重构新增返回什么状态码？", "req-s4-3")
+        self.chat.ask(self.actor, self.team_id, "s-s4-long", "旗舰店季度推广的预算总额是多少？", "req-s4-4")
+
+        persisted = self._session_state("s-s4-long")
+        summary = persisted.get("rolling_summary")
+        self.assertIsNotNone(summary)
+        self.assertEqual(summary["turn_count"], 1)
+        self.assertLessEqual(len(summary["text"]), 400)
+        self.assertIn("618", summary["text"])
+        self.assertEqual(summary["project_ids"], [self.p618])
+
+        # Turn 5 receives conversation_summary in contextualize_question and resolves back to p618 cleanly!
+        seen_contextualize.clear()
+        seen_respond.clear()
+        t5 = self.chat.ask(self.actor, self.team_id, "s-s4-long", "回到一开始问的那个预算，具体多少？", "req-s4-5")
+        self.assertEqual(t5["status"], "answered")
+        self.assertEqual([c["source_id"] for c in t5["citations"]], [self.s618])
+        self.assertTrue(seen_contextualize and "618" in seen_contextualize[-1].get("conversation_summary", ""))
+        # Same-scope p618 summary is allowed in respond on p618.
+        self.assertIn("618", seen_respond[-1].get("conversation_summary", ""))
+
+        # Revoking p618 invalidates cached rolling_summary immediately in validate_session_state.
+        cleaned, _reason = validate_session_state(persisted, {self.pflag, self.pother})
+        self.assertIsNone(cleaned["rolling_summary"])
+
+    def test_s4_memory_slot_enforces_flag_scope_and_source_acl(self):
+        from harness.qa.memory_slot import MemoryItem
+
+        class StubMemoryProvider:
+            def __init__(self, items):
+                self.items = items
+                self.calls = 0
+
+            def fetch_context(self, actor, project_ids, query, *, snapshot, role_ceiling=None):
+                self.calls += 1
+                return self.items
+
+        provider = StubMemoryProvider([
+            MemoryItem(
+                id="mem-ok", scope_kind="project", project_id=self.p618,
+                category="state", summary="618预算已确认1万元", source_ids=[self.s618],
+            ),
+            # Cross-project item MUST be dropped!
+            MemoryItem(
+                id="mem-cross", scope_kind="project", project_id=self.pflag,
+                category="state", summary="旗舰店预算5000元", source_ids=[self.sflag],
+            ),
+            # Non-existent / invisible source MUST be dropped!
+            MemoryItem(
+                id="mem-invisible", scope_kind="project", project_id=self.p618,
+                category="conflict", summary="隐藏来源冲突", source_ids=["missing-source-id"],
+            ),
+        ])
+        self.qa.memory_provider = provider
+        respond_payloads = []
+
+        def handler(task, payload):
+            if task == "respond":
+                respond_payloads.append(payload)
+            return None
+
+        self.model.handler = handler
+        # Default OFF: provider is never called and memory_context is absent.
+        with patch.dict(os.environ, {"HARNESS_CHAT_MEMORY_CONTEXT": "0"}):
+            t_off = self.chat.ask(self.actor, self.team_id, "s-s4-mem-off", "618 大促上线预算总额是多少？", "req-m1")
+            self.assertEqual(t_off["status"], "answered")
+            self.assertEqual(provider.calls, 0)
+            self.assertNotIn("memory_context", respond_payloads[-1])
+
+        # Enabled ON: only mem-ok passes scope & source ACL filter.
+        with patch.dict(os.environ, {"HARNESS_CHAT_MEMORY_CONTEXT": "1"}):
+            t_on = self.chat.ask(self.actor, self.team_id, "s-s4-mem-on", "618 大促上线预算总额是多少？", "req-m2")
+            self.assertEqual(t_on["status"], "answered")
+            self.assertEqual(provider.calls, 1)
+            mem_ctx = respond_payloads[-1].get("memory_context") or []
+            self.assertEqual([item["id"] for item in mem_ctx], ["mem-ok"])
+            trace = self.qa.run(self.actor, t_on["run_id"])
+            self.assertEqual(trace.get("memory_context_ids"), ["mem-ok"])
+
 
 if __name__ == "__main__":
     unittest.main()

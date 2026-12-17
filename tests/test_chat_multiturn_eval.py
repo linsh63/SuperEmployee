@@ -37,7 +37,11 @@ class ScriptedMultiTurnModel:
         if task == "contextualize_question":
             history = payload.get("history") or []
             active = payload.get("active_project_ids") or []
+            summary = payload.get("conversation_summary") or ""
             q = payload["question"]
+            if "回到一开始" in q and "618" in summary:
+                c618_ids = [item["id"] for item in payload.get("project_catalog") or [] if "618" in item["name"]]
+                return {"action": "continue", "query": f"618专项：{q}", "project_ids": c618_ids}, {"total_tokens": 10}
             if history or active:
                 prior_q = history[-1].get("question", "") if history else ""
                 if "618" in prior_q and "618" not in q and "供应商" not in q:
