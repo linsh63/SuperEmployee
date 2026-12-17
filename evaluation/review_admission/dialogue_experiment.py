@@ -13,17 +13,19 @@ Compares:
 import argparse
 from collections import Counter
 from contextlib import ExitStack
+from datetime import datetime
 from getpass import getpass
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
 import re
 from time import perf_counter
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from harness.backend import create_app  # noqa: F401
 from harness.qa.providers import ChatModel
-from harness.schedule import layered
+from harness.schedule import chat_topics, layered
 from harness.schedule.admission import identity
 from evaluation.public_benchmarks.common import RunStore, atomic_json, digest, file_hash, freeze
 from .baseline_check import endpoint_url
@@ -31,6 +33,7 @@ from .dialogue_cases import build_dialogue_bundle
 from .runtime import BudgetModel, parallel_values
 
 ARCHS = ("single_turn", "window_consolidate", "topic_state_machine")
+ALL_ARCHS = ("single_turn", "window_consolidate", "topic_state_machine", "prod_chat_topics")
 
 WINDOW_PROMPT = """你是一位在项目群里静默跟进业务的专业成员。请阅读当前这一段连续群聊记录（含发言人、时间、reply_to 回复关系）以及已知的项目现行规则 existing_rules，判断本段对话中是否真正出现了“已收敛、应发起团队审核（Decisions）”的业务变更，或者存在无法仅靠本段对话判断的跨窗口缺项。
 
@@ -556,12 +559,125 @@ def run_dialogue_state_machine(dlg: dict, reader, raw_root: Path) -> dict:
     return {"dialogue_id": dlg["dialogue_id"], "windows": windows_out, "calls": calls, "tokens": tokens}
 
 
+def run_dialogue_prod_chat_topics(dlg: dict, reader, raw_root: Path) -> dict:
+    """Evaluate exact hardened production harness.schedule.chat_topics (prompt, reply context, 1-retry)."""
+    windows_out = {}
+    active_topics: list[dict] = []
+    history_by_id: dict[str, dict] = {}
+    calls = 0
+    tokens = 0
+    retry_count = 0
+
+    for win in dlg["windows"]:
+        wid = win["window_id"]
+        now_ts = datetime.fromisoformat(win["messages"][-1]["at"]).timestamp()
+        win_ids = {m["id"] for m in win["messages"]}
+        local_by_id = dict(history_by_id)
+        prod_new_messages = []
+        reply_context_by_id: dict[str, dict] = {}
+
+        for m in win["messages"]:
+            linked = []
+            cur = m.get("reply_to")
+            seen_chain = {m["id"]}
+            while cur and cur not in seen_chain and cur in local_by_id:
+                seen_chain.add(cur)
+                linked.append(cur)
+                if cur not in win_ids and len(reply_context_by_id) < 8:
+                    reply_context_by_id[cur] = local_by_id[cur]
+                cur = local_by_id[cur].get("reply_to")
+            item = {
+                "id": m["id"],
+                "at": m["at"],
+                "speaker": m["speaker"],
+                "text": m["text"],
+                "digest": sha256(m["text"].encode("utf-8")).hexdigest(),
+                "thread_id": m.get("thread_id"),
+                "reply_to": m.get("reply_to"),
+                "reply_to_ids": linked,
+            }
+            prod_new_messages.append(item)
+            local_by_id[m["id"]] = item
+
+        seen_by_id: dict[str, dict] = {}
+        for card in active_topics:
+            ev_digests = card.get("evidence_sources") or {}
+            for sn in card.get("evidence_snippets") or []:
+                sid = sn.get("id")
+                if sid:
+                    seen_by_id[sid] = {**sn, "digest": ev_digests.get(sid) or sha256(sn["text"].encode("utf-8")).hexdigest()}
+        for sid, rmsg in reply_context_by_id.items():
+            seen_by_id[sid] = rmsg
+        seen_messages = list(seen_by_id.values())
+        reply_context_messages = list(reply_context_by_id.values())
+
+        payload = {
+            "project_name": dlg["project_name"],
+            "existing_rules": dlg.get("existing_rules", []),
+            "active_topics": chat_topics.board_for_prompt(active_topics),
+            "new_messages": [
+                {k: m[k] for k in ("id", "at", "speaker", "text", "thread_id", "reply_to_ids")}
+                for m in prod_new_messages
+            ],
+            "reply_context_messages": [
+                {k: m[k] for k in ("id", "at", "speaker", "text", "thread_id", "reply_to_ids")}
+                for m in reply_context_messages
+            ],
+        }
+
+        last_err = None
+        outcome = None
+        for attempt in (1, 2):
+            req_payload = {**payload, "previous_validation_error": last_err} if last_err else payload
+            calls += 1
+            try:
+                raw, usage = reader.complete_json(
+                    "assess_chat_window", chat_topics.STATE_MACHINE_PROMPT, req_payload, max_tokens=2800
+                )
+                tokens += _usage_total(usage)
+                atomic_json(raw_root / f"{wid}_att{attempt}.json", {"output": raw, "usage": usage})
+            except Exception as err:
+                outcome = {"action": "failed", "claims": [], "state_requests": [], "error": type(err).__name__}
+                break
+            try:
+                outcome, next_board = chat_topics.apply_topic_step(
+                    raw, prod_new_messages, active_topics, seen_messages, now=now_ts
+                )
+                by_tid = {c["topic_id"]: c for c in next_board}
+                for idx, cl in enumerate(outcome["claims"], 1):
+                    card = by_tid.get(cl["topic_id"])
+                    if card is not None:
+                        card["raised_review_id"] = f"eval-rev-{wid}-{idx}"
+                active_topics = next_board
+                last_err = None
+                break
+            except (ValueError, ValidationError) as err:
+                last_err = str(err)[:240]
+                if attempt == 1:
+                    retry_count += 1
+                else:
+                    outcome = {"action": "invalid", "claims": [], "state_requests": [], "error": last_err}
+
+        for item in prod_new_messages:
+            history_by_id[item["id"]] = item
+        windows_out[wid] = outcome
+    return {
+        "dialogue_id": dlg["dialogue_id"],
+        "windows": windows_out,
+        "calls": calls,
+        "tokens": tokens,
+        "retries": retry_count,
+    }
+
+
 def implementation() -> dict[str, str]:
     source = Path(__file__).resolve()
     root = source.parents[2]
     paths = [
         source,
         source.with_name("dialogue_cases.py"),
+        root / "harness/schedule/chat_topics.py",
+        root / "harness/schedule/reply_context.py",
         root / "harness/schedule/layered.py",
         root / "harness/qa/providers.py",
     ]
@@ -587,7 +703,14 @@ def prepare(
     total_wins = sum(len(d["windows"]) for d in dialogues)
     planned_calls = 0
     for arch in archs:
-        planned_calls += (total_msgs if arch == "single_turn" else total_wins) * repeats
+        if arch not in ALL_ARCHS:
+            raise ValueError(f"Unknown arch: {arch}")
+        if arch == "single_turn":
+            planned_calls += total_msgs * repeats
+        elif arch == "prod_chat_topics":
+            planned_calls += total_wins * 2 * repeats
+        else:
+            planned_calls += total_wins * repeats
     plan = {
         "scope": (
             "Head-to-head multi-turn dialogue comparison: single_turn (production layered, supplied_rules=[]) "
@@ -630,7 +753,9 @@ def render_report(report: dict) -> str:
         f"- 数据来源：`{report['plan'].get('source_dialogues_path', 'dialogues.json')}`",
         f"- 模型：`{report['plan']['model']}`；每方案重复 `{report['plan']['repeats']}` 轮；状态：`{report['state']}`",
         f"- 规模：{report['plan']['dialogues']} 段多轮群聊 / {report['plan']['windows']} 个窗口 / {report['plan']['messages']} 条消息",
-        "- 说明：`single_turn` 复现现行生产 `layered`（`supplied_rules=[]`）；`window_consolidate` 与 `topic_state_machine` 同等接收 `existing_rules`。",
+        "- 说明：`single_turn` 复现现行生产 `layered`（`supplied_rules=[]`）；`window_consolidate`、`topic_state_machine` 与 `prod_chat_topics`（生产 `"
+        + chat_topics.PROMPT_VERSION
+        + "`）同等接收 `existing_rules`。",
         "",
         "## 一、核心体验总表（跨全部重复轮汇总）",
         "",
@@ -687,6 +812,7 @@ def run(output: Path, reader, *, retry_failed: bool = False) -> dict:
         "single_turn": run_dialogue_single_turn,
         "window_consolidate": run_dialogue_window_consolidate,
         "topic_state_machine": run_dialogue_state_machine,
+        "prod_chat_topics": run_dialogue_prod_chat_topics,
     }
 
     with ExitStack() as stack:

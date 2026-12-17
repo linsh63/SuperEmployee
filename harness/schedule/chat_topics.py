@@ -186,6 +186,8 @@ def apply_topic_step(
     max_topics: int = MAX_ACTIVE_TOPICS,
 ) -> tuple[dict, list[dict]]:
     """Validate LLM state-machine output and enforce deterministic echo/revision/quote gates."""
+    if isinstance(raw, dict) and raw.get("type") == "json_object" and set(raw) == {"type", "topics"}:
+        raw = {"topics": raw["topics"]}
     parsed = TopicStepOutput.model_validate(raw)
 
     seen_by_id: dict[str, dict] = {}

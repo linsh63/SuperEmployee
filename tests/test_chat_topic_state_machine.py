@@ -190,6 +190,24 @@ class ChatTopicUnitTests(unittest.TestCase):
         self.assertNotIn("t1", ids)
         self.assertEqual(ids[-1], "t6")
 
+    def test_top_level_json_object_echo_is_stripped_without_loosening_extra_forbid(self):
+        from pydantic import ValidationError
+
+        msgs = [{"id": "s1", "at": "2026-12-10T10:00:00+08:00", "speaker": "a", "text": "先拉数据下周再议。"}]
+        out, board = chat_topics.apply_topic_step(
+            {"type": "json_object", "topics": []}, msgs, [], [], now=1000.0
+        )
+        self.assertEqual(out["action"], "no_review")
+        self.assertEqual(board, [])
+
+        # Non-protocol extra values or additional unknown keys MUST still be rejected fail-closed!
+        with self.assertRaises(ValidationError):
+            chat_topics.apply_topic_step({"type": "other", "topics": []}, msgs, [], [], now=1000.0)
+        with self.assertRaises(ValidationError):
+            chat_topics.apply_topic_step(
+                {"type": "json_object", "unexpected": 1, "topics": []}, msgs, [], [], now=1000.0
+            )
+
 
 class ChatTopicFixture(unittest.TestCase):
     def setUp(self):

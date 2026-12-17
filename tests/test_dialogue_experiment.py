@@ -350,6 +350,99 @@ class DialogueExperimentTests(unittest.TestCase):
         res, _u = dialogue_synth.audit_synthesized_dialogue(FakeModel(audit_pass), validated, bp_conv)
         self.assertTrue(res["pass_audit"])
 
+    def test_prod_chat_topics_arm_uses_hardened_module_reply_context_and_retry(self):
+        mini_dialogues = [dialogue_cases.DIALOGUES[9]]
+        with TemporaryDirectory() as raw_tmp:
+            tmp = Path(raw_tmp)
+            dlg_path = tmp / "dialogues.json"
+            dlg_path.write_text(json.dumps(mini_dialogues, ensure_ascii=False), encoding="utf-8")
+            out = tmp / "exp-prod"
+            plan = dialogue_experiment.prepare(
+                dlg_path,
+                out,
+                model="fake-deepseek",
+                endpoint="https://example.invalid",
+                repeats=1,
+                archs=("prod_chat_topics",),
+                parallel=1,
+            )
+            self.assertEqual(plan["archs"], ["prod_chat_topics"])
+            self.assertIn("harness/schedule/chat_topics.py", plan["implementation"])
+
+            w2_attempts = [0]
+
+            def prod_handler(task, instructions, data):
+                self.assertEqual(task, "assess_chat_window")
+                self.assertIn("reply_context_messages", data)
+                msgs = data["new_messages"]
+                if any("300元以内" in m["text"] for m in msgs):
+                    m_prop = next(m for m in msgs if "300元以内" in m["text"])
+                    return {
+                        "topics": [
+                            {
+                                "topic_id": "t1",
+                                "subject": "退款分级权限",
+                                "status": "stalled",
+                                "latest_proposal": "300元以内组长直批，超300升总监",
+                                "open_blockers": "待IT确认",
+                                "evidence_msg_ids": [m_prop["id"]],
+                                "emit_claim": None,
+                                "state_request": None,
+                            }
+                        ]
+                    }
+                w2_attempts[0] += 1
+                m_confirm = next(m for m in msgs if "按上午说的" in m["text"])
+                if w2_attempts[0] == 1:
+                    # Trigger targeted 1-retry on bad quote
+                    return {
+                        "topics": [
+                            {
+                                "topic_id": "t1",
+                                "subject": "退款分级权限",
+                                "status": "converged",
+                                "latest_proposal": "300元以内组长直批，超300升总监",
+                                "open_blockers": None,
+                                "evidence_msg_ids": [m_confirm["id"]],
+                                "emit_claim": {
+                                    "statement": "客服退款300元以内组长直批，超300元升总监，下周一执行。",
+                                    "quote_msg_id": m_confirm["id"],
+                                    "quote": "不存在的拼接引文",
+                                    "subject": "退款分级权限",
+                                    "supporting_quotes": [],
+                                },
+                                "state_request": None,
+                            }
+                        ]
+                    }
+                self.assertIn("previous_validation_error", data)
+                return {
+                    "topics": [
+                        {
+                            "topic_id": "t1",
+                            "subject": "退款分级权限",
+                            "status": "converged",
+                            "latest_proposal": "300元以内组长直批，超300升总监",
+                            "open_blockers": None,
+                            "evidence_msg_ids": [m_confirm["id"]],
+                            "emit_claim": {
+                                "statement": "客服退款300元以内组长直批，超300元升总监，下周一执行。",
+                                "quote_msg_id": m_confirm["id"],
+                                "quote": m_confirm["text"],
+                                "subject": "退款分级权限",
+                                "supporting_quotes": [],
+                            },
+                            "state_request": None,
+                        }
+                    ]
+                }
+
+            report = dialogue_experiment.run(out, FakeModel(prod_handler))
+            self.assertEqual(report["state"], "completed")
+            self.assertEqual(w2_attempts[0], 2)
+            self.assertEqual(report["metrics"]["prod_chat_topics"]["cross_window_pass"], 1)
+            self.assertEqual(report["metrics"]["prod_chat_topics"]["dialogue_strict_pass"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()
