@@ -59,19 +59,42 @@ class ObservedChatModel:
 
 
 def _source_publication_events(suite: dict):
+    sources = {row["id"]: row for row in suite["sources"]}
+    record_sources = {
+        record_id: source["id"]
+        for source in sources.values()
+        for record_id in source.get("record_ids") or []
+    }
     events = []
     governed = set()
-    for order_idx, change in enumerate(suite.get("changes") or []):
-        rule = change["rule_key"]
-        for version in change.get("versions") or []:
-            published = datetime.fromisoformat(version["published_at"])
-            source_id = version["source_id"]
-            governed.add(source_id)
-            events.append((published, rule, order_idx, version, source_id))
-        if "old" in change and "new" in change:
-            for item in (change["old"], change["new"]):
-                if item.get("source_id"):
-                    governed.add(item["source_id"])
+    for change in suite.get("changes") or []:
+        rule = change.get("rule_key") or change["id"]
+        if change.get("versions"):
+            for order_idx, version in enumerate(change["versions"]):
+                source = version["source_id"]
+                if source not in sources and version.get("evidence_record_ids"):
+                    source = record_sources[version["evidence_record_ids"][0]]
+                published = datetime.fromisoformat(version["published_at"])
+                if datetime.fromisoformat(sources[source]["available_at"]) > published:
+                    raise ValueError(f"Publication predates its source: {source}")
+                events.append((published, rule, order_idx, version, source))
+                governed.add(source)
+            for draft in change.get("draft_source_ids") or []:
+                if draft in sources:
+                    governed.add(draft)
+        elif "old" in change and "new" in change:
+            authoritative = record_sources[change["publication_record_id"]]
+            for order_idx, (version, source) in enumerate(
+                ((change["old"], change["old"]["source_id"]), (change["new"], authoritative))
+            ):
+                published = datetime.fromisoformat(version["published_at"])
+                if datetime.fromisoformat(sources[source]["available_at"]) > published:
+                    raise ValueError(f"Publication predates its source: {source}")
+                events.append((published, rule, order_idx, version, source))
+                governed.add(source)
+            for draft in (change["new"]["source_id"], change["new"]["source_id"] + "-draft"):
+                if draft in sources:
+                    governed.add(draft)
     return sorted(events, key=lambda item: (item[0], item[1], item[2])), governed
 
 
