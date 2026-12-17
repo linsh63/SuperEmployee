@@ -156,12 +156,45 @@ class Route(RequestedTime):
     query: QueryText = ""
 
 
+def _normalize_text_list(value):
+    if value is None:
+        return []
+    if isinstance(value, str):
+        cleaned = value.strip()
+        return [cleaned] if cleaned else []
+    if isinstance(value, list):
+        items = []
+        for item in value:
+            if isinstance(item, str) and item.strip():
+                items.append(item.strip())
+            elif isinstance(item, dict):
+                text = item.get("text") or item.get("span") or item.get("question_span")
+                if isinstance(text, str) and text.strip():
+                    items.append(text.strip())
+        return items
+    return []
+
+
 class Interpretation(RequestedTime):
     intent: Literal["current", "formal_rule", "decision", "decision_and_rule", "conflict", "discussion"] = "current"
-    subject_texts: IdentifierList = Field(default_factory=list)
-    question_parts: IdentifierList = Field(default_factory=list)
+    subject_texts: Annotated[list[str], BeforeValidator(_normalize_text_list)] = Field(default_factory=list)
+    question_parts: Annotated[list[str], BeforeValidator(_normalize_text_list)] = Field(default_factory=list)
     time_focus: Literal["current", "record", "as_of", "comparison"] | None = None
     time_text: QueryText = ""
+
+    @field_validator("intent", mode="before")
+    @classmethod
+    def _known_intent(cls, value):
+        normalized = value.strip().casefold() if isinstance(value, str) else ""
+        return normalized if normalized in {
+            "current", "formal_rule", "decision", "decision_and_rule", "conflict", "discussion",
+        } else "current"
+
+    @field_validator("time_focus", mode="before")
+    @classmethod
+    def _known_time_focus(cls, value):
+        normalized = value.strip().casefold() if isinstance(value, str) else ""
+        return normalized if normalized in {"current", "record", "as_of", "comparison"} else None
 
 
 class ContextualQuestion(BaseModel):
@@ -741,7 +774,12 @@ class AnswerService:
             return {"failure": error, "projects": [], "history": []}
         except ValidationError as error:
             _warn_validation("interpret", Interpretation, error)
-            raise StoreError(502, "invalid_model_output") from None
+            intent = Interpretation(intent="current")
+        except StoreError as error:
+            if error.code != "invalid_model_output":
+                raise
+            logger.warning("invalid_model_output stage=interpret reason=fallback")
+            intent = Interpretation(intent="current")
         update = {"intent": intent.intent, "subject_texts": intent.subject_texts}
         if structured:
             focus = intent.time_focus or ("as_of" if state["requested_time"] else "current")

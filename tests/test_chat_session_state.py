@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 from harness.backend import create_app
 from harness.backend.chat import Chat
 from harness.backend.storage import Database
+from harness.backend.store import StoreError
 from harness.qa.providers import PROMPTS
 from harness.qa.session_state import (
     derive_active_scope,
@@ -438,8 +439,40 @@ class ChatSessionStateIntegrationTests(unittest.TestCase):
         self.assertEqual(self._session_state("s-llm-multi")["active_scope"]["project_ids"], [self.p618, self.pflag])
 
     def test_s2_prompt_contracts_cover_workspace_onboarding_and_multi_project_ids(self):
-        self.assertIn("onboarding", PROMPTS["classify_request"].casefold())
+        classify = PROMPTS["classify_request"].casefold()
+        self.assertIn("onboarding", classify)
+        self.assertIn("table", classify)
+        self.assertIn("without searching", classify)
+        self.assertNotIn("general industry advice", classify)
         self.assertIn("project_ids", PROMPTS["contextualize_question"])
+
+    def test_interpret_normalizes_unknown_enums_and_degrades_gracefully_instead_of_502(self):
+        # 1) Non-enum intent/time_focus and mixed question_parts should normalize without 502.
+        def bad_enum_handler(task, payload):
+            if task == "interpret":
+                return {
+                    "intent": "fact_lookup",
+                    "time_focus": "none",
+                    "subject_texts": "618方案",
+                    "question_parts": [{"text": "预算总额"}, "预算总额"],
+                }
+            return None
+
+        self.model.handler = bad_enum_handler
+        turn1 = self.chat.ask(self.actor, self.team_id, "s-interp-1", "618 大促上线预算总额是多少？", "req-int1")
+        self.assertEqual(turn1["status"], "answered")
+        self.assertEqual([c["source_id"] for c in turn1["citations"]], [self.s618])
+
+        # 2) Malformed JSON error on interpret should degrade to default current intent instead of 502.
+        def json_error_handler(task, payload):
+            if task == "interpret":
+                raise StoreError(502, "invalid_model_output")
+            return None
+
+        self.model.handler = json_error_handler
+        turn2 = self.chat.ask(self.actor, self.team_id, "s-interp-2", "618 大促上线预算总额是多少？", "req-int2")
+        self.assertEqual(turn2["status"], "answered")
+        self.assertEqual([c["source_id"] for c in turn2["citations"]], [self.s618])
 
     def test_legacy_chat_sessions_table_migrates_session_state_column(self):
         with TemporaryDirectory() as legacy_dir:

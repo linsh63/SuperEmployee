@@ -262,7 +262,7 @@ def configured_reranker(embedder):
     raise ValueError("Unknown reranker provider")
 
 
-PROMPT_VERSION = "m3-qa-v48-chat-session-state"
+PROMPT_VERSION = "m3-qa-v49-chat-session-state"
 CHAT_SUMMARY_PROMPT = (
     'Condense the supplied verified answer into one short sentence in its language. Return JSON {"summary":"..."}; '
     "Aim for 20 to 45 Chinese characters and never exceed 72 characters. Answer the central question directly; "
@@ -301,9 +301,11 @@ PROMPTS = {
         "work_reason. If the need for team access is clear but the project is missing, choose work so project "
         "resolution can handle it. A request for a specific project's existing procedure, decision, threshold, "
         "or named record is a team-evidence request even if its name is unfamiliar or the user never says "
-        "'search'. In this team workspace, practical questions about onboarding, accounts, badges, desks, "
-        "reimbursement, leave, HR/IT/Admin contacts, or internal SOPs are also team_evidence requests about "
-        "the team's own policies unless the user explicitly asks for general industry advice. Project identification and permissions are handled later. For work, include the matching "
+        "'search'. In this team workspace, questions asking about any named table, sheet, document, campaign "
+        "material, store/project metric, onboarding/IT/Admin/HR/reimbursement policy, or whether a detail "
+        "appears in records are team_evidence requests (even if the user does not explicitly say 'our team'). "
+        "Never claim a document or table is absent from team records in reply without searching—choose work "
+        "(team_evidence) so retrieval can check. Project identification and permissions are handled later. For work, include the matching "
         "work_reason and leave reply empty. For reply "
         "and clarify, set work_reason to null and write one short paragraph in the user's language, at most 240 characters."
     ),
