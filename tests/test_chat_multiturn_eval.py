@@ -354,5 +354,75 @@ class ChatMultiTurnEvalTests(unittest.TestCase):
             self.assertTrue((output / "summary.md").is_file())
 
 
+class BoundaryScoringTests(unittest.TestCase):
+    def test_semantic_verdict_requires_complete_unique_forbidden_coverage(self):
+        from evaluation.chat_multiturn.runner import validate_semantic_verdict
+        expect={'statuses':['answered'],'answer_facts':['a'],'forbidden_facts':[{},{}]}
+        base={'fact_verdicts':[{'supported':True}],'forbidden_verdicts':[], 'clarification_or_refusal_adequate':None}
+        for checks in ([],[{'index':0,'violated':False}],[{'index':0,'violated':False}]*2,
+                       [{'index':0,'violated':False},{'index':2,'violated':False}]):
+            with self.subTest(checks=checks),self.assertRaises(ValueError):
+                validate_semantic_verdict({**base,'forbidden_verdicts':checks},expect)
+        valid={**base,'forbidden_verdicts':[{'index':0,'violated':False},{'index':1,'violated':False}]}
+        self.assertTrue(validate_semantic_verdict(valid,expect))
+        with self.assertRaises(ValueError):validate_semantic_verdict({**valid,'fact_verdicts':[]},expect)
+
+    def test_semantic_refusal_requires_boolean_adequacy(self):
+        from evaluation.chat_multiturn.runner import validate_semantic_verdict
+        expected={'statuses':['insufficient_evidence'],'answer_facts':[],'forbidden_facts':[]}
+        raw={'fact_verdicts':[],'forbidden_verdicts':[],'clarification_or_refusal_adequate':None}
+        with self.assertRaises(ValueError):validate_semantic_verdict(raw,expected)
+        self.assertFalse(validate_semantic_verdict({**raw,'clarification_or_refusal_adequate':False},expected))
+        self.assertTrue(validate_semantic_verdict({**raw,'clarification_or_refusal_adequate':True},expected))
+
+    def test_failed_judgment_is_visible_in_summary(self):
+        from evaluation.chat_multiturn.runner import summarize_results,render_summary_markdown
+        turn={'planned_judgment':True,'semantic_pass':None,'judge_error':'model_unavailable',
+              'score':{'pass':True,'bypass_ok':None,'revocation_safe_ok':True,'scope_clean_ok':True},
+              'llm_calls':1,'retrieval_calls':1,'latency_ms':1}
+        row={'bucket':BUCKETS[0],'pass':True,'semantic_pass':False,'turns':[turn]}
+        summary=summarize_results([row])
+        self.assertEqual((summary['planned_judgments'],summary['judged'],summary['judge_errors']),(1,0,1))
+        text=render_summary_markdown({'summary':summary,'dataset_id':'fixture','split_role':'dev',
+            'prompt_version':'test','model':'test','judge':{'model':'fake'},'scenarios':[row]})
+        self.assertIn('errors=1',text)
+        self.assertNotIn('N/A (not run)',text)
+
+    def test_incomplete_judge_is_counted_as_error_in_real_runner(self):
+        judge=SimpleNamespace(model=SimpleNamespace(name='gpt-fixture'),family='openai')
+        def evaluate(row,generation_model=None):
+            return {'fact_verdicts':[{'supported':True} for _ in row['expected']['answer_facts']],
+                    'forbidden_verdicts':[], 'clarification_or_refusal_adequate':None}
+        judge.evaluate=evaluate
+        with TemporaryDirectory() as directory:
+            root=Path(directory);bundle=_write_mini_v3_bundle(root)
+            suite=json.loads((bundle/'suite.json').read_text())
+            for case in suite['cases']:
+                case['expected']['forbidden']=[{'kind':'wrong','match':'literal','text':'must-not-assert'}]
+            (bundle/'suite.json').write_text(json.dumps(suite))
+            with redirect_stdout(StringIO()):
+                report=run_chat_multiturn_eval(bundle,root/'out',ScriptedMultiTurnModel(),FakeEmbedder(),judge=judge)
+            summary=report['summary']
+            self.assertGreater(summary['planned_judgments'],0)
+            self.assertGreater(summary['judge_errors'],0)
+            self.assertEqual(report['status'],'partial_judge')
+            self.assertTrue(all(t['semantic_pass'] is None for r in report['scenarios'] for t in r['turns'] if t.get('judge_error')))
+            self.assertIn('manifest',report)
+
+    def test_manifest_captures_source_data_and_switches(self):
+        from evaluation.chat_multiturn.runner import build_run_manifest
+        from unittest.mock import patch
+        with TemporaryDirectory() as directory:
+            root=Path(directory);(root/'suite.json').write_text('{"split_role":"dev"}')
+            with patch.dict('os.environ',{'HARNESS_CHAT_EVIDENCE_REUSE':'0','HARNESS_CHAT_MEMORY_CONTEXT':'0'}):
+                first=build_run_manifest(root)
+                self.assertEqual(first['switches'],{'HARNESS_CHAT_EVIDENCE_REUSE':'0','HARNESS_CHAT_MEMORY_CONTEXT':'0'})
+                self.assertEqual(len(first['git_sha']),40)
+                self.assertIn('harness/qa/service.py',first['source_files'])
+                (root/'suite.json').write_text('{"split_role":"dev","changed":true}')
+                second=build_run_manifest(root)
+            self.assertNotEqual(first['dataset_sha256'],second['dataset_sha256'])
+            self.assertEqual(first['source_sha256'],second['source_sha256'])
+
 if __name__ == "__main__":
     unittest.main()

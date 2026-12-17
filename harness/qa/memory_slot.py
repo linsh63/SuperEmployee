@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+from datetime import datetime
+import math
 from typing import Literal, Protocol
 
 from pydantic import BaseModel, Field
@@ -48,6 +50,7 @@ def filter_memory_items(
     *,
     locked_project_ids: list[str],
     check_sources_visible,
+    snapshot_at: float | None = None,
 ) -> list[dict]:
     """Enforce strict scope, source-ACL, and character-budget boundaries on memory items."""
     allowed = set(locked_project_ids)
@@ -63,6 +66,26 @@ def filter_memory_items(
         if item.id in seen_ids or item.project_id not in allowed:
             continue
         source_ids = [sid for sid in dict.fromkeys(item.source_ids) if isinstance(sid, str) and sid]
+        if not source_ids and item.category != 'preference':
+            continue
+        try:
+            bounds=[]
+            for value in (item.valid_from,item.valid_to):
+                if value is None:
+                    bounds.append(None)
+                    continue
+                parsed=datetime.fromisoformat(value.replace('Z','+00:00'))
+                if parsed.utcoffset() is None:
+                    raise ValueError('timezone_required')
+                bounds.append(parsed.timestamp())
+            start,end=bounds
+            if start is not None or end is not None:
+                if snapshot_at is None or not math.isfinite(snapshot_at):
+                    continue
+                if (start is not None and snapshot_at<start) or (end is not None and snapshot_at>=end):
+                    continue
+        except (ValueError,TypeError,OverflowError,OSError):
+            continue
         if source_ids and not check_sources_visible(item.project_id, source_ids):
             continue
         summary = " ".join(item.summary.split())

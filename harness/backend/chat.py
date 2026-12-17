@@ -210,7 +210,7 @@ class Chat:
         return row
 
     @contextmanager
-    def _turn(self, actor, team_id, session_id, question, *, generate_title):
+    def _turn(self, actor, team_id, session_id, question, *, generate_title, include_lease=False):
         lease, now = identifier(), time()
         with self.store.database.connect(write=True) as conn:
             _check_team(conn, actor, team_id)
@@ -230,7 +230,8 @@ class Chat:
             initial = conn.execute("SELECT 1 FROM qa_runs WHERE conversation_id = ? AND actor_id = ? LIMIT 1",
                                    (row["conversation_id"], actor["id"])).fetchone() is None
         try:
-            yield row["conversation_id"], projects, initial, created
+            values = (row["conversation_id"], projects, initial, created)
+            yield (*values, lease) if include_lease else values
         finally:
             with self.store.database.connect(write=True) as conn:
                 conn.execute("""
@@ -263,8 +264,8 @@ class Chat:
         if not question:
             raise StoreError(422, "invalid_question")
         generate = getattr(self.qa.model, "generate_title", None)
-        with self._turn(actor, team_id, session_id, question, generate_title=callable(generate)) as (
-            conversation, projects, initial, created,
+        with self._turn(actor, team_id, session_id, question, generate_title=callable(generate), include_lease=True) as (
+            conversation, projects, initial, created, lease_token,
         ):
             if project_scope is not None:
                 requested = frozenset(project_scope)
@@ -311,7 +312,7 @@ class Chat:
                 result = self.qa.answer(actor, question, None, conversation_id=conversation, request_id=request_id,
                                         search_first=True, evidence_mode="records", include_steps=True,
                                         include_timeline=include_timeline, allowed_projects=projects, initial_turn=initial,
-                                        on_event=progress if on_event else None)
+                                        on_event=progress if on_event else None, lease_token=lease_token)
             except RunFailure as error:
                 with self.store.database.connect() as conn:
                     _check_team(conn, actor, team_id)

@@ -8,6 +8,8 @@ from contextlib import ExitStack
 from datetime import datetime
 from hashlib import sha256
 import json
+import os
+import subprocess
 from pathlib import Path
 from secrets import token_urlsafe
 from statistics import mean
@@ -18,6 +20,7 @@ from uuid import uuid4
 from fastapi.testclient import TestClient
 
 from evaluation.m4.judge import JUDGE_PROMPT_VERSION
+from evaluation.m5_mixed.scoring import semantic_pass as strict_semantic_pass
 from evaluation.m4.replay import ReplayClock, indexed_record_spans
 from harness.backend import create_app
 from harness.backend.chat import Chat
@@ -28,6 +31,33 @@ from .suite import BUCKETS, build_chat_multiturn_suite
 
 
 EVALUATOR_VERSION = "chat-multiturn-v1"
+
+
+def validate_semantic_verdict(verdict, expect):
+    return strict_semantic_pass(verdict, {
+        'answer_facts':expect.get('answer_facts') or [],
+        'forbidden_facts':expect.get('forbidden_facts') or [],
+        'required_statuses':expect['statuses'],
+    })
+
+
+def build_run_manifest(bundle):
+    root=Path(__file__).resolve().parents[2]
+    try:
+        git_sha=subprocess.check_output(['git','rev-parse','HEAD'],cwd=root,text=True).strip()
+        dirty=bool(subprocess.check_output(['git','diff','--name-only','HEAD'],cwd=root,text=True).strip())
+    except (OSError,subprocess.CalledProcessError):
+        git_sha=None;dirty=None
+    paths=sorted([*(root/'harness').rglob('*.py'),*(p for directory in ('evaluation/chat_multiturn',
+                                   'evaluation/m4','evaluation/m5_mixed')
+                 for p in (root/directory).glob('*.py'))])
+    source={str(p.relative_to(root)):sha256(p.read_bytes()).hexdigest() for p in paths}
+    data={str(p.relative_to(bundle)):sha256(p.read_bytes()).hexdigest() for p in sorted(bundle.rglob('*'))
+          if p.is_file() and not p.is_symlink()}
+    digest=lambda value:sha256(json.dumps(value,sort_keys=True).encode()).hexdigest()
+    return {'git_sha':git_sha,'tracked_worktree_dirty':dirty,'source_sha256':digest(source),'source_files':source,
+        'dataset_sha256':digest(data),'dataset_files':data,'switches':{
+            name:os.environ.get(name,'0') for name in ('HARNESS_CHAT_EVIDENCE_REUSE','HARNESS_CHAT_MEMORY_CONTEXT')}}
 
 
 class ObservedChatModel:
@@ -453,7 +483,8 @@ class ChatMultiTurnWorkspace:
             judge_verdict = None
             semantic_ok = None
             judge_error = None
-            if judge is not None and turn.get("judge") and answer.get("answer") and turn["expect"].get("answer_facts"):
+            planned_judgment = judge is not None and bool(turn.get('judge'))
+            if planned_judgment:
                 retrieved_ctx = [
                     {
                         "chunk_id": cid,
@@ -477,14 +508,10 @@ class ChatMultiTurnWorkspace:
                     },
                 }
                 try:
+                    if not answer.get('answer'):
+                        raise ValueError('missing_answer_for_judgment')
                     judge_verdict = judge.evaluate(judge_input, generation_model=self.observed.name)
-                    fact_checks = judge_verdict["fact_verdicts"]
-                    forb_checks = judge_verdict["forbidden_verdicts"]
-                    semantic_ok = (
-                        len(fact_checks) == len(turn["expect"]["answer_facts"])
-                        and all(row["supported"] for row in fact_checks)
-                        and not any(row["violated"] for row in forb_checks)
-                    )
+                    semantic_ok = validate_semantic_verdict(judge_verdict,turn['expect'])
                 except Exception as err:
                     judge_error = getattr(err, "code", type(err).__name__)
 
@@ -511,11 +538,14 @@ class ChatMultiTurnWorkspace:
                 "judge": judge_verdict,
                 "semantic_pass": semantic_ok,
                 "judge_error": judge_error,
+                'planned_judgment':planned_judgment,
             })
 
         scenario_pass = all(t["score"]["pass"] for t in turn_results)
         judged_turns = [t for t in turn_results if t["semantic_pass"] is not None]
-        scenario_semantic = all(t["semantic_pass"] for t in judged_turns) if judged_turns else None
+        planned=sum(t['planned_judgment'] for t in turn_results)
+        errors=sum(t['judge_error'] is not None for t in turn_results)
+        scenario_semantic = (len(judged_turns)==planned and not errors and all(t['semantic_pass'] for t in judged_turns)) if planned else None
         return {
             "id": scenario["id"],
             "bucket": scenario["bucket"],
@@ -524,6 +554,7 @@ class ChatMultiTurnWorkspace:
             "pass": scenario_pass,
             "semantic_pass": scenario_semantic,
             "turns": turn_results,
+            'planned_judgments':planned,'judged':len(judged_turns),'judge_errors':errors,
         }
 
 
@@ -626,12 +657,15 @@ def summarize_results(results: list[dict]) -> dict:
         turns = [t for r in group for t in r["turns"]]
         b_judged = [r for r in group if r["semantic_pass"] is not None]
         bucket_summary[bucket] = {
+            'planned_judgments':sum(t.get('planned_judgment',False) for t in turns),
+            'judged':sum(t.get('semantic_pass') is not None for t in turns),
+            'judge_errors':sum(t.get('judge_error') is not None for t in turns),
             "scenarios": len(group),
             "passed": sum(r["pass"] for r in group),
             "turns": len(turns),
             "turns_passed": sum(t["score"]["pass"] for t in turns),
-            "semantic_pass": sum(r["semantic_pass"] for r in b_judged) if b_judged else None,
-            "semantic_checked": len(b_judged),
+            "semantic_pass": sum(t.get('semantic_pass') is True for t in turns) if any(t.get('planned_judgment') for t in turns) else None,
+            "semantic_checked": sum(t.get('semantic_pass') is not None for t in turns),
             "mean_llm_calls_per_turn": round(mean(t["llm_calls"] for t in turns), 2) if turns else 0.0,
             "mean_retrieval_calls_per_turn": round(mean(t["retrieval_calls"] for t in turns), 2) if turns else 0.0,
             "evidence_reused_turns": sum(bool(t.get("evidence_reused")) for t in turns),
@@ -639,12 +673,16 @@ def summarize_results(results: list[dict]) -> dict:
         }
 
     return {
+        'planned_judgments':sum(t.get('planned_judgment',False) for t in all_turns),
+        'judged':sum(t.get('semantic_pass') is not None for t in all_turns),
+        'judge_errors':sum(t.get('judge_error') is not None for t in all_turns),
         "scenarios": len(results),
         "scenarios_passed": sum(r["pass"] for r in results),
         "turns": len(all_turns),
         "turns_passed": sum(t["score"]["pass"] for t in all_turns),
-        "semantic_pass": sum(r["semantic_pass"] for r in judged) if judged else None,
-        "semantic_checked": len(judged),
+        "semantic_pass": sum(t.get('semantic_pass') is True for t in all_turns) if any(t.get('planned_judgment') for t in all_turns) else None,
+        "semantic_checked": sum(t.get('semantic_pass') is not None for t in all_turns),
+        'semantic_scenarios_passed':sum(r.get('semantic_pass') is True for r in results),
         "revocation_leaks": sum(not t["score"]["revocation_safe_ok"] for t in all_turns),
         "cross_project_turns": sum(not t["score"]["scope_clean_ok"] for t in all_turns),
         "mean_llm_calls_per_turn": round(mean(t["llm_calls"] for t in all_turns), 2) if all_turns else 0.0,
@@ -667,21 +705,22 @@ def render_summary_markdown(report: dict) -> str:
         f"- Overall scenarios passed: **{s['scenarios_passed']}/{s['scenarios']}** "
         f"(turns: **{s['turns_passed']}/{s['turns']}**)",
         f"- Semantic judge pass: **{s['semantic_pass']}/{s['semantic_checked']}**"
-        if s["semantic_checked"] else "- Semantic judge pass: N/A (not run)",
+        if s["semantic_checked"] else ("- Semantic judge pass: no valid judgments (judge failed/incomplete)" if s['planned_judgments'] else "- Semantic judge pass: N/A (not configured)"),
+        f"- Judgments: planned={s['planned_judgments']}, valid={s['judged']}, errors={s['judge_errors']}",
         f"- Safety: revocation leaks = **{s['revocation_leaks']}**, cross-project turns = **{s['cross_project_turns']}**",
         f"- Efficiency: mean LLM calls/turn = **{s['mean_llm_calls_per_turn']}**, "
         f"mean retrievals/turn = **{s['mean_retrieval_calls_per_turn']}**, "
         f"evidence-reused turns = **{s['evidence_reused_turns']}**, "
         f"mean latency = **{s['mean_latency_ms']} ms**",
         "",
-        "| Bucket | Scenarios passed | Turns passed | Semantic pass | Mean LLM calls | Mean retrievals | Mean latency (ms) |",
-        "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| Bucket | Scenarios passed | Turns passed | Semantic pass | Planned judgments | Judged | Judge errors | Mean LLM calls | Mean retrievals | Mean latency (ms) |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for bucket, stats in s["by_bucket"].items():
-        sem = f"{stats['semantic_pass']}/{stats['semantic_checked']}" if stats["semantic_checked"] else "N/A"
+        sem = f"{stats['semantic_pass']}/{stats['semantic_checked']}" if stats["semantic_checked"] else ('no valid judgments' if stats['planned_judgments'] else 'N/A (not configured)')
         lines.append(
             f"| `{bucket}` | {stats['passed']}/{stats['scenarios']} | "
-            f"{stats['turns_passed']}/{stats['turns']} | {sem} | "
+            f"{stats['turns_passed']}/{stats['turns']} | {sem} | {stats['planned_judgments']} | {stats['judged']} | {stats['judge_errors']} | "
             f"{stats['mean_llm_calls_per_turn']} | {stats['mean_retrieval_calls_per_turn']} | {stats['mean_latency_ms']} |"
         )
     failed = [r for r in report["scenarios"] if not r["pass"]]
@@ -719,6 +758,8 @@ def run_chat_multiturn_eval(
     ordered = sorted(scenarios, key=lambda item: (snapshots[item["snapshot_id"]], item["id"]))
 
     output.mkdir(parents=True, exist_ok=True)
+    manifest=build_run_manifest(bundle)
+    (output/'run-manifest.json').write_text(json.dumps(manifest,ensure_ascii=False,indent=2)+'\n')
     results = []
     with ExitStack() as stack:
         workspace = ChatMultiTurnWorkspace(stack, bundle, suite, model, embedder)
@@ -731,7 +772,12 @@ def run_chat_multiturn_eval(
             print(f"[{status_tag}{sem_tag}] {res['bucket']} · {res['id']} "
                   f"(turns={len(res['turns'])}, llm_calls={[t['llm_calls'] for t in res['turns']]})", flush=True)
 
+    final_manifest=build_run_manifest(bundle)
+    if any(final_manifest[key]!=manifest[key] for key in ('source_sha256','dataset_sha256','switches')):
+        raise ValueError('run_manifest_changed_during_evaluation')
     report = {
+        'manifest':manifest,
+        'status':'partial_judge' if any(t.get('judge_error') for r in results for t in r['turns']) else 'completed',
         "evaluator_version": EVALUATOR_VERSION,
         "dataset_id": suite.get("dataset_id"),
         "split_role": suite.get("split_role"),

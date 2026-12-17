@@ -396,6 +396,7 @@ class Turn(TypedDict, total=False):
     working_set_reused: bool
     evidence_reused: bool
     rolling_summary: dict | None
+    summary_refs: dict
     memory_context: list[dict]
 
 
@@ -923,6 +924,7 @@ class AnswerService:
             try:
                 accepted = filter_memory_items(
                     raw, locked_project_ids=list(state["projects"]), check_sources_visible=_visible,
+                    snapshot_at=state['snapshot'][1],
                 )
             except ValidationError:
                 logger.warning("memory_context validation failed")
@@ -1088,6 +1090,7 @@ class AnswerService:
         }
         summary = state.get("rolling_summary")
         if isinstance(summary, dict) and summary.get("text"):
+            self._consume_summary(state)
             payload["conversation_summary"] = summary["text"]
         active_ids = []
         active_scope = (state.get("session_state") or {}).get("active_scope")
@@ -1131,6 +1134,7 @@ class AnswerService:
                 grounded_pool = named | set(active_ids) | history_project_ids
                 newly_named = named - set(active_ids)
                 if (chosen and all(pid in projects and pid in grounded_pool for pid in chosen)
+                        and (not named or bool(set(chosen) & named))
                         and (not newly_named or bool(set(chosen) & newly_named))):
                     return {
                         "question": query, "query": query, "latest_question": question,
@@ -1492,6 +1496,12 @@ class AnswerService:
                 state.get("required_status"), frozenset(state.get("pending_ids", ())))
 
     def _respond(self, state):
+        update = self._respond_impl(state)
+        if state.get('summary_refs'):
+            update['summary_refs'] = state['summary_refs']
+        return update
+
+    def _respond_impl(self, state):
         retry_context = state.get("retry_context")
         supplemental = {}
         if retry_context is not None:
@@ -1573,6 +1583,13 @@ class AnswerService:
 
         def verify_context():
             with measure("auth"), self.store.database.connect() as connection:
+                self._validate_summary_refs(connection, state['actor'], state.get('summary_refs'), role_ceiling=role_ceiling)
+                summary = state.get('rolling_summary')
+                if 'conversation_summary' in payload and isinstance(summary, dict):
+                    self._validate_summary_refs(connection, state['actor'],
+                        {'project_ids':summary.get('project_ids',[]),'source_ids':summary.get('source_ids',[])},
+                        role_ceiling=role_ceiling)
+                    self._consume_summary(state)
                 self._require_projects(connection, state["actor"], (*state["selected"], *candidates),
                                        role_ceiling=role_ceiling)
                 if refs and not self.retriever.evidence_visible(
@@ -1908,7 +1925,7 @@ class AnswerService:
     def answer(self, actor, question, scope, *, conversation_id=None, mode="harness", request_id=None,
                knowledge_at=None, snapshot_revision=None, search_first=False,
                evidence_mode: Literal["governed", "records"] = "governed", include_steps=False,
-               include_timeline=False, allowed_projects=None, initial_turn=False, on_event=None):
+               include_timeline=False, allowed_projects=None, initial_turn=False, on_event=None, lease_token=None):
         if conversation_id and conversation_id.startswith("chat:") and allowed_projects is None:
             raise StoreError(404, "not_found")
         started = request_started_at.get()
@@ -1918,7 +1935,7 @@ class AnswerService:
         try:
             return self._answer(actor, question, scope, conversation_id, mode, request_id,
                                 knowledge_at, snapshot_revision, started, search_first, evidence_mode, include_steps,
-                                include_timeline, allowed_projects, initial_turn, on_event)
+                                include_timeline, allowed_projects, initial_turn, on_event, lease_token)
         finally:
             if token is not None:
                 timings.reset(token)
@@ -1950,7 +1967,7 @@ class AnswerService:
 
     def _answer(self, actor, question, scope, conversation_id, mode, request_id,
                 knowledge_at, snapshot_revision, started, search_first, evidence_mode, include_steps, include_timeline,
-                allowed_projects, initial_turn, on_event):
+                allowed_projects, initial_turn, on_event, lease_token=None):
         question = question.strip()
         if not question or len(question) > 4000:
             raise StoreError(422, "invalid_question")
@@ -2128,6 +2145,8 @@ class AnswerService:
             record["evidence_reused"] = True
         if state.get("memory_context"):
             record["memory_context_ids"] = [item["id"] for item in state["memory_context"]]
+        if state.get('summary_refs'):
+            record['summary_refs'] = state['summary_refs']
         if (classify and status == "clarify" and state["scope_issue"]
                 and state["scope_issue"]["reason"] in PENDING_CLARIFICATION_REASONS):
             pending = state.get("pending_project")
@@ -2146,6 +2165,12 @@ class AnswerService:
                 record["failure"]["reason"] = failure.detail
         db_started = perf_counter()
         with self.store.database.connect(write=True) as connection:
+            if conversation.startswith('chat:') and lease_token is not None:
+                owned = connection.execute('''SELECT 1 FROM chat_sessions WHERE conversation_id=? AND actor_id=?
+                    AND deleted_at IS NULL AND lease_token=? AND lease_until>?''',
+                    (conversation,actor['id'],lease_token,time())).fetchone()
+                if owned is None:
+                    raise StoreError(409,'chat_lease_lost')
             with measure("auth"):
                 self._validate_record(connection, actor, record, role_ceiling=state.get("role_ceiling"))
             collected = timings.get()
@@ -2196,6 +2221,7 @@ class AnswerService:
             raise StoreError(404, "not_found")
 
     def _validate_record(self, connection, actor, record, *, role_ceiling=None):
+        self._validate_summary_refs(connection,actor,record.get('summary_refs'),role_ceiling=role_ceiling)
         issue = record["scope_issue"]
         candidates = issue["candidate_project_ids"] if issue else []
         selected = record["selected_projects"] + candidates
@@ -2213,6 +2239,27 @@ class AnswerService:
                 role_ceiling=role_ceiling,
             ):
                 raise StoreError(404, "not_found")
+
+    def _validate_summary_refs(self, connection, actor, refs, *, role_ceiling=None):
+        if not refs:
+            return
+        projects=refs.get('project_ids') or []
+        sources=refs.get('source_ids') or []
+        if not projects:
+            raise StoreError(404,'not_found')
+        self._require_projects(connection,actor,projects,role_ceiling=role_ceiling)
+        if sources and not self.retriever.evidence_visible(connection,actor,projects,
+                [{'source_id':sid} for sid in sources],role_ceiling=role_ceiling):
+            raise StoreError(404,'not_found')
+
+    def _consume_summary(self,state):
+        summary=state.get('rolling_summary') or {}
+        previous=state.get('summary_refs') or {}
+        refs={key:list(dict.fromkeys([*previous.get(key,[]),*summary.get(key,[])]))
+              for key in ('project_ids','source_ids')}
+        with measure('auth'),self.store.database.connect() as connection:
+            self._validate_summary_refs(connection,state['actor'],refs,role_ceiling=state.get('role_ceiling'))
+        state['summary_refs']=refs
 
     def run(self, actor, run_id):
         with self.store.database.connect() as connection:

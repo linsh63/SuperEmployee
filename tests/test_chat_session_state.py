@@ -163,7 +163,7 @@ class SessionStateUnitTests(unittest.TestCase):
         self.assertEqual(revoked["pending"]["candidate_project_ids"], ["p618"])
 
 
-class ChatSessionStateIntegrationTests(unittest.TestCase):
+class ChatSessionFixture(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(TemporaryDirectory()))
         self.model = ScriptedModel()
@@ -239,6 +239,7 @@ class ChatSessionStateIntegrationTests(unittest.TestCase):
         self.assertIsNotNone(row)
         return json.loads(row["session_state"]) if row["session_state"] else None
 
+class ChatSessionStateIntegrationTests(ChatSessionFixture):
     def test_work_scope_clarification_resumes_on_single_project_without_deadlock(self):
         def handler(task, payload):
             if task == "classify_request" and payload["question"] == "这个项目的预算是多少？":
@@ -790,6 +791,121 @@ class ChatSessionStateIntegrationTests(unittest.TestCase):
             trace = self.qa.run(self.actor, t_on["run_id"])
             self.assertEqual(trace.get("memory_context_ids"), ["mem-ok"])
 
+
+class ChatBoundaryFixTests(ChatSessionFixture):
+    def _summary_setup(self):
+        self.chat.ask(self.actor,self.team_id,'summary-fix','618 大促上线预算总额是多少？','r1')
+        fresh=self._ingest(self.p618,'fresh.md','618 大促上线客服人数为7人。')
+        original=self.qa.retriever.search
+        def search(*args,**kwargs):
+            evidence,trace=original(*args,**kwargs)
+            evidence=[e for e in evidence if e['source_id']!=self.s618]
+            for key in ('lexical_ids','vector_ids','evidence_ids','candidate_ids'):
+                if key in trace:trace[key]=[v for v in trace[key] if not v.startswith(self.s618+':')]
+            return evidence,trace
+        self.enterContext(patch.object(self.qa.retriever,'search',side_effect=search))
+        for i in range(2,6):
+            self.chat.ask(self.actor,self.team_id,'summary-fix',f'618 大促上线客服人数第{i}次核对？',f'r{i}')
+        return fresh
+
+    def test_summary_revoked_before_respond_is_blocked_and_not_committed(self):
+        self._summary_setup();seen=[]
+        def handler(task,data):
+            if task=='contextualize_question':
+                with self.store.database.connect(write=True) as conn:
+                    conn.execute("UPDATE sources SET status='failed' WHERE id=?",(self.s618,))
+                    self.store.database.bump_revision(conn)
+                return {'action':'continue','query':'618 大促上线客服人数？','project_ids':[self.p618]}
+            if task=='respond':seen.append(data)
+        self.model.handler=handler
+        with self.store.database.connect() as conn:before=conn.execute('SELECT count(*) FROM qa_runs').fetchone()[0]
+        with self.assertRaises(StoreError):
+            self.chat.ask(self.actor,self.team_id,'summary-fix','继续核对人数？','revoked')
+        self.assertEqual(seen,[])
+        with self.store.database.connect() as conn:self.assertEqual(conn.execute('SELECT count(*) FROM qa_runs').fetchone()[0],before)
+
+    def test_summary_lineage_is_checked_at_commit_and_later_read(self):
+        self._summary_setup()
+        reply=self.chat.ask(self.actor,self.team_id,'summary-fix','618 大促上线客服人数？','good')
+        record=self.qa.run(self.actor,reply['run_id'])
+        self.assertIn(self.s618,record['summary_refs']['source_ids'])
+        with self.store.database.connect(write=True) as conn:
+            conn.execute("UPDATE sources SET status='failed' WHERE id=?",(self.s618,))
+        with self.assertRaises(StoreError):self.qa.run(self.actor,reply['run_id'])
+
+    def test_summary_revoked_during_generation_blocks_final_transaction(self):
+        self._summary_setup()
+        def handler(task,data):
+            if task=='respond':
+                self.assertIn('10000',data.get('conversation_summary',''))
+                with self.store.database.connect(write=True) as conn:
+                    conn.execute("UPDATE sources SET status='failed' WHERE id=?",(self.s618,))
+        self.model.handler=handler
+        with self.assertRaises(StoreError):
+            self.chat.ask(self.actor,self.team_id,'summary-fix','618 大促上线客服人数？','during')
+
+    def test_expired_old_executor_cannot_append_run_or_overwrite_new_scope(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+        from time import time
+        entered=Event();release=Event()
+        def handler(task,data):
+            if task=='classify_request' and '慢请求' in data['question']:
+                entered.set();release.wait(15)
+        self.model.handler=handler
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            old=pool.submit(self.chat.ask,self.actor,self.team_id,'lease-fix','618 大促上线慢请求？','old')
+            self.assertTrue(entered.wait(5))
+            with self.store.database.connect(write=True) as conn:
+                conn.execute("UPDATE chat_sessions SET lease_until=? WHERE id='lease-fix'",(time()-1,))
+            self.chat.ask(self.actor,self.team_id,'lease-fix','旗舰店季度推广预算多少？','new')
+            release.set()
+            with self.assertRaises(StoreError) as err:old.result()
+            self.assertEqual(err.exception.code,'chat_lease_lost')
+        self.assertEqual(self._session_state('lease-fix')['active_scope']['project_ids'],[self.pflag])
+        with self.store.database.connect() as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM qa_runs WHERE json_extract(record,'$.question') LIKE '%慢请求%' ").fetchone()[0],0)
+
+    def test_expired_lease_without_takeover_cannot_commit(self):
+        def handler(task,data):
+            if task=='respond':
+                with self.store.database.connect(write=True) as conn:
+                    conn.execute("UPDATE chat_sessions SET lease_until=0 WHERE id='expired-alone'")
+        self.model.handler=handler
+        with self.assertRaises(StoreError) as err:
+            self.chat.ask(self.actor,self.team_id,'expired-alone','618 大促上线预算多少？','old')
+        self.assertEqual(err.exception.code,'chat_lease_lost')
+        with self.store.database.connect() as conn:self.assertEqual(conn.execute('SELECT count(*) FROM qa_runs').fetchone()[0],0)
+
+    def test_already_active_multi_scope_cannot_lock_unmentioned_old_project(self):
+        def compare(task,data):
+            if task=='select_projects':
+                e=data.get('evidence') or []
+                return {'action':'compare','project_ids':[self.p618,self.pflag],'scope_reference':'specific',
+                    'direct_evidence':{pid:[r['id'] for r in e if r['project_id']==pid][:1] for pid in (self.p618,self.pflag)}}
+        self.model.handler=compare
+        self.chat.ask(self.actor,self.team_id,'narrow-fix','对比618 大促上线和旗舰店季度推广预算？','first')
+        self.assertEqual(set(self._session_state('narrow-fix')['active_scope']['project_ids']),{self.p618,self.pflag})
+        def wrong(task,data):
+            if task=='contextualize_question':return {'action':'continue','query':'618 大促上线预算？','project_ids':[self.p618]}
+        self.model.handler=wrong;self.model.calls.clear()
+        self.chat.ask(self.actor,self.team_id,'narrow-fix','现在只看旗舰店季度推广，预算多少？','next')
+        self.assertEqual(self._session_state('narrow-fix')['active_scope']['project_ids'],[self.pflag])
+
+    def test_memory_contract_source_categories_and_time_boundaries(self):
+        from harness.qa.memory_slot import filter_memory_items
+        from datetime import datetime
+        at=datetime.fromisoformat('2026-12-18T00:00:00+00:00').timestamp()
+        base={'scope_kind':'project','project_id':self.p618,'summary':'preference','source_ids':[]}
+        items=[{**base,'id':cat,'category':cat} for cat in ('state','conflict','playbook','preference')]
+        items += [{**base,'id':name,'category':'state','source_ids':[self.s618],**bounds} for name,bounds in (
+            ('expired',{'valid_to':'2026-12-18T00:00:00Z'}),
+            ('future',{'valid_from':'2026-12-19T00:00:00Z'}),
+            ('bad',{'valid_from':'bad-time'}),
+            ('naive',{'valid_from':'2026-01-01'}),
+            ('valid',{'valid_from':'2026-12-18T00:00:00Z','valid_to':'2026-12-19T00:00:00Z'}))]
+        result=filter_memory_items(items,locked_project_ids=[self.p618],snapshot_at=at,check_sources_visible=lambda *_:True)
+        self.assertEqual([r['id'] for r in result],['preference','valid'])
 
 if __name__ == "__main__":
     unittest.main()
