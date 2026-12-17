@@ -262,7 +262,7 @@ def configured_reranker(embedder):
     raise ValueError("Unknown reranker provider")
 
 
-PROMPT_VERSION = "m3-qa-v47-raw-chat-evidence"
+PROMPT_VERSION = "m3-qa-v48-chat-session-state"
 CHAT_SUMMARY_PROMPT = (
     'Condense the supplied verified answer into one short sentence in its language. Return JSON {"summary":"..."}; '
     "Aim for 20 to 45 Chinese characters and never exceed 72 characters. Answer the central question directly; "
@@ -286,7 +286,7 @@ PROMPTS = {
         "Choose work only if the user asks to retrieve, verify, or use facts from the team's projects, documents, "
         "meetings, or chats (work_reason: team_evidence), asks to act on something in the team's workspace "
         "(team_action), or clearly continues an existing work question or answers its clarification (work_followup). "
-        "Use work_followup only when followup is work or clarification. A short acknowledgment or cancellation "
+        "Use work_followup only when followup is work, clarification, or work_scope_clarification. A short acknowledgment or cancellation "
         "does not continue the task without an indication to proceed. A greeting plus a clear work request is work. "
         "When followup is clarification, a short project name can answer the pending question. Choose work_followup "
         "for a likely project choice so the system can verify it against the user's project catalog. "
@@ -301,7 +301,9 @@ PROMPTS = {
         "work_reason. If the need for team access is clear but the project is missing, choose work so project "
         "resolution can handle it. A request for a specific project's existing procedure, decision, threshold, "
         "or named record is a team-evidence request even if its name is unfamiliar or the user never says "
-        "'search'. Project identification and permissions are handled later. For work, include the matching "
+        "'search'. In this team workspace, practical questions about onboarding, accounts, badges, desks, "
+        "reimbursement, leave, HR/IT/Admin contacts, or internal SOPs are also team_evidence requests about "
+        "the team's own policies unless the user explicitly asks for general industry advice. Project identification and permissions are handled later. For work, include the matching "
         "work_reason and leave reply empty. For reply "
         "and clarify, set work_reason to null and write one short paragraph in the user's language, at most 240 characters."
     ),
@@ -315,10 +317,12 @@ PROMPTS = {
         "subquestions the user already asked and is not asking again. For a project choice, preserve the original "
         "pending question in full. The latest message "
         "takes precedence over history. For a pending project choice return the project_id only when the latest "
-        "message identifies a project from the supplied catalog by name or alias. If the latest message attempts "
+        "message identifies a project from the supplied catalog by name or alias; when a pending choice or "
+        "comparison targets multiple catalog projects, return project_ids (array of catalog IDs). "
+        "active_project_ids, when supplied, shows the projects locked in recent authorized turns. If the latest message attempts "
         "to answer a pending project question but the choice is missing, ambiguous, or outside the catalog, choose "
         "clarify. Keep a clear independent request as new. Resolve references using history only for the query. "
-        "Return JSON with action (new, continue or clarify), query, and project_id (a catalog ID or null). "
+        "Return JSON with action (new, continue or clarify), query, project_id (a catalog ID or null), and optional project_ids (array of catalog IDs). "
         "Leave query empty for new or clarify."
     ),
     "interpret": (

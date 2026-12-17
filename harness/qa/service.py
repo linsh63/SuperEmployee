@@ -334,6 +334,7 @@ class Turn(TypedDict, total=False):
     matched_pending_projects: list[dict]
     session_state: dict | None
     session_state_reset: str
+    contextual_turns: list
     continued_from_run_id: str
     request_type: str
     work_reason: str
@@ -501,6 +502,36 @@ class AnswerService:
                 })
         return history[-4:]
 
+    def _contextual_turns(self, actor, conversation, projects, snapshot, *, role_ceiling=None):
+        with self.store.database.connect() as connection:
+            rows = connection.execute("""
+                SELECT record FROM qa_runs WHERE conversation_id = ? AND actor_id = ?
+                ORDER BY created_at DESC LIMIT 8
+            """, (conversation, actor["id"])).fetchall()
+            if not rows:
+                return []
+            turns = []
+            for row in reversed(rows):
+                turn = json.loads(row["record"])
+                status = turn.get("status")
+                turn_projects = turn.get("projects") or []
+                if (status not in {"answered", "insufficient_evidence", "pending_confirmation"}
+                        or not turn_projects or not set(turn_projects).issubset(projects)):
+                    continue
+                revision = turn.get("knowledge_revision")
+                if revision is not None and revision > snapshot[0]:
+                    continue
+                refs = turn.get("context_refs") or []
+                if refs and not self.retriever.evidence_visible(
+                    connection, actor, projects, refs, snapshot=snapshot, role_ceiling=role_ceiling,
+                ):
+                    continue
+                item = {"question": turn.get("resolved_question") or turn["question"], "project_ids": turn_projects}
+                if status != "answered":
+                    item["status"] = status
+                turns.append(item)
+        return turns[-4:]
+
     @staticmethod
     def _model_history(history):
         return [{"question": row["question"], "answer": row["answer"], "projects": row["projects"]}
@@ -601,7 +632,8 @@ class AnswerService:
             return {"failure": AnswerOutputError(task, "json_parse")}
         if decision.action == "work":
             reason = decision.work_reason
-            if reason is None or (reason == "work_followup" and followup not in {"work", "clarification"}):
+            if reason is None or (reason == "work_followup"
+                                  and followup not in {"work", "clarification", "work_scope_clarification"}):
                 logger.warning("invalid_model_output stage=%s reason=work_reason", task)
                 return {"failure": AnswerOutputError(task, "work_reason")}
             return {"request_type": "work", "work_reason": reason}
@@ -862,12 +894,22 @@ class AnswerService:
                 return self._resume_project_question(state, pending, [item["id"] for item in matched], resolved)
 
         task = "contextualize_question"
+        contextual_history = state.get("contextual_turns")
+        if contextual_history is None:
+            contextual_history = [
+                {"question": turn["question"], "project_ids": turn["projects"]}
+                for turn in self._scope_history(state, projects)
+            ]
         payload = {
             "question": question, "project_catalog": catalog,
             "pending": {"question": pending["question"], "candidate_project_ids": candidates} if pending else None,
-            "history": [{"question": turn["question"], "project_ids": turn["projects"]}
-                        for turn in self._scope_history(state, projects)],
+            "history": contextual_history,
         }
+        active_scope = (state.get("session_state") or {}).get("active_scope")
+        if isinstance(active_scope, dict):
+            active_ids = [pid for pid in active_scope.get("project_ids") or [] if pid in projects]
+            if active_ids:
+                payload["active_project_ids"] = active_ids
         try:
             decision = ContextualQuestion.model_validate(self._complete(state, task, payload))
         except RunFailure as error:
@@ -1764,7 +1806,11 @@ class AnswerService:
             state["history"] = self._history(actor, conversation_id, selected, snapshot,
                                              requested_time=state["requested_time"], include_change_turns=search_first,
                                              role_ceiling=state.get("role_ceiling"))
-        if classify and work and (state.get("pending_project") or state["history"]):
+            if classify:
+                state["contextual_turns"] = self._contextual_turns(
+                    actor, conversation_id, selected, snapshot, role_ceiling=state.get("role_ceiling"),
+                )
+        if classify and work and (state.get("pending_project") or state["history"] or state.get("contextual_turns")):
             contextualize = self._processing_step("query_contextualization", self._contextualize_question)
             state.update(contextualize(state))
         if classify and work:

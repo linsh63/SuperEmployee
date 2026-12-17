@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 from harness.backend import create_app
 from harness.backend.chat import Chat
 from harness.backend.storage import Database
+from harness.qa.providers import PROMPTS
 from harness.qa.session_state import (
     derive_active_scope,
     match_project_selection,
@@ -342,6 +343,103 @@ class ChatSessionStateIntegrationTests(unittest.TestCase):
         self.assertEqual(run2["session_state_reset"], "access_revoked")
         after = self._session_state("s-revoke", member_actor["id"])
         self.assertEqual(after["active_scope"]["project_ids"], [self.p618])
+
+    def test_insufficient_evidence_turn_carries_context_into_followup_contextualization(self):
+        captured = []
+
+        def handler(task, payload):
+            if task == "respond" and "实际 ROI" in payload.get("question", ""):
+                return {
+                    "status": "insufficient_evidence",
+                    "answer_parts": [{"text": "记录中没有实际 ROI 数据。", "citation_ids": []}],
+                    "core_answer_supported": False,
+                }
+            if task == "contextualize_question":
+                captured.append(payload)
+                return {"action": "continue", "query": "618 大促上线的计划预算是什么？"}
+            return None
+
+        self.model.handler = handler
+        turn1 = self.chat.ask(self.actor, self.team_id, "s-insuff", "618 大促上线实际 ROI 是多少？", "req-i1")
+        self.assertEqual(turn1["status"], "insufficient_evidence")
+        state1 = self._session_state("s-insuff")
+        self.assertEqual(state1["phase"], "grounded")
+        self.assertEqual(state1["active_scope"]["project_ids"], [self.p618])
+
+        turn2 = self.chat.ask(self.actor, self.team_id, "s-insuff", "那计划预算呢？", "req-i2")
+        self.assertEqual(turn2["status"], "answered")
+        self.assertEqual(len(captured), 1)
+        self.assertEqual(captured[0]["active_project_ids"], [self.p618])
+        self.assertEqual(captured[0]["history"][-1]["status"], "insufficient_evidence")
+        self.assertEqual(captured[0]["history"][-1]["project_ids"], [self.p618])
+        self.assertEqual([c["source_id"] for c in turn2["citations"]], [self.s618])
+
+    def test_revoked_insufficient_evidence_turn_is_excluded_from_contextualization(self):
+        member_token = self._account("member2")
+        member_actor = self.store.authenticate(member_token)
+        self._call("POST", "/teams/join", member_token, json={"invite_code": self.team["inviteCode"]})
+        with self.store.database.connect(write=True) as conn:
+            conn.execute("INSERT OR REPLACE INTO memberships(user_id, project_id, role) VALUES (?, ?, 'member')",
+                         (member_actor["id"], self.pflag))
+            self.store.database.bump_access_revision(conn)
+
+        captured = []
+
+        def handler(task, payload):
+            if task == "respond" and "实际 ROI" in payload.get("question", ""):
+                return {
+                    "status": "insufficient_evidence",
+                    "answer_parts": [{"text": "无数据。", "citation_ids": []}],
+                    "core_answer_supported": False,
+                }
+            if task == "contextualize_question":
+                captured.append(payload)
+                return {"action": "new", "query": ""}
+            return None
+
+        self.model.handler = handler
+        turn1 = self.chat.ask(member_actor, self.team_id, "s-rev-insuff", "旗舰店季度推广实际 ROI 是多少？", "req-ri1")
+        self.assertEqual(turn1["status"], "insufficient_evidence")
+
+        with self.store.database.connect(write=True) as conn:
+            conn.execute("DELETE FROM memberships WHERE user_id = ? AND project_id = ?",
+                         (member_actor["id"], self.pflag))
+            self.store.database.bump_access_revision(conn)
+
+        self.chat.ask(member_actor, self.team_id, "s-rev-insuff", "那计划预算呢？", "req-ri2")
+        for payload in captured:
+            self.assertNotIn(self.pflag, payload.get("active_project_ids", []))
+            self.assertTrue(all(self.pflag not in item["project_ids"] for item in payload.get("history", [])))
+
+    def test_contextualize_question_supports_multi_project_ids_output(self):
+        def handler(task, payload):
+            if task == "classify_request" and payload["question"] == "这几个项目的预算是多少？":
+                return {"action": "clarify", "reply": "请说明哪几个项目。"}
+            if task == "classify_request":
+                return {"action": "work", "work_reason": "work_followup"}
+            if task == "contextualize_question":
+                return {
+                    "action": "continue",
+                    "query": "对比618 大促上线和旗舰店季度推广的预算",
+                    "project_ids": [self.p618, self.pflag],
+                }
+            return None
+
+        self.model.handler = handler
+        turn1 = self.chat.ask(self.actor, self.team_id, "s-llm-multi", "这几个项目的预算是多少？", "req-lm1")
+        self.assertEqual(turn1["status"], "clarify")
+
+        turn2 = self.chat.ask(
+            self.actor, self.team_id, "s-llm-multi",
+            "帮我把 618 大促上线 和 旗舰店季度推广 的预算一起查一下", "req-lm2",
+        )
+        self.assertEqual(turn2["status"], "answered")
+        self.assertEqual({c["source_id"] for c in turn2["citations"]}, {self.s618, self.sflag})
+        self.assertEqual(self._session_state("s-llm-multi")["active_scope"]["project_ids"], [self.p618, self.pflag])
+
+    def test_s2_prompt_contracts_cover_workspace_onboarding_and_multi_project_ids(self):
+        self.assertIn("onboarding", PROMPTS["classify_request"].casefold())
+        self.assertIn("project_ids", PROMPTS["contextualize_question"])
 
     def test_legacy_chat_sessions_table_migrates_session_state_column(self):
         with TemporaryDirectory() as legacy_dir:
