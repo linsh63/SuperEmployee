@@ -228,6 +228,7 @@ class FeishuMembershipContractTests(unittest.TestCase):
         with patch("harness.channels.feishu_sdk.signal.signal"), patch("harness.channels.feishu_sdk.signal.alarm"):
             sdk.listen(lambda _event: None, member_events=True)
         builder.register_p2_im_chat_member_user_deleted_v1.assert_called_once()
+        builder.register_p2_im_message_recalled_v1.assert_called_once()
 
     def test_full_pagination_without_optional_member_total_is_authoritative(self):
         pages = iter([

@@ -128,6 +128,178 @@ class FeishuWorkerTests(unittest.TestCase):
         while self.worker.process_next():
             pass
 
+    def recall_event(self, key, *, chat='group', callback=None):
+        payload = {'header': {'event_type': 'im.message.recalled_v1', 'event_id': callback or 'recall-'+key,
+                             'tenant_key': 'tenant', 'app_id': 'app'},
+                   'event': {'chat_id': chat, 'message_id': key, 'recall_time': str(int(time()*1000)),
+                             'recall_type': 'message_owner'}}
+        event, = self.adapter.parse_inbound(json.dumps(payload).encode())
+        return event
+
+    def message_source(self, key):
+        with self.store.database.connect() as conn:
+            return conn.execute('''SELECT p.source_id, m.container_id FROM room_messages m
+                JOIN segments g ON g.container_id=m.container_id JOIN source_projections p ON p.segment_id=g.id
+                WHERE m.room_id=? AND m.event_id=?''', (self.room, key)).fetchone()
+
+    def test_recall_hides_raw_projected_message_and_search_without_removing_audit(self):
+        for key in ('withdrawn', 'retained'):
+            self.assertTrue(self.worker.accept(self.event(key, text='报表每周四提交。')))
+        self.drain(); self.index()
+        row = self.message_source('withdrawn')
+        retained = self.message_source('retained')
+        self.assertEqual(self.store.source_file(self.reader, row['source_id'])[1].read_text(), '报表每周四提交。')
+        self.assertTrue(self.worker.accept(self.recall_event('withdrawn')))
+        with self.assertRaises(StoreError):
+            self.store.source_file(self.reader, row['source_id'])
+        with self.assertRaises(StoreError):
+            self.app.state.mixed.raw(self.reader, row['container_id'])
+        messages = self.app.state.group_answers.messages(self.reader, self.room)
+        self.assertNotIn('withdrawn', str(messages))
+        self.assertIn('retained', str(messages))
+        evidence, _ = self.app.state.qa.retriever.search(self.reader, [self.project], '报表', channel='all')
+        self.assertNotIn(row['source_id'], {e['source_id'] for e in evidence})
+        self.assertEqual(self.store.source_file(self.reader, retained['source_id'])[1].read_text(), '报表每周四提交。')
+        with self.store.database.connect() as conn:
+            self.assertEqual(conn.execute('SELECT count(*) FROM room_messages').fetchone()[0], 2)
+            self.assertEqual(conn.execute('SELECT count(*) FROM feishu_message_recalls').fetchone()[0], 1)
+
+    def test_recall_is_durable_idempotent_and_blocks_out_of_order_receive(self):
+        event = self.recall_event('late')
+        self.assertTrue(self.worker.accept(event))
+        self.assertFalse(self.worker.accept(event))
+        self.assertFalse(self.worker.accept(self.recall_event('late', callback='second-callback')))
+        from harness.backend.store import BackendStore
+        reopened = BackendStore(self.store.database.path.parent)
+        with reopened.database.connect() as conn:
+            self.assertEqual(conn.execute('SELECT count(*) FROM feishu_message_recalls').fetchone()[0], 1)
+        self.assertFalse(self.worker.accept(self.event('late', text='已撤回消息的延迟投递。')))
+        with self.store.database.connect() as conn:
+            self.assertEqual(conn.execute('SELECT count(*) FROM feishu_events').fetchone()[0], 0)
+
+    def test_recall_does_not_create_unknown_rooms_or_cross_binding(self):
+        event = self.recall_event('unknown', chat='not-bound')
+        before = len(self.app.state.group_answers.rooms(self.reader))
+        self.assertTrue(self.worker.accept(event))
+        self.assertEqual(len(self.app.state.group_answers.rooms(self.reader)), before)
+        self.assertFalse(self.worker.accept(event.model_copy(update={'workspace_id': 'other-tenant'})))
+        self.assertFalse(self.worker.accept(event.model_copy(update={'application_id': 'other-app'})))
+        self.assertTrue(self.worker.accept(self.event('unknown', text='另一个群的同名消息不受影响。')))
+        self.drain(); self.index()
+        self.assertIsNotNone(self.message_source('unknown'))
+
+    def test_recall_before_projection_stops_queued_ingestion(self):
+        self.worker.accept(self.event('not-indexed', text='未完成投影就被撤回。'))
+        self.drain()
+        self.worker.accept(self.recall_event('not-indexed'))
+        self.index()
+        self.assertIsNone(self.message_source('not-indexed'))
+
+    def test_recall_after_worker_claim_blocks_late_post(self):
+        self.worker.accept(self.event('claimed', text='在后台领取之后撤回。'))
+        job = self.worker._claim('feishu_events')
+        self.worker.accept(self.recall_event('claimed'))
+        self.worker._run('feishu_events', job, self.worker._process_event, 'done')
+        self.index()
+        self.assertIsNone(self.message_source('claimed'))
+        self.assertEqual(self.transport.downloaded, [])
+
+    def test_received_reply_coordinates_reach_the_native_message_transaction(self):
+        event=self.event('reply-child',text='同意引用的提案。').model_copy(update={
+            'thread_id':'thread','parent_message_id':'parent','root_message_id':'root'})
+        self.assertTrue(self.worker.accept(event))
+        self.drain()
+        with self.store.database.connect() as conn:
+            row=conn.execute('''SELECT c.thread_id,c.parent_message_id,c.root_message_id
+                FROM room_messages m JOIN room_message_context c ON c.container_id=m.container_id
+                WHERE m.event_id=?''',('reply-child',)).fetchone()
+        self.assertEqual(tuple(row),('thread','parent','root'))
+
+    def test_recall_is_not_an_existence_probe_for_unrelated_group_reader(self):
+        self.worker._refresh_audience(self.room, 'group')
+        self.app.state.group_answers.post_message(self.reader, self.room, 'retained-control', '合法消息。', 'control')
+        event = self.recall_event('private-recalled')
+        self.worker.accept(event)
+        from harness.backend.feishu_recalls import message_key
+        for actor in (self.reader, self.other):
+            with self.assertRaises(StoreError) as error:
+                self.app.state.group_answers.post_message(actor, self.room, 'private-recalled', '重投原文。', message_key(event))
+            self.assertEqual(error.exception.status, 404)
+
+    def test_recall_between_member_check_and_message_commit_blocks_late_post(self):
+        self.worker.accept(self.event('post-race', text='入库前一刻撤回。'))
+        original = self.app.state.group_answers.post_message
+        def raced(*args, **kwargs):
+            self.worker.accept(self.recall_event('post-race'))
+            return original(*args, **kwargs)
+        with patch.object(self.app.state.group_answers, 'post_message', side_effect=raced):
+            self.drain()
+        self.assertIsNone(self.message_source('post-race'))
+        with self.store.database.connect() as conn:
+            self.assertEqual(conn.execute('SELECT count(*) FROM room_messages').fetchone()[0], 0)
+
+    def test_recalled_file_cannot_be_read_or_sent(self):
+        self.worker.accept(self.event('file-to-recall', file='report.md'))
+        self.drain(); self.index()
+        with self.store.database.connect() as conn:
+            source = conn.execute('SELECT source_id FROM feishu_files').fetchone()[0]
+        self.store.source_file(self.reader, source)
+        self.worker.accept(self.recall_event('file-to-recall'))
+        with self.assertRaises(StoreError):
+            self.store.source_file(self.reader, source)
+        with self.store.database.connect() as conn:
+            self.assertEqual(self.worker._files(conn, self.reader, self.room), {})
+
+    def test_recall_during_file_import_denies_source_before_file_mapping_commits(self):
+        self.worker.accept(self.event('file-race', file='race.md'))
+        original = self.store.queue_import
+        observed = []
+        def raced(*args, **kwargs):
+            result = original(*args, **kwargs)
+            self.store.source_info(self.reader, result['id'])
+            self.worker.accept(self.recall_event('file-race'))
+            try:
+                self.store.source_info(self.reader, result['id'])
+            except StoreError as error:
+                observed.append(error.status)
+            return result
+        with patch.object(self.store, 'queue_import', side_effect=raced):
+            self.drain()
+        self.assertEqual(observed, [404])
+        self.index()
+
+    def test_recall_during_multi_project_file_intake_hides_raw_before_mapping(self):
+        second = self.store.create_project(self.admin, '第二项目')['id']
+        self.store.set_membership(self.admin, second, self.reader['id'], 'member')
+        room = self.worker.bind_room('multi', '多项目协作群', [self.project, second])
+        self.worker.accept(self.event('multi-file', file='multi.md', chat='multi'))
+        original = self.app.state.mixed.submit
+        observed = []
+        def raced(*args, **kwargs):
+            result = original(*args, **kwargs)
+            self.app.state.mixed.raw(self.reader, result['id'])
+            self.worker.accept(self.recall_event('multi-file', chat='multi'))
+            try:
+                self.app.state.mixed.raw(self.reader, result['id'])
+            except StoreError as error:
+                observed.append(error.status)
+            return result
+        with patch.object(self.app.state.mixed, 'submit', side_effect=raced):
+            self.drain()
+        self.assertEqual(observed, [404])
+        self.index()
+        with self.store.database.connect() as conn:
+            self.assertEqual(conn.execute('SELECT count(*) FROM feishu_files WHERE room_id=?', (room,)).fetchone()[0], 1)
+            self.assertEqual(conn.execute('SELECT count(*) FROM source_projections').fetchone()[0], 0)
+
+    def test_recalled_question_cancels_unsent_reply(self):
+        self.worker.accept(self.event('question-recall', text='你好', ask=True))
+        self.assertTrue(self.worker.process_next())
+        self.assertFalse(self.transport.sent)
+        self.worker.accept(self.recall_event('question-recall'))
+        self.drain()
+        self.assertFalse(self.transport.sent)
+
     def join_event(self, key, *, chat="group", member="ou_other"):
         payload = {
             "schema": "2.0",

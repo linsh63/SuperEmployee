@@ -133,6 +133,7 @@ def scope_filter(roles, projects, snapshot=None, *, inherit_unassigned_shared=Fa
         args.extend(version_args)
     if channel == "knowledge":
         scope += f" AND NOT {CHANGE_EVIDENCE}"
+        scope += ' AND NOT EXISTS (SELECT 1 FROM unclassified_chat_sources raw WHERE raw.source_id=s.id)'
     elif channel in {"changes", "decisions", "pending_changes", "discussion"}:
         criteria = {
             "changes": "1",  # Compatibility with explicitly requested change-only searches.
@@ -141,7 +142,10 @@ def scope_filter(roles, projects, snapshot=None, *, inherit_unassigned_shared=Fa
             "discussion": "e.kind IN ('reported_decision', 'schedule_change') OR "
                           "(e.kind = 'cancellation' AND e.owner_verified = 0)",
         }[channel]
-        scope += f" AND EXISTS (SELECT 1 FROM segment_change_evidence AS e WHERE e.source_id = s.id AND ({criteria}))"
+        change_scope=f"EXISTS (SELECT 1 FROM segment_change_evidence AS e WHERE e.source_id = s.id AND ({criteria}))"
+        if channel=='discussion':
+            change_scope=f"({change_scope} OR EXISTS (SELECT 1 FROM unclassified_chat_sources raw WHERE raw.source_id=s.id))"
+        scope += f' AND {change_scope}'
     if snapshot and channel != "knowledge":
         scope += """ AND NOT EXISTS (
             SELECT 1 FROM segment_change_evidence AS x WHERE x.source_id = s.id AND x.occurred_at > ?
@@ -338,7 +342,8 @@ class SQLiteRetriever:
                    e.kind AS change_kind, e.occurred_at, e.owner_verified,
                    COALESCE(e.occurred_at, cp.occurred_at) AS record_occurred_at,
                    cp.occurred_at AS source_recorded_at,
-                   me.matter_id, mt.state AS matter_state
+                   me.matter_id, mt.state AS matter_state,
+                   EXISTS (SELECT 1 FROM unclassified_chat_sources raw WHERE raw.source_id=s.id) AS unclassified_chat
             FROM qa_chunks AS c JOIN sources AS s ON s.id = c.source_id
             LEFT JOIN knowledge_publications AS p ON p.source_id = s.id AND {active}
             LEFT JOIN schedule_review_publications review_publication ON review_publication.source_id=s.id
@@ -383,6 +388,8 @@ class SQLiteRetriever:
                 "project_id": project, "text": row["body"], "locator": locator,
                 "applicable_project_ids": applicability[source], "knowledge_version_id": row["version_id"],
             }
+            if row['unclassified_chat']:
+                entry['source_review_state']='unclassified_chat'
             if source not in team_reviews:
                 team_reviews[source] = [dict(review) for review in connection.execute(f"""
                     SELECT id,statement,CASE WHEN status!='pending' AND reviewed_at<=? AND reviewed_revision<=?

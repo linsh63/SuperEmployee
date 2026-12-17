@@ -13,6 +13,48 @@ from test_feishu_worker import AnswerModel, Embeddings
 
 
 class GroupArchiveTests(AuditFixture):
+    def recall(self, key, *, chat='oc_a'):
+        payload={'header':{'event_type':'im.message.recalled_v1','event_id':'recall-'+key,
+            'app_id':self.adapter.application_id,'tenant_key':self.adapter.workspace_id},
+            'event':{'chat_id':chat,'message_id':key,'recall_time':str(int(time()*1000))}}
+        event,=self.adapter.parse_inbound(json.dumps(payload).encode())
+        self.assertTrue(self.worker.accept(event))
+
+    def test_recall_updates_warmed_stable_archive_and_denies_old_citation(self):
+        self.post('remove','这一条后来在飞书撤回。')
+        old=self.original('remove')
+        self.post('keep','保留的另一条记录。')
+        archive=self.archive()
+        self.assertEqual(len(archive['archiveMessages']),2)
+        self.recall('remove')
+        current=self.archive()
+        self.assertEqual(current['id'],archive['id'])
+        self.assertEqual([m['text'] for m in current['archiveMessages']],['保留的另一条记录。'])
+        for path in (f"/sources/{old['source_id']}/raw",f"/space/items/{old['source_id']}"):
+            self.assertEqual(self.request('GET',path,self.reader_token).status_code,404)
+
+    def test_recall_hides_unprojected_raw_message_in_space(self):
+        with patch.object(self.app.state.qa.model,'complete_json',return_value=({'results':[
+            {'id':'waiting','parts':[{'quote':None,'kind':'noise','project_ids':[]}]}]},{})):
+            self.post('waiting','收到，谢谢。')
+        self.assertIsNone(self.original('waiting'))
+        self.assertEqual(len(self.archive()['archiveMessages']),1)
+        self.recall('waiting')
+        self.assertEqual(self.listing(),[])
+
+    def test_recall_reaches_archived_room_after_rebinding_back(self):
+        self.post('old-room','旧入口已收录的消息。')
+        old=self.original('old-room')
+        path=f'/teams/{self.team["id"]}/projects/{self.project}/groups'
+        for group in ('oc_b','oc_a'):
+            self.assertEqual(self.request('PUT',path,self.owner_token,self.binding(group)).status_code,204)
+        self.post('new-room','新入口保留的消息。')
+        self.assertIn(old['source_id'],self.archive()['sourceIds'])
+        self.recall('old-room')
+        current=self.archive()
+        self.assertEqual([m['text'] for m in current['archiveMessages']],['新入口保留的消息。'])
+        self.assertEqual(self.request('GET',f"/sources/{old['source_id']}/raw",self.reader_token).status_code,404)
+
     def listing(self, token=None):
         response = self.request("GET", f'/space/items?team_id={self.team["id"]}', token or self.reader_token)
         self.assertEqual(response.status_code, 200, response.text)

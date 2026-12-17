@@ -4,6 +4,10 @@
 
 ## 统一写入
 
+群聊状态机安全修复见[阶段记录](experiments/chat-topic-safety-fixes.md)：scope独占租约、看板写入比较、来源传递依赖及旧数据补齐已接入。直投群原文使用中性未核验标记，可在all/discussion与Space读取，普通knowledge通道不将其作为已确认资料。默认仍为baseline。[飞书消息撤回接入](experiments/feishu-message-recall.md)已实现并纳入离线回归，真实平台推送尚待联调。
+
+回复关系及失败窗口恢复见[阶段说明](experiments/chat-replies-and-window-recovery.md)。群聊状态机读取已落库的明确回复链；缺失、无权或超过预算的引用统一等待补证，不按最近消息猜测。失败窗口可按当前读权查询并整体显式重试，默认不自动反复调用模型。
+
 当前新任务默认采用旧单条分诊基线，只返回送审或无候选，不具备明确补证判断。可显式设置 `HARNESS_WRITE_ADMISSION_MODE=three_way` 启用三态实验；API与Worker应使用一致配置。结果与进度增加 `admission_mode`，已有任务重试或重查沿用其原模式，避免改变既有补证的含义。以下三态能力为保留的实验模式行为，不代表默认基线已经支持。
 
 新增显式 `HARNESS_WRITE_ADMISSION_MODE=layered` 实验：模型分别输出候选与状态查询请求，后端查询实际审核记录后处理；候选可与等待补证同时存在。进度返回 `candidate_count`、`state_requests`，单位结果保存可读的匹配记录线索。话题命中不授权撤回；未确定的权限继续等待。当前已生效陈述的完全一致复述可核验后直接记录，同义改写和任意旧制度对照尚未实现。该实验已冻结并完成两轮对照，仍保留基线为默认，见[冻结说明](experiments/admission-layered-freeze.md)。
@@ -22,6 +26,28 @@
 三态分诊另返回 `admission=review/no_review/needs_context`、`units`、`missing_context`、`review_ids`、`context_state`。`completed`仅表示本次分析结束；`needs_context`对应 `context_state=waiting`，不会自动创建投票项或反复入队。含多个主张时分别保存，整体动作按送审、补证、直接处理排序，仍可同时存在已送审主张与等待补证的主张。原文及Space按现有权限继续保留。
 
 `recheck`只用于已完成且存在缺项的来源；普通已完成来源返回 `write_not_waiting_context`，分析异常继续用 `retry`。每次尝试留存 `write_admission_runs`，不覆盖历史依据。终端可用 `python -m harness.schedule writing-status SOURCE_ID` 查看，`python -m harness.schedule writing-recheck SOURCE_ID` 重新入队。
+
+### 群聊窗口与恢复
+
+| 方法 | 路径 | 行为 |
+| --- | --- | --- |
+| GET | `/teams/{team_id}/schedule/writing-windows` | 默认查询失败窗口，按开始时间与ID倒序 |
+| GET | `/schedule/writing-windows/{window_id}` | 获取当前可读窗口的运行元数据，不返回模型上下文原文 |
+| POST | `/schedule/writing-windows/{window_id}/retry` | 原子重排整个失败窗口，返回202；重复提交不重复执行 |
+
+列表支持 `status=failed/running/completed`、`project_id`、`limit=1..100` 和 `cursor`，返回 `{items,next_cursor}`；游标绑定团队、状态和项目筛选。每项包含 `id/project_id/room_id/status/started_at/completed_at/error/source_ids/attempt/admission_mode/retry_of/retry_window_id/retry_status`。时间为 Unix 秒；`retry_of` 指向原失败窗口，旧失败记录保留。审核状态与窗口执行状态彼此独立。
+
+查询和重试要求当前可以读取窗口全部原始来源，项目、可见范围和摘要仍一致；失权或撤回后返回404或从列表中过滤。来源暂未就绪时仍可在具备读权的前提下查看失败元数据，重试返回 `write_retry_source_not_ready`。过期租约会被后台或窗口查询确认成失败，保存审计，不会自动重发模型请求。新任务失败记录自本次升级开始持久化；旧版未登记的失败窗口仍可通过原来源进度入口核查，不从不完整历史猜测分组。
+
+重试固定原窗口全部消息及顺序，重新核验当前规则和读权，使用新的执行记录并保留旧记录。新消息另开窗口；基线单条Worker不领取保留给状态机的重试。原 `/sources/{source_id}/writing/retry` 对已登记失败群聊窗口也会整体重排，避免只重跑一半。待补证来源仍使用 `recheck`。排队后输入失效会记录失败，修复后可再次显式提交；已执行的失败重试应使用其新的窗口ID继续重试。
+
+终端入口共用上述HTTP接口与登录身份：
+
+```bash
+python -m harness.schedule writing-windows TEAM_ID --status failed --project PROJECT_ID
+python -m harness.schedule writing-window WINDOW_ID
+python -m harness.schedule writing-window-retry WINDOW_ID
+```
 
 项目范围由后端固定。当前规则、待审登记及相关资料先按当前读权读取，再受8项、5,200字符的上下文预算限制；最多各3份正式规则和待审项，剩余预算用于相关原文。只允许当前目标原文生成新候选。条件引文保留到审核陈述，新增数值、未知规则ID或未保留的明确限制会转入补证；这类程序约束不能代替完整语义核验。
 

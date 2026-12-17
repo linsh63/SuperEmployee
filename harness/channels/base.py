@@ -12,6 +12,7 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationErro
 
 Provider = Literal["feishu", "wecom", "qq", "tencent_meeting"]
 EventKind = Literal[
+    "message_recalled",
     "group_message", "bot_added", "bot_removed", "group_disbanded", "member_joined", "member_left", "card_action", "meeting_ended",
     "recording_completed", "transcript_ready", "minutes_ready", "minutes_failed",
 ]
@@ -71,6 +72,8 @@ class InboundEvent(_Contract):
     conversation_id: Identifier
     actor: ExternalActor | None = None
     thread_id: Identifier | None = None
+    parent_message_id: Identifier | None = None
+    root_message_id: Identifier | None = None
     message_id: Identifier | None = None
     occurred_at: AwareDatetime | None = None
     text: str | None = Field(default=None, max_length=16_000)

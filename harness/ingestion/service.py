@@ -285,6 +285,9 @@ class MixedIngestion:
                     if digest is not None:
                         source = self._project(connection, actor, segment_id, segment.project_ids[0], digest,
                                                job["request_id"])
+                        if segment.method=='source_binding' and job['kind']=='chat' and connection.execute(
+                                'SELECT 1 FROM room_messages WHERE container_id=?',(job['id'],)).fetchone():
+                            connection.execute('INSERT OR IGNORE INTO unclassified_chat_sources VALUES (?)',(source,))
                         if segment.kind in CHANGE_KINDS:
                             self._change_evidence(connection, job, segment, source)
             previous_error = job["error"]

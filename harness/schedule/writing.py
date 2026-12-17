@@ -10,9 +10,11 @@ from harness.backend.knowledge import active_version, iso_time
 from harness.backend.store import StoreError, identifier
 from harness.qa.chunking import chunk_document
 from .admission import Assessment, Claim, PROMPT_VERSION, WRITE_PROMPT, aggregate, fingerprint, identity, validate_assessment
-from .context import collect_context
+from .context import collect_context, expand_source_dependencies
 from .intake import enqueue_source
 from .reviews import ReviewService
+from .reply_context import load_replies
+from .windows import ChatWindows, RESERVED_RETRY
 from . import baseline
 from . import chat_topics
 from . import layered
@@ -63,6 +65,7 @@ class WritingService:
             else float(os.environ.get('HARNESS_CHAT_TOPIC_TTL_SECONDS', str(int(chat_topics.DEFAULT_TOPIC_TTL_SECONDS))))
         )
         self.reviews = ReviewService(store, clock=clock)
+        self.windows = ChatWindows(store,self.reviews,lambda:self.clock())
 
     def submit(self, actor, source_id):
         with self.store.database.connect(write=True) as connection:
@@ -86,6 +89,10 @@ class WritingService:
                 raise StoreError(404, 'not_found')
             self._dependencies(connection, actor, source_id)
             result = json.loads(row['result'] or '{}') if row['status'] == 'completed' else {}
+            saved=json.loads(row['result'] or '{}')
+            attempt=connection.execute('''SELECT a.id FROM chat_topic_attempts a JOIN json_each(a.sources_json) entry
+                WHERE json_extract(entry.value,'$.source_id')=? AND json_extract(entry.value,'$.attempts')=?
+                ORDER BY a.started_at DESC,a.id DESC LIMIT 1''',(source_id,row['attempts'])).fetchone()
             return {
                 **{key: row[key] for key in ('source_id', 'project_id', 'status', 'attempts', 'error', 'queued_at', 'completed_at')},
                 'admission': result.get('admission'),
@@ -96,8 +103,8 @@ class WritingService:
                 'state_requests': result.get('state_requests', []),
                 'context_state': 'waiting' if result.get('missing_context') else None,
                 'prompt_version': result.get('prompt_version'),
-                'admission_mode': result.get('admission_mode'),
-                'window_id': result.get('window_id'),
+                'admission_mode': 'topic_state_machine' if attempt else saved.get('admission_mode'),
+                'window_id': attempt['id'] if attempt else saved.get('window_id'),
             }
 
     def retry(self, actor, source_id):
@@ -109,7 +116,12 @@ class WritingService:
     def _requeue(self, actor, source_id, *, context_only):
         with self.store.database.connect(write=True) as connection:
             source = self.store._source(connection, actor, source_id)
+            self._expire_leases(connection)
             row = connection.execute('SELECT * FROM write_intakes WHERE source_id=?', (source_id,)).fetchone()
+            failed_window=self.windows.failed_for_source(connection,source_id,row['attempts']) if row and not context_only else None
+            if failed_window:
+                response=self.windows.retry_in_transaction(connection,actor,failed_window['id'])
+                return {'source_id':source_id,'status':response['status'],'window_id':failed_window['id']}
             waiting = row and row['status'] == 'completed' and json.loads(row['result'] or '{}').get('missing_context')
             if row is None or (not waiting if context_only else row['status'] != 'failed'):
                 raise StoreError(409, 'write_not_waiting_context' if context_only else 'write_not_failed')
@@ -122,11 +134,14 @@ class WritingService:
         return {'source_id': source_id, 'status': 'queued'}
 
     def _expire_leases(self, connection):
-        connection.execute(
+        recovered=self.windows.expire(connection)
+        legacy=connection.execute(
             """UPDATE write_intakes SET status='failed',error='write_lease_expired',
                 lease_token=NULL,lease_until=NULL WHERE status='running' AND lease_until<=?""",
             (self.clock(),),
-        )
+        ).rowcount
+        connection.execute('DELETE FROM chat_topic_leases WHERE lease_until<=?',(self.clock(),))
+        return recovered+legacy
 
     def _claim(self, *, exclude_chat_rooms=False):
         with self.store.database.connect(write=True) as connection:
@@ -145,6 +160,7 @@ class WritingService:
                 f"""UPDATE write_intakes SET status='running',attempts=attempts+1,
                 lease_token=?,lease_until=? WHERE source_id=(SELECT w.source_id FROM write_intakes w
                 JOIN sources s ON s.id=w.source_id WHERE w.status='queued' AND s.status='ready'
+                AND NOT {RESERVED_RETRY}
                 {chat_filter}
                 ORDER BY w.queued_at,w.source_id LIMIT 1) RETURNING *""",
                 (identifier(), self.clock() + 300),
@@ -182,10 +198,37 @@ class WritingService:
 
             chosen = None
             chosen_oldest = None
+            chosen_retry=None
             for key, grp in grouped.items():
+                scope=chat_topics.scope_key(*key)
+                if connection.execute('SELECT 1 FROM chat_topic_leases WHERE scope_key=? AND lease_until>?',(scope,now)).fetchone():
+                    continue
+                # Also fence in-flight tasks created before scope leases were introduced.
+                if connection.execute('''SELECT 1 FROM write_intakes w JOIN sources s ON s.id=w.source_id
+                    JOIN source_projections sp ON sp.source_id=s.id JOIN segments g ON g.id=sp.segment_id
+                    JOIN room_messages rm ON rm.container_id=g.container_id
+                    WHERE w.status='running' AND w.lease_until>? AND w.team_id=? AND w.project_id=?
+                    AND rm.room_id=? AND s.visibility=? LIMIT 1''',(now,*key)).fetchone():
+                    continue
                 oldest = min(item['queued_at'] for item in grp)
+                reservation=self.windows.reservation(connection,scope)
+                if reservation:
+                    entries=json.loads(reservation['sources_json'])
+                    by_id={item['source_id']:item for item in grp}
+                    if any(entry['source_id'] not in by_id for entry in entries):continue
+                    grp=[by_id[entry['source_id']] for entry in entries]
+                    oldest=reservation['requested_at']
                 newest = max(item['queued_at'] for item in grp)
-                ready = (
+                tail=connection.execute('''SELECT MAX(c.created_at) FROM room_messages rm
+                    JOIN containers c ON c.id=rm.container_id JOIN container_projects cp ON cp.container_id=c.id
+                    WHERE rm.room_id=? AND cp.project_id=?''',(key[2],key[1])).fetchone()[0]
+                pending_tail=connection.execute('''SELECT MAX(w.queued_at) FROM write_intakes w JOIN sources s ON s.id=w.source_id
+                    JOIN source_projections sp ON sp.source_id=s.id JOIN segments g ON g.id=sp.segment_id
+                    JOIN room_messages rm ON rm.container_id=g.container_id
+                    WHERE rm.room_id=? AND w.project_id=? AND s.visibility=? AND w.status IN ('queued','running')''',
+                    (key[2],key[1],key[3])).fetchone()[0]
+                newest=max(newest,tail or newest,pending_tail or newest)
+                ready = reservation is not None or (
                     (now - newest) >= self.chat_debounce_seconds
                     or (now - oldest) >= self.chat_max_wait_seconds
                     or len(grp) >= self.chat_max_window_messages
@@ -193,8 +236,9 @@ class WritingService:
                 if not ready:
                     continue
                 if chosen is None or (oldest, key) < (chosen_oldest, chosen[0]):
-                    chosen = (key, grp[: self.chat_max_window_messages])
+                    chosen = (key, grp if reservation else grp[: self.chat_max_window_messages])
                     chosen_oldest = oldest
+                    chosen_retry=reservation['id'] if reservation else None
 
             if chosen is None:
                 return None
@@ -202,6 +246,8 @@ class WritingService:
             (team_id, project_id, room_id, visibility), batch = chosen
             lease_token = identifier()
             lease_until = now + 300
+            connection.execute('INSERT INTO chat_topic_leases VALUES (?,?,?)',
+                (chat_topics.scope_key(team_id,project_id,room_id,visibility),lease_token,lease_until))
             claimed_jobs = []
             for item in batch:
                 updated = connection.execute(
@@ -223,7 +269,7 @@ class WritingService:
                 claimed_jobs.append(merged)
             if not claimed_jobs:
                 return None
-            return {
+            window = {
                 'scope_key': chat_topics.scope_key(team_id, project_id, room_id, visibility),
                 'team_id': team_id,
                 'project_id': project_id,
@@ -232,6 +278,22 @@ class WritingService:
                 'lease_token': lease_token,
                 'jobs': claimed_jobs,
             }
+            window['window_id']=self.windows.record(connection,window,chosen_retry)
+            return window
+
+    def _renew_chat_window(self, window):
+        with self.store.database.connect(write=True) as connection:
+            now=self.clock()
+            held=connection.execute('''SELECT 1 FROM chat_topic_leases WHERE scope_key=? AND lease_token=? AND lease_until>?''',
+                (window['scope_key'],window['lease_token'],now)).fetchone()
+            if not held:raise StoreError(409,'write_lease_expired')
+            for job in window['jobs']:
+                changed=connection.execute('''UPDATE write_intakes SET lease_until=? WHERE source_id=?
+                    AND status='running' AND lease_token=? AND lease_until>?''',
+                    (now+300,job['source_id'],window['lease_token'],now)).rowcount
+                if not changed:raise StoreError(409,'write_lease_expired')
+            connection.execute('UPDATE chat_topic_leases SET lease_until=? WHERE scope_key=? AND lease_token=?',
+                (now+300,window['scope_key'],window['lease_token']))
 
     def _read(self, connection, job):
         actor = self.store.actor_by_id(connection, job['actor_id'])
@@ -263,10 +325,9 @@ class WritingService:
 
         new_messages = []
         window_deps = {}
-        actor = None
+        actor = self.store.actor_by_id(connection,jobs[-1]['actor_id'])
         for job in jobs:
-            job_actor, source, body = self._read(connection, job)
-            actor = job_actor
+            job_actor, source, body = self._read(connection, {**job,'actor_id':actor['id']})
             speaker = (job.get('speaker_email') or job_actor['email']).split('@')[0]
             new_messages.append(
                 {
@@ -275,9 +336,15 @@ class WritingService:
                     'speaker': speaker,
                     'text': body,
                     'digest': source['digest'],
+                    'container_id': connection.execute('''SELECT g.container_id FROM source_projections sp
+                        JOIN segments g ON g.id=sp.segment_id WHERE sp.source_id=?''',(source['id'],)).fetchone()[0],
+                    'event_id':job['event_id'],
                 }
             )
             window_deps[source['id']] = source['digest']
+
+        reply_messages,reply_deps,reply_requests=load_replies(self.store,connection,actor,window['room_id'],
+            project_id,visibility,new_messages)
 
         proj = connection.execute('SELECT name FROM projects WHERE id=?', (project_id,)).fetchone()
         project_name = proj['name'] if proj else project_id
@@ -306,16 +373,22 @@ class WritingService:
                 entry = readable(row['source_id'])
             except StoreError:
                 continue
+            try:
+                expanded=expand_source_dependencies(self.store,connection,actor,project_id,visibility,{entry['id']:entry['digest']})
+            except StoreError as error:
+                if error.status!=404:raise
+                continue
             body = self.store.blobs.path(entry['digest']).read_text(encoding='utf-8').strip()
             if body:
                 existing_rules.append(body[:300])
-                rule_deps[entry['id']] = entry['digest']
+                rule_deps.update(expanded)
                 rule_snapshots.append({'id': row['version_id'], 'rule_key': row['rule_key']})
 
         board_row = connection.execute(
             'SELECT topics_json FROM chat_topic_boards WHERE scope_key=?', (window['scope_key'],)
         ).fetchone()
         raw_topics = json.loads(board_row['topics_json']) if board_row else []
+        board_fingerprint=fingerprint(raw_topics)
         ttl_topics = chat_topics.prune_board(raw_topics, now=now, ttl_seconds=self.chat_topic_ttl_seconds)
 
         # Fail-closed live ACL pruning: drop any TopicCard whose prior evidence or review became unavailable.
@@ -323,7 +396,9 @@ class WritingService:
         prior_deps = {}
         seen_by_id = {}
         for card in ttl_topics:
-            ev_sources = card.get('evidence_sources') or {}
+            # Pre-fix cards lack rule-context lineage; retain their audit history, not unverified memory.
+            if 'context_sources' not in card:continue
+            ev_sources = {**(card.get('evidence_sources') or {}),**(card.get('context_sources') or {})}
             valid_card = True
             verified_sources = {}
             for sid, saved_digest in ev_sources.items():
@@ -341,7 +416,7 @@ class WritingService:
                 except StoreError:
                     continue
             card_copy = dict(card)
-            card_copy['evidence_sources'] = verified_sources
+            card_copy['evidence_sources'] = {k:verified_sources[k] for k in (card.get('evidence_sources') or {})}
             active_topics.append(card_copy)
             prior_deps.update(verified_sources)
             for sn in card_copy.get('evidence_snippets') or []:
@@ -357,9 +432,13 @@ class WritingService:
             'rule_snapshots': rule_snapshots,
             'active_topics': active_topics,
             'prior_deps': prior_deps,
-            'seen_messages': list(seen_by_id.values()),
+            'seen_messages': list(seen_by_id.values())+reply_messages,
+            'reply_messages':reply_messages,
+            'reply_deps':reply_deps,
+            'reply_requests':reply_requests,
             'new_messages': new_messages,
             'window_deps': window_deps,
+            'board_fingerprint':board_fingerprint,
         }
 
     def _process_chat_window(self, window):
@@ -370,9 +449,10 @@ class WritingService:
         outcome = None
         next_board = None
         ctx = None
-        window_id = identifier()
+        window_id = window['window_id']
 
         try:
+            self._renew_chat_window(window)
             with self.store.database.connect() as connection:
                 ctx = self._load_chat_window_context(connection, window)
 
@@ -381,11 +461,19 @@ class WritingService:
                 'existing_rules': ctx['existing_rules'],
                 'active_topics': chat_topics.board_for_prompt(ctx['active_topics']),
                 'new_messages': [
-                    {k: m[k] for k in ('id', 'at', 'speaker', 'text')} for m in ctx['new_messages']
+                    {k: m[k] for k in ('id', 'at', 'speaker', 'text','thread_id','reply_to_ids')}
+                    for m in ctx['new_messages'] if m['reply_context_state']!='unavailable'
                 ],
+                'reply_context_messages':[{k:m[k] for k in ('id','at','speaker','text','thread_id','reply_to_ids')}
+                    for m in ctx['reply_messages']],
             }
             last_err = None
             for attempt in (1, 2):
+                self._renew_chat_window(window)
+                if not payload['new_messages']:
+                    outcome={'action':'needs_context','claims':[],'state_requests':[]}
+                    next_board=ctx['active_topics']
+                    break
                 req_payload = (
                     {**payload, 'previous_validation_error': last_err} if last_err else payload
                 )
@@ -396,7 +484,7 @@ class WritingService:
                 try:
                     outcome, next_board = chat_topics.apply_topic_step(
                         raw,
-                        ctx['new_messages'],
+                        [m for m in ctx['new_messages'] if m['reply_context_state']!='unavailable'],
                         ctx['active_topics'],
                         ctx['seen_messages'],
                         now=self.clock(),
@@ -409,16 +497,10 @@ class WritingService:
                     if attempt == 2:
                         raise err
 
-            with self.store.database.connect(write=True) as connection:
-                now = self.clock()
-                for job in jobs:
-                    changed = connection.execute(
-                        """UPDATE write_intakes SET lease_until=? WHERE source_id=?
-                           AND status='running' AND lease_token=?""",
-                        (now + 300, job['source_id'], lease_token),
-                    ).rowcount
-                    if not changed:
-                        raise StoreError(409, 'write_lease_expired')
+            if ctx['reply_requests']:
+                outcome['state_requests'].extend(ctx['reply_requests'])
+                if not outcome['claims']:outcome['action']='needs_context'
+            self._renew_chat_window(window)
         except Exception as error:
             if isinstance(error, StoreError):
                 failure = error.code
@@ -428,11 +510,16 @@ class WritingService:
                 failure = 'write_analysis_failed'
 
         with self.store.database.connect(write=True) as connection:
+            scope_lease=connection.execute('SELECT lease_token,lease_until FROM chat_topic_leases WHERE scope_key=?',(window['scope_key'],)).fetchone()
+            if scope_lease is None or scope_lease['lease_token']!=lease_token:
+                return True
+            if scope_lease['lease_until']<=self.clock():failure='write_lease_expired'
             for job in jobs:
                 lease = connection.execute(
                     'SELECT status,lease_token FROM write_intakes WHERE source_id=?', (job['source_id'],)
                 ).fetchone()
                 if lease is None or lease['status'] != 'running' or lease['lease_token'] != lease_token:
+                    connection.execute('DELETE FROM chat_topic_leases WHERE scope_key=? AND lease_token=?',(window['scope_key'],lease_token))
                     return True
 
             created_review_ids = []
@@ -442,7 +529,10 @@ class WritingService:
                 try:
                     connection.execute('SAVEPOINT write_chat_finalize')
                     actor = self.store.actor_by_id(connection, jobs[-1]['actor_id'])
-                    all_deps = {**ctx['window_deps'], **ctx['prior_deps'], **ctx['rule_deps']}
+                    current_board=connection.execute('SELECT topics_json FROM chat_topic_boards WHERE scope_key=?',(window['scope_key'],)).fetchone()
+                    if fingerprint(json.loads(current_board['topics_json']) if current_board else [])!=ctx['board_fingerprint']:
+                        raise StoreError(409,'write_board_changed')
+                    all_deps = {**ctx['window_deps'], **ctx['prior_deps'], **ctx['rule_deps'],**ctx['reply_deps']}
                     for sid, expected_digest in all_deps.items():
                         current = self.store._source(connection, actor, sid)
                         if current['digest'] != expected_digest or current['status'] != 'ready':
@@ -458,12 +548,20 @@ class WritingService:
                             raise StoreError(409, 'write_context_changed')
 
                     board_by_tid = {card['topic_id']: card for card in next_board}
+                    previous_context={c['topic_id']:c.get('context_sources',{}) for c in ctx['active_topics']}
+                    for card in next_board:
+                        card['context_sources']={**previous_context.get(card['topic_id'],{}),**card.get('context_sources',{}),**ctx['rule_deps']}
+                        if len(set(card['context_sources'])|set(card.get('evidence_sources',{})))>chat_topics.MAX_EVIDENCE_SOURCES:
+                            raise StoreError(409,'write_context_scope_too_large')
                     for claim in outcome['claims']:
                         primary_sid = claim['quote_msg_id']
                         card = board_by_tid.get(claim['topic_id'])
                         causal_ids = set(claim.get('evidence_msg_ids') or []) | {primary_sid}
                         if card:
                             causal_ids |= set((card.get('evidence_sources') or {}).keys())
+                            causal_ids |= set((card.get('context_sources') or {}).keys())
+                        else:
+                            causal_ids |= set(ctx['prior_deps'])
                         review_deps = {
                             sid: all_deps[sid]
                             for sid in sorted(causal_ids | set(ctx['rule_deps'].keys()))
@@ -623,14 +721,18 @@ class WritingService:
                     'INSERT INTO write_admission_runs VALUES (?,?,?,?,?)',
                     (job['source_id'], job['attempts'], job['source_digest'], encoded, now),
                 )
+            connection.execute('DELETE FROM chat_topic_leases WHERE scope_key=? AND lease_token=?',(window['scope_key'],lease_token))
+            self.windows.finish(connection,window_id,failure)
         self.store.cache.invalidate()
         return True
 
     def process_next(self):
+        with self.store.database.connect(write=True) as connection:
+            recovered=bool(self._expire_leases(connection))
         if self.reviews.reconcile_next():
             return True
         if self.model is None:
-            return False
+            return recovered
         if self.admission_mode == 'topic_state_machine':
             window = self._claim_chat_window()
             if window is not None:
@@ -639,7 +741,7 @@ class WritingService:
         else:
             job = self._claim()
         if job is None:
-            return False
+            return recovered
         previous = json.loads(job.get('result') or '{}')
         mode = 'layered' if self.admission_mode == 'topic_state_machine' else self.admission_mode
         if job['attempts'] > 1:

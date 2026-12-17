@@ -79,6 +79,20 @@ def schedule_routes(reviews, writing, current_user, personal=None):
     def recheck_source(source_id: str, actor: Actor):
         return writing.recheck(actor,source_id)
 
+    @router.get('/teams/{team_id}/schedule/writing-windows')
+    def list_windows(team_id: str, actor: Actor, status: Literal['failed','running','completed']='failed',
+                     project_id: str | None=None,limit: int=Query(50,ge=1,le=100),
+                     cursor: str | None=Query(None,max_length=2000)):
+        return writing.windows.list(actor,team_id,status=status,project_id=project_id,limit=limit,cursor=cursor)
+
+    @router.get('/schedule/writing-windows/{window_id}')
+    def window_detail(window_id: str,actor: Actor):
+        return writing.windows.detail(actor,window_id)
+
+    @router.post('/schedule/writing-windows/{window_id}/retry',status_code=202)
+    def retry_window(window_id: str,actor: Actor):
+        return writing.windows.retry(actor,window_id)
+
     if personal is not None:
         from .personal_api import personal_routes
         router.include_router(personal_routes(personal,current_user))

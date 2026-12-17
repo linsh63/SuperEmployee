@@ -1723,6 +1723,8 @@ class AnswerService:
         evidence = {item["id"]: item for item in state["evidence"]}
         fields = ("source_id", "project_id", "locator", "applicable_project_ids", "knowledge_version_id")
         citations = [{"id": chunk, **{key: evidence[chunk][key] for key in fields},
+                      **({'source_review_state':evidence[chunk]['source_review_state']}
+                         if 'source_review_state' in evidence[chunk] else {}),
                       **({"change_evidence": evidence[chunk]["change_evidence"]}
                          if "change_evidence" in evidence[chunk] else {})}
                      for chunk in dict.fromkeys(draft.citation_ids)] if draft else []

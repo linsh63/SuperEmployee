@@ -137,6 +137,7 @@ class FeishuSDK:
             accept(json.loads(lark.JSON.marshal(data)))
 
         builder = lark.EventDispatcherHandler.builder("", "").register_p2_im_message_receive_v1(dispatch)
+        builder.register_p2_im_message_recalled_v1(dispatch)
         if member_events:
             builder.register_p2_im_chat_member_user_added_v1(dispatch)
             builder.register_p2_im_chat_member_user_deleted_v1(dispatch)

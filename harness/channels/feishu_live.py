@@ -237,7 +237,9 @@ def main():
                 return
             for event in adapter.parse_inbound(json.dumps(payload, ensure_ascii=False).encode()):
                 if worker.accept(event):
-                    logger.info("feishu_event_queued kind=%s", "attachment" if event.file else event.kind)
+                    logger.info("feishu_event_%s kind=%s",
+                                'applied' if event.kind == 'message_recalled' else 'queued',
+                                "attachment" if event.file else event.kind)
         except ChannelInputError:
             logger.warning("invalid_feishu_callback")
 

@@ -28,6 +28,13 @@ class FeishuAdapter(ChannelAdapter):
         if (header.get("tenant_key"), header.get("app_id")) != (self.workspace_id, self.application_id):
             raise ChannelInputError("Feishu event belongs to a different channel binding")
         kind = header.get("event_type")
+        if kind == 'im.message.recalled_v1':
+            event = as_object(payload.get('event'))
+            # The official event has no sender/operator identity. It only withdraws
+            # evidence; it cannot grant a project right or decide a business rule.
+            return (self._event(event_id=identifier(header.get('event_id')), kind='message_recalled',
+                conversation_id=identifier(event.get('chat_id')), message_id=identifier(event.get('message_id')),
+                occurred_at=epoch(event.get('recall_time') or header.get('create_time'), milliseconds=True)),)
         lifecycle = {"im.chat.member.bot.added_v1": "bot_added", "im.chat.member.bot.deleted_v1": "bot_removed",
                      "im.chat.disbanded_v1": "group_disbanded"}
         if kind in lifecycle:
@@ -104,6 +111,8 @@ class FeishuAdapter(ChannelAdapter):
             "kind": "group_message",
             "conversation_id": identifier(message.get("chat_id")),
             "thread_id": optional_identifier(message.get("thread_id") or message.get("root_id")),
+            "parent_message_id": optional_identifier(message.get('parent_id')),
+            "root_message_id": optional_identifier(message.get('root_id')),
             "message_id": identifier(message.get("message_id")),
             "actor": self._actor(as_object(sender.get("sender_id")), sender.get("tenant_key")),
             "text": text,

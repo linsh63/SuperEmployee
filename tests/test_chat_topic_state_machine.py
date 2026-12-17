@@ -191,7 +191,7 @@ class ChatTopicUnitTests(unittest.TestCase):
         self.assertEqual(ids[-1], "t6")
 
 
-class ChatTopicProductionIntegrationTests(unittest.TestCase):
+class ChatTopicFixture(unittest.TestCase):
     def setUp(self):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -311,6 +311,7 @@ class ChatTopicProductionIntegrationTests(unittest.TestCase):
         while self.app.state.qa.retriever.index_next():
             pass
 
+class ChatTopicProductionIntegrationTests(ChatTopicFixture):
     def test_trailing_debounce_max_wait_and_burst_flushing(self):
         seen_windows = []
 

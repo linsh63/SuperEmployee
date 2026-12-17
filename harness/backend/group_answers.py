@@ -9,6 +9,7 @@ from harness.ingestion.schema import CONTAINER_READER_ACCESS
 from .store import SHARED_PROJECT, StoreError
 from .teams import team_role
 from .group_archives import register_archives
+from .feishu_recalls import require_room_message_available
 from .storage import Database
 
 
@@ -71,7 +72,10 @@ class GroupAnswers:
         return members, bool(room["complete"])
 
     def post_message(self, actor, room_id, event_id, text, request_id, *, occurred_at=None,
-                     source_operator_id=None):
+                     source_operator_id=None, thread_id=None, parent_message_id=None, root_message_id=None):
+        coordinates=(thread_id,parent_message_id,root_message_id)
+        if any(v is not None and (not isinstance(v,str) or not v.strip() or len(v)>256) for v in coordinates):
+            raise StoreError(422,'invalid_message_coordinates')
         text = text.strip()
         if not text or "\x00" in text:
             raise StoreError(422, "invalid_container_content")
@@ -85,6 +89,7 @@ class GroupAnswers:
             members, complete = self._room(connection, actor, room_id)
             if not complete:
                 raise StoreError(409, "group_audience_not_confirmed")
+            require_room_message_available(connection, room_id, event_id, request_id)
             if connection.execute("SELECT 1 FROM room_messages WHERE container_id = ?", (room_id,)).fetchone():
                 raise StoreError(404, "not_found")
             digest = sha256(raw).hexdigest()
@@ -95,7 +100,9 @@ class GroupAnswers:
             """, (room_id, actor["id"], event_id)).fetchone()
             if prior:
                 self.mixed._visible_container(connection, actor, prior["id"])
-                if prior["digest"] != digest:
+                saved=connection.execute('SELECT thread_id,parent_message_id,root_message_id FROM room_message_context WHERE container_id=?',
+                    (prior['id'],)).fetchone()
+                if prior["digest"] != digest or (tuple(saved) if saved else (None,None,None))!=coordinates:
                     raise StoreError(409, "operation_id_reused")
                 return {"id": prior["id"], "event_id": event_id, "status": prior["status"]}
             ingestor = actor
@@ -143,6 +150,7 @@ class GroupAnswers:
                                             {event_id: (actor["id"], recorded_at)}, request_id)
             connection.execute("INSERT INTO room_messages VALUES (?, ?, ?, ?)",
                                (room_id, actor["id"], event_id, container))
+            connection.execute('INSERT INTO room_message_context VALUES (?,?,?,?)',(container,*coordinates))
             register_archives(connection, room_id)
         return {"id": container, "event_id": event_id, "status": "queued"}
 

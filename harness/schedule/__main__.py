@@ -19,6 +19,14 @@ def main(argv=None):
     reviews.add_argument('team_id')
     reviews.add_argument('--project')
     reviews.add_argument('--reviewed',action='store_true')
+    windows=commands.add_parser('writing-windows')
+    windows.add_argument('team_id')
+    windows.add_argument('--status',choices=('failed','running','completed'),default='failed')
+    windows.add_argument('--project')
+    windows.add_argument('--limit',type=int,default=50)
+    windows.add_argument('--cursor')
+    for name in ('writing-window','writing-window-retry'):
+        commands.add_parser(name).add_argument('window_id')
     vote=commands.add_parser('vote')
     vote.add_argument('review_id')
     vote.add_argument('choice',choices=('agree','oppose'))
@@ -53,6 +61,14 @@ def main(argv=None):
             method='GET' if args.command=='writing-status' else 'POST'
             path=f'/sources/{args.source_id}/writing'+({'writing-retry':'/retry','writing-recheck':'/recheck'}.get(args.command,''))
             result=api.request(method,path)
+        elif args.command=='writing-windows':
+            params={'status':args.status,'limit':args.limit}
+            if args.project:params['project_id']=args.project
+            if args.cursor:params['cursor']=args.cursor
+            result=api.request('GET',f'/teams/{args.team_id}/schedule/writing-windows',params=params)
+        elif args.command in {'writing-window','writing-window-retry'}:
+            retry=args.command=='writing-window-retry'
+            result=api.request('POST' if retry else 'GET',f'/schedule/writing-windows/{args.window_id}'+('/retry' if retry else ''))
         elif args.command=='tasks':
             result=api.request('GET',f'/teams/{args.team_id}/schedule/tasks')
         elif args.command=='create-task':

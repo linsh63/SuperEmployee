@@ -111,7 +111,21 @@ CREATE TABLE IF NOT EXISTS room_replies (
     run_id TEXT PRIMARY KEY REFERENCES qa_runs(id),
     recipients TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS room_message_context (
+    container_id TEXT PRIMARY KEY REFERENCES containers(id),
+    thread_id TEXT,
+    parent_message_id TEXT,
+    root_message_id TEXT
+);
 CREATE INDEX IF NOT EXISTS room_replies_history ON room_replies(room_id);
+
+-- A source binding fixes scope, not semantic truth or publication authority.
+CREATE TABLE IF NOT EXISTS unclassified_chat_sources (
+    source_id TEXT PRIMARY KEY REFERENCES sources(id)
+);
+INSERT OR IGNORE INTO unclassified_chat_sources(source_id)
+    SELECT sp.source_id FROM source_projections sp JOIN segments g ON g.id=sp.segment_id
+    JOIN room_messages rm ON rm.container_id=g.container_id WHERE g.method='source_binding';
 
 """
 
@@ -119,6 +133,8 @@ CHANGE_EVIDENCE = "EXISTS (SELECT 1 FROM segment_change_evidence AS x WHERE x.so
 
 # Native messages require both the intake reader grant and current room membership.
 CONTAINER_READER_ACCESS = """NOT EXISTS (
+    SELECT 1 FROM feishu_recalled_containers recalled WHERE recalled.container_id=a.container_id
+) AND NOT EXISTS (
     SELECT 1 FROM room_messages AS m WHERE m.container_id = a.container_id AND NOT EXISTS (
         SELECT 1 FROM group_audiences AS r JOIN json_each(r.members) AS member
         WHERE r.container_id = m.room_id AND r.complete = 1 AND member.value = a.user_id
@@ -166,6 +182,10 @@ PROJECTION_ACCESS = f"""EXISTS (
         )
     )
 )"""
+PROJECTION_ACCESS += """ AND NOT EXISTS (
+    SELECT 1 FROM feishu_recalled_sources recalled WHERE recalled.source_id=s.id
+)"""
+
 PROJECTION_ACCESS += """ AND NOT EXISTS (
     SELECT 1 FROM space_sources AS sx JOIN space_items AS item ON item.id = sx.item_id
     WHERE sx.source_id = s.id AND (

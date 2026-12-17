@@ -169,6 +169,11 @@ CREATE TABLE IF NOT EXISTS chat_topic_boards (
     last_message_at REAL NOT NULL,
     updated_at REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS chat_topic_leases (
+    scope_key TEXT PRIMARY KEY,
+    lease_token TEXT NOT NULL,
+    lease_until REAL NOT NULL
+);
 CREATE INDEX IF NOT EXISTS chat_topic_boards_scope ON chat_topic_boards(team_id,project_id,room_id);
 CREATE TABLE IF NOT EXISTS chat_topic_windows (
     id TEXT PRIMARY KEY,
@@ -187,4 +192,60 @@ CREATE TABLE IF NOT EXISTS chat_topic_windows (
     completed_at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS chat_topic_windows_scope ON chat_topic_windows(scope_key,completed_at DESC);
+CREATE TABLE IF NOT EXISTS chat_topic_attempts (
+    id TEXT PRIMARY KEY,
+    scope_key TEXT NOT NULL,
+    team_id TEXT NOT NULL REFERENCES teams(id),
+    project_id TEXT NOT NULL REFERENCES projects(id),
+    room_id TEXT NOT NULL REFERENCES containers(id),
+    visibility TEXT NOT NULL,
+    sources_json TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('running','completed','failed')),
+    lease_token TEXT NOT NULL UNIQUE,
+    started_at REAL NOT NULL,
+    completed_at REAL,
+    error TEXT,
+    retry_of TEXT REFERENCES chat_topic_attempts(id)
+);
+CREATE INDEX IF NOT EXISTS chat_attempts_team ON chat_topic_attempts(team_id,status,started_at,id);
+CREATE TABLE IF NOT EXISTS chat_window_retries (
+    window_id TEXT PRIMARY KEY REFERENCES chat_topic_attempts(id),
+    requested_by TEXT NOT NULL REFERENCES users(id),
+    requested_at REAL NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('queued','claimed','failed')),
+    next_attempt_id TEXT REFERENCES chat_topic_attempts(id),
+    error TEXT
+);
+CREATE TABLE IF NOT EXISTS chat_window_retry_audit (
+    id INTEGER PRIMARY KEY,
+    window_id TEXT NOT NULL REFERENCES chat_topic_attempts(id),
+    actor_id TEXT REFERENCES users(id),
+    status TEXT NOT NULL,
+    error TEXT,
+    recorded_at REAL NOT NULL
+);
+
+-- Repair pre-fix dependency rows as well as protecting newly created reviews.
+WITH RECURSIVE lineage(review_id,source_id,source_digest) AS (
+    SELECT review_id,source_id,source_digest FROM schedule_review_dependencies
+    UNION
+    SELECT l.review_id,p.origin_source_id,p.origin_digest FROM lineage l
+        JOIN schedule_review_publications p ON p.source_id=l.source_id
+    UNION
+    SELECT l.review_id,d.source_id,d.source_digest FROM lineage l
+        JOIN schedule_review_publications p ON p.source_id=l.source_id
+        JOIN schedule_review_dependencies d ON d.review_id=p.review_id
+)
+INSERT OR IGNORE INTO schedule_review_dependencies SELECT * FROM lineage;
+WITH RECURSIVE lineage(owner_id,dependency_id,dependency_digest) AS (
+    SELECT source_id,dependency_id,dependency_digest FROM write_context_dependencies
+    UNION
+    SELECT l.owner_id,p.origin_source_id,p.origin_digest FROM lineage l
+        JOIN schedule_review_publications p ON p.source_id=l.dependency_id
+    UNION
+    SELECT l.owner_id,d.source_id,d.source_digest FROM lineage l
+        JOIN schedule_review_publications p ON p.source_id=l.dependency_id
+        JOIN schedule_review_dependencies d ON d.review_id=p.review_id
+)
+INSERT OR IGNORE INTO write_context_dependencies SELECT * FROM lineage;
 """

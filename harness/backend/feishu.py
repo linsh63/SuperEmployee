@@ -16,6 +16,7 @@ from harness.channels.base import ExternalActor, digest
 from .store import SHARED_PROJECT, StoreError, filename, identifier
 from .feishu_memberships import reconcile_roster, revoke_access, roster_is_current
 from .feishu_bindings import record_epoch
+from .feishu_recalls import accept_recall, message_key, require_event_available
 from .group_lifecycle import GroupLifecycle, LIFECYCLE_KINDS, group_active, group_state, require_group_active
 from .teams import grant_feishu_member, managed_project, team_role, verify_room_binding
 
@@ -114,6 +115,11 @@ class FeishuWorker:
         return room_id
 
     def accept(self, event):
+        if (event.provider != 'feishu' or event.workspace_id != self.adapter.workspace_id
+                or event.application_id != self.adapter.application_id):
+            return False
+        if event.kind == 'message_recalled':
+            return accept_recall(self.store, event)
         if event.provider=="feishu" and event.kind in LIFECYCLE_KINDS:
             return self.lifecycle.accept(event)
         if (event.kind not in {"group_message", "member_joined", "member_left"} or not event.actor
@@ -129,9 +135,12 @@ class FeishuWorker:
             key = event.idempotency_key
             question = None
         else:
-            key = digest([event.application_id, event.workspace_id, event.conversation_id, event.message_id])
+            key = message_key(event)
             question = self._mentioned_question(event)
         with self.store.database.connect(write=True) as conn:
+            if event.kind == 'group_message' and conn.execute(
+                    'SELECT 1 FROM feishu_message_recalls WHERE id=?', (key,)).fetchone():
+                return False
             if not group_active(conn,event.application_id,event.workspace_id,event.conversation_id):
                 return False
             state=group_state(conn,event.application_id,event.workspace_id,event.conversation_id)
@@ -385,6 +394,7 @@ class FeishuWorker:
         if event.kind in {"member_joined", "member_left"} and (not event.actor or self._member(event.actor) != job["actor_id"]):
             raise StoreError(404, "feishu_member_not_verified")
         with self.store.database.connect() as conn:
+            require_event_available(conn, job['id'])
             primary = self._primary_project(conn, job["room_id"], event.conversation_id)
         dedicated_question = bool(primary and job["question"])
         try:
@@ -432,7 +442,8 @@ class FeishuWorker:
         elif not job["question"]:
             self.group.post_message(actor, job["room_id"], event.message_id, event.text, job["id"],
                                     occurred_at=event.occurred_at.timestamp() if event.occurred_at else None,
-                                    source_operator_id=source_operator)
+                                    source_operator_id=source_operator,thread_id=event.thread_id,
+                                    parent_message_id=event.parent_message_id,root_message_id=event.root_message_id)
         else:
             self._answer(job, actor, members, complete, primary)
 
@@ -495,6 +506,8 @@ class FeishuWorker:
             if conn.execute("SELECT 1 FROM feishu_files WHERE event_id = ?", (job["id"],)).fetchone():
                 return
         raw = self.resources.download(event.message_id, event.file.key)
+        with self.store.database.connect() as conn:
+            require_event_available(conn, job['id'])
         if not raw or len(raw) > MAX_FILE_BYTES:
             raise StoreError(422, "invalid_feishu_file_size")
         try:
@@ -529,6 +542,7 @@ class FeishuWorker:
             FROM feishu_events e JOIN feishu_rooms r ON r.room_id = e.room_id
             LEFT JOIN feishu_files f ON f.event_id = e.id LEFT JOIN sources s ON s.id = f.source_id
             WHERE e.room_id = ? AND json_type(e.payload, '$.file') = 'object'
+                AND NOT EXISTS (SELECT 1 FROM feishu_message_recalls recalled WHERE recalled.id=e.id)
             ORDER BY e.received_at DESC LIMIT 16
         """, (room_id,)).fetchall()
         files = {}
@@ -605,6 +619,7 @@ class FeishuWorker:
 
     @staticmethod
     def _delivery(conn, event_id, run_id, *, text=None, source_id=None):
+        require_event_available(conn, event_id)
         key = sha256(f"{event_id}:{source_id or 'answer'}".encode()).hexdigest()[:32]
         conn.execute("""
             INSERT OR IGNORE INTO feishu_deliveries (id, event_id, run_id, text, source_id, status)
@@ -613,6 +628,7 @@ class FeishuWorker:
 
     def _send(self, job):
         with self.store.database.connect() as conn:
+            require_event_available(conn, job['event_id'])
             row = conn.execute("SELECT * FROM feishu_events WHERE id = ?", (job["event_id"],)).fetchone()
         event = InboundEvent.model_validate_json(row["payload"])
         text, file_key = job["text"], job["upload_key"]
@@ -639,6 +655,7 @@ class FeishuWorker:
                 with self.store.database.connect() as conn:
                     self._authorized_file(conn, members, job["source_id"])
         with self.store.database.connect() as conn:
+            require_event_available(conn, job['event_id'])
             self._primary_project(conn, row["room_id"], event.conversation_id)
         delivered = self.adapter.send(OutboundMessage(
             workspace_id=event.workspace_id, application_id=event.application_id,

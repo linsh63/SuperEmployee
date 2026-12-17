@@ -66,7 +66,7 @@ class ChannelTests(unittest.TestCase):
         payload = self.feishu("im.message.receive_v1", {
             "sender": {"sender_id": {"open_id": "ou_user"}, "tenant_key": "workspace"},
             "message": {
-                "chat_id": "group", "chat_type": "group", "root_id": "root", "message_id": "om_msg",
+                "chat_id": "group", "chat_type": "group", "root_id": "root", "parent_id":"parent", "message_id": "om_msg",
                 "message_type": "text", "content": '{"text":"查看跨项目周会安排"}',
             },
         })
@@ -75,6 +75,7 @@ class ChannelTests(unittest.TestCase):
         event, = parse(adapter, payload)
         self.assertEqual((event.provider, event.kind, event.thread_id), ("feishu", "group_message", "root"))
         self.assertEqual((event.actor.id, event.actor.namespace), ("ou_user", "open_id"))
+        self.assertEqual((event.parent_message_id,event.root_message_id),('parent','root'))
         self.assertEqual(event.idempotency_key, parse(adapter, payload)[0].idempotency_key)
         ack = InboundAck.for_event(event, "duplicate")
         self.assertEqual((ack.idempotency_key, ack.status), (event.idempotency_key, "duplicate"))
@@ -82,6 +83,27 @@ class ChannelTests(unittest.TestCase):
         payload["event"]["message"]["content"] = "never parse this"
         self.assertEqual(parse(adapter, payload), ())
         payload["header"]["tenant_key"] = "other-tenant"
+        with self.assertRaises(ChannelInputError):
+            parse(adapter, payload)
+
+    def test_feishu_recall_has_no_actor_and_requires_verified_binding(self):
+        adapter = self.make(FeishuAdapter)
+        payload = self.feishu('im.message.recalled_v1', {
+            'chat_id': 'group', 'message_id': 'om_msg', 'recall_time': '1760000001000',
+            'recall_type': 'group_manager',
+        })
+        with self.assertRaises(ChannelInputError):
+            adapter.parse_inbound(wire(payload))
+        event, = parse(adapter, payload)
+        self.assertEqual((event.kind, event.conversation_id, event.message_id),
+                         ('message_recalled', 'group', 'om_msg'))
+        self.assertIsNone(event.actor)
+        self.assertEqual(event.occurred_at.timestamp(), 1760000001)
+        payload['header']['app_id'] = 'another-app'
+        with self.assertRaises(ChannelInputError):
+            parse(adapter, payload)
+        payload['header']['app_id'] = 'bot'
+        payload['event'].pop('message_id')
         with self.assertRaises(ChannelInputError):
             parse(adapter, payload)
 

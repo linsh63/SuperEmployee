@@ -4,6 +4,29 @@ from harness.backend.store import StoreError
 from .admission import build_payload
 
 
+def expand_source_dependencies(store, connection, actor, project_id, visibility, dependencies, *, limit=64):
+    """Keep the full origin closure of derived sources; never trim permission dependencies."""
+    result=dict(dependencies);pending=list(result);checked=set()
+    while pending:
+        sid=pending.pop()
+        if sid in checked:continue
+        if len(result)>limit:raise StoreError(409,'write_context_scope_too_large')
+        source=store._source(connection,actor,sid)
+        if (source['status']!='ready' or source['project_id']!=project_id or source['digest']!=result[sid]
+                or (visibility=='project' and source['visibility']=='owners')):
+            raise StoreError(404,'not_found')
+        checked.add(sid)
+        link=connection.execute('SELECT review_id,origin_source_id,origin_digest FROM schedule_review_publications WHERE source_id=?',(sid,)).fetchone()
+        if link:
+            parents=[(link['origin_source_id'],link['origin_digest'])]
+            parents += [(r['source_id'],r['source_digest']) for r in connection.execute(
+                'SELECT source_id,source_digest FROM schedule_review_dependencies WHERE review_id=?',(link['review_id'],))]
+            for key,digest in parents:
+                if key in result and result[key]!=digest:raise StoreError(409,'write_context_changed')
+                if key not in result:result[key]=digest;pending.append(key)
+    return result
+
+
 def collect_context(store, reviews, connection, actor, source, text, *, now, previous=''):
     rules, pending, records = [], [], []
     sources = {}
