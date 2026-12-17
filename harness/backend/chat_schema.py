@@ -12,6 +12,7 @@ CREATE TABLE IF NOT EXISTS chat_sessions (
     deleted_at REAL,
     lease_token TEXT,
     lease_until REAL,
+    session_state TEXT,
     PRIMARY KEY(actor_id, id)
 );
 CREATE INDEX IF NOT EXISTS chat_sessions_team ON chat_sessions(actor_id, team_id, updated_at);

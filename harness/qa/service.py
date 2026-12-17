@@ -18,6 +18,14 @@ from harness.backend.runtime import measure, request_started_at, timings
 from harness.backend.store import SHARED_PROJECT, StoreError
 from .providers import PROMPT_VERSION, AnswerOutputError, ModelRequestError, RunFailure
 from .retrieval import RETRIEVAL_STAGE_ID_FIELDS, SQLiteRetriever
+from .session_state import (
+    format_resumed_question,
+    match_project_selection,
+    next_session_state,
+    parse_session_state,
+    serialize_session_state,
+    validate_session_state,
+)
 from .timeline import build_timeline
 
 
@@ -55,6 +63,7 @@ EVENT_AUTHORITY_QUESTION = re.compile(
 PENDING_KINDS = {"proposal", "suspected_rule_change"}
 RESOLVING_KINDS = {"owner_decision", "cancellation"}
 PROJECT_CLARIFICATION_REASONS = {"evidence_conflict", "scope_unresolved"}
+PENDING_CLARIFICATION_REASONS = PROJECT_CLARIFICATION_REASONS | {"work_scope_unresolved"}
 
 
 def _cst_time(timestamp):
@@ -159,6 +168,7 @@ class ContextualQuestion(BaseModel):
     action: Literal["new", "continue", "clarify"]
     query: QueryText = ""
     project_id: str | None = None
+    project_ids: IdentifierList = Field(default_factory=list)
 
 
 class Resolution(BaseModel):
@@ -320,6 +330,10 @@ class Turn(TypedDict, total=False):
     project_first: bool
     pending_project: dict | None
     confirmed_project: str
+    confirmed_projects: list[str]
+    matched_pending_projects: list[dict]
+    session_state: dict | None
+    session_state_reset: str
     continued_from_run_id: str
     request_type: str
     work_reason: str
@@ -516,7 +530,7 @@ class AnswerService:
 
     def _conversation_intake(self, actor, conversation_id):
         if conversation_id is None:
-            return None, [], None
+            return None, [], None, None
         with self.store.database.connect() as connection:
             rows = connection.execute("""
                 SELECT id, json_extract(record, '$.question') AS question,
@@ -533,17 +547,26 @@ class AnswerService:
                 FROM qa_runs WHERE conversation_id = ? AND actor_id = ?
                 ORDER BY created_at DESC, rowid DESC LIMIT ?
             """, (conversation_id, actor["id"], MAX_INTAKE_TURNS)).fetchall()
+            session_row = connection.execute(
+                "SELECT session_state FROM chat_sessions WHERE conversation_id = ? AND actor_id = ?",
+                (conversation_id, actor["id"]),
+            ).fetchone()
         if not rows:
             raise StoreError(404, "not_found")
+        raw_session_state = parse_session_state(session_row["session_state"]) if session_row else None
         latest = next((row for row in rows if row["status"] != "failed"), rows[0])
         followup = None
         pending = None
         if latest["status"] == "clarify":
             followup = "work_scope_clarification" if latest["reason"] == "work_scope_unresolved" else "clarification"
-            if latest["reason"] in PROJECT_CLARIFICATION_REASONS:
-                pending = {"run_id": latest["id"], "question": latest["pending_question"] or latest["question"],
-                           "candidate_project_ids": json.loads(latest["candidates"] or "[]"),
-                           "knowledge_at": latest["requested_at"]}
+            if latest["reason"] in PENDING_CLARIFICATION_REASONS:
+                pending = {
+                    "kind": "work_scope" if latest["reason"] == "work_scope_unresolved" else "project_scope",
+                    "run_id": latest["id"],
+                    "question": latest["pending_question"] or latest["question"],
+                    "candidate_project_ids": json.loads(latest["candidates"] or "[]"),
+                    "knowledge_at": latest["requested_at"],
+                }
         elif latest["status"] in {"answered", "insufficient_evidence", "pending_confirmation"}:
             followup = "work"
 
@@ -557,11 +580,11 @@ class AnswerService:
                     half = MAX_INTAKE_MESSAGE_CHARS // 2
                     content = content[:half] + "…" + content[-(half - 1):]
                 recent_messages.append({"role": role, "content": content})
-        return followup, recent_messages, pending
+        return followup, recent_messages, pending, raw_session_state
 
     def _classify_request(self, state, followup, recent_messages, *, pending=None):
-        if pending and self._is_pending_project_selection(state, pending):
-            return {"request_type": "work", "work_reason": "work_followup"}
+        if pending and (matched := self._matched_pending_projects(state, pending)):
+            return {"request_type": "work", "work_reason": "work_followup", "matched_pending_projects": matched}
         task = "classify_request"
         try:
             decision = RequestClassification.model_validate(self._complete(state, task, {
@@ -591,18 +614,17 @@ class AnswerService:
             result["scope_issue"] = {"reason": "work_scope_unresolved", "candidate_project_ids": []}
         return result
 
-    def _is_pending_project_selection(self, state, pending):
+    def _matched_pending_projects(self, state, pending):
         try:
             scope = self._fix_work_scope(state)
         except StoreError as error:
             if error.status != 404:
                 raise
-            return False
+            return []
         with measure("auth"), self.store.database.connect() as connection:
             catalog = self._scope_catalog(connection, {**state, **scope})
-        project = _exact_project_selection(state["question"], catalog)
-        candidates = pending["candidate_project_ids"]
-        return bool(project and (not candidates or project["id"] in candidates))
+        candidates = pending.get("candidate_project_ids") or None
+        return match_project_selection(state["question"], catalog, candidate_project_ids=candidates)
 
     def _route(self, state):
         if state["search_first"]:
@@ -828,9 +850,16 @@ class AnswerService:
             catalog = self._scope_catalog(connection, state)
 
         candidates = [project for project in pending["candidate_project_ids"] if project in projects] if pending else []
-        if pending and (project := _exact_project_selection(question, catalog)):
-            resolved = f"关于{project['name']}，{pending['question']}"
-            return self._resume_project_question(state, pending, project["id"], resolved)
+        if pending:
+            matched = state.get("matched_pending_projects") or match_project_selection(
+                question, catalog, candidate_project_ids=candidates or None,
+            )
+            if matched and all(
+                item["id"] in projects and (not candidates or item["id"] in candidates) for item in matched
+            ):
+                compare = len(matched) > 1 and bool(PROJECT_COMPARISON.search(question))
+                resolved = format_resumed_question(matched, pending["question"], compare=compare)
+                return self._resume_project_question(state, pending, [item["id"] for item in matched], resolved)
 
         task = "contextualize_question"
         payload = {
@@ -856,8 +885,14 @@ class AnswerService:
         query = decision.query.strip()
         named = self._named_projects(question, catalog)
         if decision.action == "continue" and 0 < len(query) <= MAX_MODEL_QUERY_LENGTH:
-            if pending and named == {decision.project_id}:
-                return self._resume_project_question(state, pending, decision.project_id, query)
+            chosen = list(dict.fromkeys([
+                *decision.project_ids,
+                *([decision.project_id] if decision.project_id else []),
+            ]))
+            if pending and chosen and named == set(chosen) and all(
+                pid in projects and (not candidates or pid in candidates) for pid in chosen
+            ):
+                return self._resume_project_question(state, pending, chosen, query)
             if not pending and (not named or named == self._named_projects(query, catalog)):
                 return {"question": query, "query": query, "latest_question": question}
             if not pending and named:
@@ -865,9 +900,15 @@ class AnswerService:
         return {"projects": [], "scope_issue": {"reason": "scope_unresolved", "candidate_project_ids": candidates}}
 
     @staticmethod
-    def _resume_project_question(state, pending, project, query):
-        update = {"question": query, "query": query, "confirmed_project": project,
-                  "continued_from_run_id": pending["run_id"]}
+    def _resume_project_question(state, pending, project_ids, query):
+        locked = [project_ids] if isinstance(project_ids, str) else list(dict.fromkeys(project_ids))
+        update = {
+            "question": query, "query": query,
+            "confirmed_projects": locked,
+            "continued_from_run_id": pending["run_id"],
+        }
+        if len(locked) == 1:
+            update["confirmed_project"] = locked[0]
         if pending["knowledge_at"] and not state["requested_time"] and not TIME_ANCHOR.search(state["question"]):
             applies_at = datetime.fromisoformat(pending["knowledge_at"]).timestamp()
             update.update(snapshot=(state["snapshot"][0], applies_at), requested_time=True)
@@ -966,6 +1007,10 @@ class AnswerService:
             if role_ceiling is not None:
                 self._require_projects(connection, state["actor"], projects, role_ceiling=role_ceiling)
             catalog = self._scope_catalog(connection, state)
+        confirmed = state.get("confirmed_projects")
+        if confirmed and all(project in projects for project in confirmed):
+            locked = list(dict.fromkeys(confirmed))
+            return {"projects": locked, "history": self._scope_history(state, locked)}
         if state.get("confirmed_project") in projects:
             locked = [state["confirmed_project"]]
             return {"projects": locked, "history": self._scope_history(state, locked)}
@@ -1679,9 +1724,10 @@ class AnswerService:
             state["on_event"] = on_event
         if mode == "harness" and (include_steps or on_event is not None):
             state["processing_steps"] = []
+        raw_session_state = None
         if classify:
             intake_id = None if initial_turn else conversation_id
-            followup, recent_messages, pending = self._conversation_intake(actor, intake_id)
+            followup, recent_messages, pending, raw_session_state = self._conversation_intake(actor, intake_id)
             state["intake_message_count"] = len(recent_messages)
             classify_step = self._processing_step(
                 "request_classification",
@@ -1691,12 +1737,27 @@ class AnswerService:
             if state.get("request_type") == "work":
                 authorize_step = self._processing_step("authorization_scope", self._fix_work_scope)
                 state.update(authorize_step(state))
-                state["pending_project"] = pending
+                pending_for_turn = (
+                    None
+                    if pending and pending.get("kind") == "work_scope" and state.get("work_reason") != "work_followup"
+                    else pending
+                )
+                state["pending_project"] = pending_for_turn
                 selected = state["selected"]
         with self.store.database.connect() as connection:
             revision = self.store.database.revision(connection) if snapshot_revision is None else snapshot_revision
         snapshot = (revision, applies_at)
         state["snapshot"] = snapshot
+        if raw_session_state is not None:
+            if selected:
+                validated_state, reset_reason = validate_session_state(
+                    raw_session_state, set(selected), current_revision=revision,
+                )
+                state["session_state"] = validated_state
+                if reset_reason:
+                    state["session_state_reset"] = reset_reason
+            else:
+                state["session_state"] = raw_session_state
         intake_reply = state.get("intake_reply")
         work = not state.get("failure") and intake_reply is None
         if work and conversation_id and not initial_turn:
@@ -1777,8 +1838,10 @@ class AnswerService:
             record["resolved_question"] = state["question"]
         if state.get("continued_from_run_id"):
             record["continued_from_run_id"] = state["continued_from_run_id"]
+        if state.get("session_state_reset"):
+            record["session_state_reset"] = state["session_state_reset"]
         if (classify and status == "clarify" and state["scope_issue"]
-                and state["scope_issue"]["reason"] in PROJECT_CLARIFICATION_REASONS):
+                and state["scope_issue"]["reason"] in PENDING_CLARIFICATION_REASONS):
             pending = state.get("pending_project")
             record["pending_project_question"] = pending["question"] if pending else question
         if search_first:
@@ -1807,6 +1870,24 @@ class AnswerService:
                 "INSERT INTO qa_runs VALUES (?, ?, ?, ?, ?)",
                 (run_id, conversation, actor["id"], time(), json.dumps(record, ensure_ascii=False)),
             )
+            if conversation.startswith("chat:") and not failure:
+                updated_state = next_session_state(
+                    state.get("session_state"),
+                    status=status,
+                    request_type=state.get("request_type"),
+                    scope_issue=state["scope_issue"],
+                    projects=state["projects"],
+                    selected=selected,
+                    pending_question=record.get("pending_project_question") or question,
+                    run_id=run_id,
+                    knowledge_at=iso_time(state["snapshot"][1]) if state["requested_time"] else None,
+                    citations=citations,
+                    revision=state["snapshot"][0],
+                )
+                connection.execute(
+                    "UPDATE chat_sessions SET session_state = ? WHERE conversation_id = ? AND actor_id = ?",
+                    (serialize_session_state(updated_state), conversation, actor["id"]),
+                )
         if failure:
             failure.run_id = run_id
             failure.evidence = [{key: item[key] for key in fields} for item in evidence.values()]

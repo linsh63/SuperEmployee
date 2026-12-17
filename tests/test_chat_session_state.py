@@ -1,0 +1,371 @@
+import json
+import sqlite3
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+from fastapi.testclient import TestClient
+
+from harness.backend import create_app
+from harness.backend.chat import Chat
+from harness.backend.storage import Database
+from harness.qa.session_state import (
+    derive_active_scope,
+    match_project_selection,
+    validate_session_state,
+)
+
+
+class FakeEmbeddings:
+    name = "session-state-fixture"
+
+    def embed(self, texts):
+        return [[1.0] for _ in texts]
+
+
+class ScriptedModel:
+    name = "session-state-fixture"
+
+    def __init__(self):
+        self.calls = []
+        self.handler = None
+
+    def complete(self, task, payload):
+        self.calls.append((task, payload))
+        if self.handler is not None:
+            handled = self.handler(task, payload)
+            if handled is not None:
+                return handled
+        if task == "classify_request":
+            return {"action": "work", "work_reason": "team_evidence"}
+        if task == "contextualize_question":
+            return {"action": "new", "query": ""}
+        if task == "interpret":
+            return {"intent": "current"}
+        if task == "select_projects":
+            return {"action": "insufficient", "project_ids": [], "scope_reference": "underspecified"}
+        if task == "respond":
+            evidence = payload.get("evidence") or []
+            if not evidence:
+                return {"status": payload.get("required_status") or "insufficient_evidence",
+                        "answer": "现有资料不足以确定答案。", "citation_ids": []}
+            return {
+                "status": payload.get("required_status") or "answered",
+                "answer_parts": [
+                    {"text": item["text"].splitlines()[-1], "citation_ids": [item["id"]]}
+                    for item in evidence[:2]
+                ],
+            }
+        if task == "review_answer_citations":
+            return {
+                "parts": [
+                    {"part_index": idx, "citation_ids": part["citation_ids"]}
+                    for idx, part in enumerate(payload.get("parts", []))
+                ],
+                "requirements": [],
+                "additions": [],
+            }
+        raise AssertionError(f"unexpected task: {task}")
+
+
+class SessionStateUnitTests(unittest.TestCase):
+    def setUp(self):
+        self.catalog = [
+            {"id": "p618", "name": "618 大促上线", "aliases": ["618项目", "618大促"]},
+            {"id": "pflag", "name": "旗舰店季度推广", "aliases": ["旗舰店"]},
+            {"id": "pother", "name": "实体服务接口重构", "aliases": ["接口重构"]},
+        ]
+
+    def test_match_project_selection_single_multi_and_non_selection_sentences(self):
+        self.assertEqual([p["id"] for p in match_project_selection("618 大促上线", self.catalog)], ["p618"])
+        self.assertEqual([p["id"] for p in match_project_selection("查一下 618大促。", self.catalog)], ["p618"])
+        self.assertEqual(
+            [p["id"] for p in match_project_selection("对比 618 大促上线 和 旗舰店季度推广", self.catalog)],
+            ["p618", "pflag"],
+        )
+        self.assertEqual(
+            [p["id"] for p in match_project_selection("618项目、旗舰店", self.catalog)],
+            ["p618", "pflag"],
+        )
+        # Full new questions mentioning a project name must NOT be misclassified as pure slot selection.
+        self.assertEqual(match_project_selection("旗舰店季度推广的10月目标是多少？", self.catalog), [])
+        self.assertEqual(match_project_selection("实体服务接口重构新增返回什么状态码？", self.catalog), [])
+        self.assertEqual(match_project_selection("先不用了。", self.catalog), [])
+
+    def test_match_project_selection_respects_candidate_filter(self):
+        self.assertEqual(
+            match_project_selection("实体服务接口重构", self.catalog, candidate_project_ids=["p618", "pflag"]),
+            [],
+        )
+        self.assertEqual(
+            [p["id"] for p in match_project_selection("618 大促上线", self.catalog, candidate_project_ids=["p618", "pflag"])],
+            ["p618"],
+        )
+
+    def test_validate_session_state_resets_on_revocation_and_clears_stale_working_refs(self):
+        state = {
+            "version": 1,
+            "phase": "grounded",
+            "active_scope": derive_active_scope(["p618", "pflag"], ["shared", "p618", "pflag", "pother"]),
+            "pending": {
+                "kind": "project_scope",
+                "run_id": "r1",
+                "original_question": "预算是多少？",
+                "candidate_project_ids": ["p618", "pflag"],
+                "knowledge_at": None,
+            },
+            "working_refs": {
+                "knowledge_revision": 10,
+                "project_ids": ["p618", "pflag"],
+                "chunk_ids": ["s1:0", "s2:0"],
+                "source_ids": ["s1", "s2"],
+            },
+        }
+        # Revision bump clears working_refs but preserves still-authorized active_scope.
+        bumped, reason = validate_session_state(state, {"shared", "p618", "pflag", "pother"}, current_revision=11)
+        self.assertIsNone(reason)
+        self.assertIsNone(bumped["working_refs"])
+        self.assertEqual(bumped["active_scope"]["project_ids"], ["p618", "pflag"])
+
+        # Access revocation on one project in active_scope forces full rollback to idle.
+        revoked, reason = validate_session_state(state, {"shared", "p618"}, current_revision=10)
+        self.assertEqual(reason, "access_revoked")
+        self.assertEqual(revoked["phase"], "idle")
+        self.assertIsNone(revoked["active_scope"])
+        self.assertIsNone(revoked["working_refs"])
+        self.assertEqual(revoked["pending"]["candidate_project_ids"], ["p618"])
+
+
+class ChatSessionStateIntegrationTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory()))
+        self.model = ScriptedModel()
+        app = create_app(self.root, qa_model=self.model, embedder=FakeEmbeddings())
+        self.store = app.state.store
+        self.qa = app.state.qa
+        self.chat = Chat(self.store, self.qa)
+        self.client = self.enterContext(TestClient(app))
+
+        self.owner_token = self._account("owner")
+        self.actor = self.store.authenticate(self.owner_token)
+        self.team = self._call("POST", "/teams", expected=201, json={"name": "产品研发部", "description": "核心协作团队"})
+        self.team_id = self.team["id"]
+        self.p618 = self._create_project("618 大促上线", "grp-618")
+        self.pflag = self._create_project("旗舰店季度推广", "grp-flagship")
+        self.pother = self._create_project("实体服务接口重构", "grp-entity")
+
+        self.s618 = self._ingest(self.p618, "618方案.md", "618 大促上线活动计划预算总额为 10000 元。")
+        self.sflag = self._ingest(self.pflag, "旗舰店指标.md", "旗舰店季度推广预算为 5000 元，10 月目标 2 个活动。")
+        self.sother = self._ingest(self.pother, "接口测试.md", "实体服务接口重构新增返回 201 Created。")
+
+    def _account(self, name):
+        email = f"{name}@example.com"
+        self.store.create_user(email, "Password123!")
+        return self.store.login(email, "Password123!")
+
+    def _call(self, method, path, token=None, expected=200, **kwargs):
+        response = self.client.request(
+            method, "/api/v1" + path,
+            headers={"Authorization": "Bearer " + (token or self.owner_token)}, **kwargs,
+        )
+        self.assertEqual(response.status_code, expected, response.text)
+        return response.json() if response.content else None
+
+    def _create_project(self, name, group_id):
+        created = self._call("POST", f"/teams/{self.team_id}/projects", expected=201, json={
+            "name": name,
+            "description": name,
+            "bound_group_ids": [group_id],
+            "new_external_groups": [{
+                "id": group_id,
+                "platform": "feishu",
+                "platformLabel": "飞书",
+                "groupName": name + "群",
+                "isMultiProject": False,
+            }],
+        })
+        project_id = created["id"]
+        with self.store.database.connect(write=True) as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO memberships(user_id, project_id, role) VALUES (?, ?, 'owner')",
+                (self.actor["id"], project_id),
+            )
+            self.store.database.bump_access_revision(conn)
+        return project_id
+
+    def _ingest(self, project_id, filename, content):
+        source = self._call("POST", f"/projects/{project_id}/sources", expected=202, json={
+            "filename": filename, "content": content, "visibility": "project",
+        })
+        while self.store.process_next():
+            pass
+        while self.qa.retriever.index_next():
+            pass
+        return source["id"]
+
+    def _session_state(self, session_id, actor_id=None):
+        with self.store.database.connect() as conn:
+            row = conn.execute(
+                "SELECT session_state FROM chat_sessions WHERE id = ? AND actor_id = ?",
+                (session_id, actor_id or self.actor["id"]),
+            ).fetchone()
+        self.assertIsNotNone(row)
+        return json.loads(row["session_state"]) if row["session_state"] else None
+
+    def test_work_scope_clarification_resumes_on_single_project_without_deadlock(self):
+        def handler(task, payload):
+            if task == "classify_request" and payload["question"] == "这个项目的预算是多少？":
+                return {"action": "clarify", "reply": "你指的是哪个项目？请告诉我项目名称。"}
+            if task == "classify_request" and payload["question"] == "618 大促上线":
+                raise AssertionError("deterministic project selection should bypass classify_request")
+            return None
+
+        self.model.handler = handler
+        turn1 = self.chat.ask(self.actor, self.team_id, "s-single", "这个项目的预算是多少？", "req-1")
+        self.assertEqual(turn1["status"], "clarify")
+        state1 = self._session_state("s-single")
+        self.assertEqual(state1["phase"], "awaiting_clarification")
+        self.assertEqual(state1["pending"]["kind"], "work_scope")
+        self.assertEqual(state1["pending"]["original_question"], "这个项目的预算是多少？")
+
+        self.model.calls.clear()
+        turn2 = self.chat.ask(self.actor, self.team_id, "s-single", "618 大促上线", "req-2")
+        self.assertEqual(turn2["status"], "answered")
+        self.assertEqual([c["source_id"] for c in turn2["citations"]], [self.s618])
+        called_tasks = [task for task, _ in self.model.calls]
+        self.assertNotIn("classify_request", called_tasks)
+        self.assertNotIn("contextualize_question", called_tasks)
+
+        state2 = self._session_state("s-single")
+        self.assertEqual(state2["phase"], "grounded")
+        self.assertEqual(state2["active_scope"], {"kind": "single", "project_ids": [self.p618]})
+        self.assertIsNone(state2["pending"])
+        self.assertEqual(state2["working_refs"]["project_ids"], [self.p618])
+        self.assertEqual(state2["working_refs"]["source_ids"], [self.s618])
+
+    def test_clarification_resumes_on_multi_project_selection_reply(self):
+        def handler(task, payload):
+            if task == "classify_request" and payload["question"] == "这几个项目的预算分别是多少？":
+                return {"action": "clarify", "reply": "请说明你想查哪几个项目的预算。"}
+            if task == "classify_request" and "对比" in payload["question"]:
+                raise AssertionError("deterministic multi-project selection should bypass classify_request")
+            return None
+
+        self.model.handler = handler
+        turn1 = self.chat.ask(self.actor, self.team_id, "s-multi", "这几个项目的预算分别是多少？", "req-m1")
+        self.assertEqual(turn1["status"], "clarify")
+
+        self.model.calls.clear()
+        turn2 = self.chat.ask(self.actor, self.team_id, "s-multi", "对比 618 大促上线 和 旗舰店季度推广", "req-m2")
+        self.assertEqual(turn2["status"], "answered")
+        cited_sources = {c["source_id"] for c in turn2["citations"]}
+        self.assertEqual(cited_sources, {self.s618, self.sflag})
+        called_tasks = [task for task, _ in self.model.calls]
+        self.assertNotIn("classify_request", called_tasks)
+        self.assertNotIn("contextualize_question", called_tasks)
+
+        state2 = self._session_state("s-multi")
+        self.assertEqual(state2["phase"], "grounded")
+        self.assertEqual(state2["active_scope"], {"kind": "multi", "project_ids": [self.p618, self.pflag]})
+        self.assertIsNone(state2["pending"])
+
+    def test_new_full_question_after_work_scope_clarification_does_not_merge_old_pending(self):
+        def handler(task, payload):
+            if task == "classify_request" and payload["question"] == "帮我看一下。":
+                return {"action": "clarify", "reply": "你想查团队里的哪件事？"}
+            if task == "classify_request":
+                return {"action": "work", "work_reason": "team_evidence"}
+            return None
+
+        self.model.handler = handler
+        turn1 = self.chat.ask(self.actor, self.team_id, "s-new", "帮我看一下。", "req-n1")
+        self.assertEqual(turn1["status"], "clarify")
+
+        self.model.calls.clear()
+        question2 = "旗舰店季度推广的10月目标是多少？"
+        turn2 = self.chat.ask(self.actor, self.team_id, "s-new", question2, "req-n2")
+        self.assertEqual(turn2["status"], "answered")
+        run2 = self.qa.run(self.actor, turn2["run_id"])
+        self.assertNotIn("continued_from_run_id", run2)
+        self.assertEqual(run2["retrieval"][0]["query"], question2)
+        self.assertEqual(self._session_state("s-new")["active_scope"]["project_ids"], [self.pflag])
+
+    def test_social_reply_preserves_grounded_state_while_cancellation_clears_pending(self):
+        self.chat.ask(self.actor, self.team_id, "s-social", "618 大促上线的预算多少？", "req-s1")
+        grounded = self._session_state("s-social")
+        self.assertEqual(grounded["phase"], "grounded")
+
+        self.model.handler = lambda task, payload: (
+            {"action": "reply", "reply": "不客气！"} if task == "classify_request" else None
+        )
+        self.chat.ask(self.actor, self.team_id, "s-social", "谢谢", "req-s2")
+        after_social = self._session_state("s-social")
+        self.assertEqual(after_social, grounded)
+
+        # In awaiting_clarification, a cancellation reply clears pending.
+        self.model.handler = lambda task, payload: (
+            {"action": "clarify", "reply": "你想查哪个项目？"}
+            if task == "classify_request" and payload["question"] == "预算是多少？"
+            else ({"action": "reply", "reply": "好的，先不查了。"} if task == "classify_request" else None)
+        )
+        self.chat.ask(self.actor, self.team_id, "s-cancel", "预算是多少？", "req-c1")
+        self.assertEqual(self._session_state("s-cancel")["phase"], "awaiting_clarification")
+        self.chat.ask(self.actor, self.team_id, "s-cancel", "先不用了。", "req-c2")
+        after_cancel = self._session_state("s-cancel")
+        self.assertEqual(after_cancel["phase"], "idle")
+        self.assertIsNone(after_cancel["pending"])
+
+    def test_revoking_project_access_forces_session_state_rollback(self):
+        member_token = self._account("member")
+        member_actor = self.store.authenticate(member_token)
+        self._call("POST", "/teams/join", member_token, json={"invite_code": self.team["inviteCode"]})
+        with self.store.database.connect(write=True) as conn:
+            conn.execute("INSERT OR REPLACE INTO memberships(user_id, project_id, role) VALUES (?, ?, 'member')",
+                         (member_actor["id"], self.p618))
+            conn.execute("INSERT OR REPLACE INTO memberships(user_id, project_id, role) VALUES (?, ?, 'member')",
+                         (member_actor["id"], self.pflag))
+            self.store.database.bump_access_revision(conn)
+
+        self.chat.ask(member_actor, self.team_id, "s-revoke", "对比 618 大促上线 和 旗舰店季度推广 的预算", "req-r1")
+        before = self._session_state("s-revoke", member_actor["id"])
+        self.assertEqual(before["active_scope"]["project_ids"], [self.p618, self.pflag])
+
+        # Revoke pflag access before next turn.
+        with self.store.database.connect(write=True) as conn:
+            conn.execute("DELETE FROM memberships WHERE user_id = ? AND project_id = ?",
+                         (member_actor["id"], self.pflag))
+            self.store.database.bump_access_revision(conn)
+        turn2 = self.chat.ask(member_actor, self.team_id, "s-revoke", "618 大促上线的预算多少？", "req-r2")
+        self.assertEqual(turn2["status"], "answered")
+        run2 = self.qa.run(member_actor, turn2["run_id"])
+        self.assertEqual(run2["session_state_reset"], "access_revoked")
+        after = self._session_state("s-revoke", member_actor["id"])
+        self.assertEqual(after["active_scope"]["project_ids"], [self.p618])
+
+    def test_legacy_chat_sessions_table_migrates_session_state_column(self):
+        with TemporaryDirectory() as legacy_dir:
+            legacy_root = Path(legacy_dir)
+            db_path = legacy_root / "harness.sqlite3"
+            conn = sqlite3.connect(db_path)
+            conn.executescript("""
+                CREATE TABLE users (id TEXT PRIMARY KEY, email TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL, is_admin INTEGER NOT NULL DEFAULT 0);
+                CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT NOT NULL);
+                CREATE TABLE teams (id TEXT PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL, shared_project_id TEXT NOT NULL UNIQUE, invite_code TEXT NOT NULL UNIQUE, created_at REAL NOT NULL);
+                CREATE TABLE chat_sessions (
+                    id TEXT NOT NULL, actor_id TEXT NOT NULL, team_id TEXT NOT NULL,
+                    conversation_id TEXT NOT NULL UNIQUE, title TEXT NOT NULL,
+                    title_pending INTEGER NOT NULL DEFAULT 0, updated_at REAL NOT NULL,
+                    deleted_at REAL, lease_token TEXT, lease_until REAL,
+                    PRIMARY KEY(actor_id, id)
+                );
+            """)
+            conn.close()
+            db = Database(legacy_root)
+            with db.connect() as migrated:
+                cols = {row[1] for row in migrated.execute("PRAGMA table_info(chat_sessions)")}
+            self.assertIn("session_state", cols)
+
+
+if __name__ == "__main__":
+    unittest.main()

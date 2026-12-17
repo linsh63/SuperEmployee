@@ -258,7 +258,7 @@ class Database:
                     "feishu_group_states": {"resumed_at":"REAL"},
                     "runtime": {"access_revision": "INTEGER NOT NULL DEFAULT 0", "team_revision":"INTEGER NOT NULL DEFAULT 0", "content_revision":"INTEGER NOT NULL DEFAULT 0"},
                     "team_project_creation_requests": {"target_project_id": "TEXT REFERENCES projects(id)"},
-                    "chat_sessions": {"title_pending": "INTEGER NOT NULL DEFAULT 0"},
+                    "chat_sessions": {"title_pending": "INTEGER NOT NULL DEFAULT 0", "session_state": "TEXT"},
                     "change_regressions": {"queue_ms": "REAL", "duration_ms": "REAL"},
                     "task_dispatches": {"queue_ms": "REAL", "duration_ms": "REAL"},
                     "qa_chunks": {"char_start": "INTEGER", "char_end": "INTEGER"},
