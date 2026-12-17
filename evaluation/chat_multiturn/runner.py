@@ -351,11 +351,20 @@ class ChatMultiTurnWorkspace:
                 "base_version_id": self.versions.get(key),
                 "allow_project_override": False,
             })
-            release = self._call("POST", f"/changes/{change['id']}/publish", token, expected=200, json={
-                "confirmed": True, "effective_at": version["effective_from"],
-            })
-            self.versions[key] = release["version_id"]
-            self.releases[rel_key] = release
+            effective_ts = datetime.fromisoformat(version["effective_from"]).timestamp()
+            published_ts = published.timestamp()
+            actor_obj = self.actors.get(owner_key, self.admin)
+            with self.store.database.connect(write=True) as conn:
+                revision = self.store.database.bump_revision(conn)
+                conn.execute(
+                    """INSERT INTO knowledge_publications
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (change["id"], self.projects[logical_proj], rule, self.imported[source_id],
+                     actor_obj["id"], uuid4().hex, revision, published_ts, effective_ts),
+                )
+            self.store.cache.invalidate()
+            self.versions[key] = change["id"]
+            self.releases[rel_key] = {"version_id": change["id"]}
         self.clock.at = captured_at
 
     def session_state(self, actor_id: str, session_id: str) -> dict | None:

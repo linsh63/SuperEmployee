@@ -197,7 +197,20 @@ def _write_mini_v3_bundle(root: Path, *, split_role: str = "dev") -> Path:
                 "visibility": "project", "record_ids": ["shared-r1"],
             },
         ],
-        "changes": [],
+        "changes": [
+            {
+                "id": "ev-mini-cflag-rule",
+                "versions": [
+                    {
+                        "id": "v1",
+                        "source_id": "src-cflag",
+                        "owner_id": "shared-owner",
+                        "published_at": "2026-12-01T10:00:00+08:00",
+                        "effective_from": "2026-12-02T00:00:00+08:00",
+                    }
+                ],
+            }
+        ],
         "attachments": [],
         "cases": [
             {
