@@ -244,6 +244,7 @@ class Database:
             with connection:
                 connection.execute("BEGIN IMMEDIATE")
                 self._ensure_outbox(connection)
+                self._ensure_schedule_reviews(connection)
                 view = connection.execute("SELECT sql FROM sqlite_master WHERE name = 'feishu_meeting_archives'").fetchone()
                 if view and ("feishu_live_meeting_projects" not in view[0] or "f.status = 'imported'" not in view[0]):
                     connection.execute("DROP VIEW feishu_meeting_archives")
@@ -311,6 +312,57 @@ class Database:
             connection.execute(OUTBOX_TABLE)
         for index in OUTBOX_INDEXES:
             connection.execute(index)
+
+    @staticmethod
+    def _ensure_schedule_reviews(connection):
+        table = connection.execute("SELECT sql FROM sqlite_master WHERE name = 'schedule_reviews'").fetchone()
+        if not table or "'rejected'" in table[0]:
+            return
+        columns = {row[1] for row in connection.execute("PRAGMA table_info(schedule_reviews)")}
+        created_expr = "created_revision" if "created_revision" in columns else "0"
+        reviewed_expr = "reviewed_revision" if "reviewed_revision" in columns else "NULL"
+        connection.execute("PRAGMA legacy_alter_table = ON")
+        try:
+            connection.execute("ALTER TABLE schedule_reviews RENAME TO schedule_reviews_old")
+            connection.execute("""
+                CREATE TABLE schedule_reviews (
+                    id TEXT PRIMARY KEY,
+                    team_id TEXT NOT NULL REFERENCES teams(id),
+                    project_id TEXT NOT NULL REFERENCES projects(id),
+                    source_id TEXT NOT NULL REFERENCES sources(id),
+                    source_digest TEXT NOT NULL,
+                    statement TEXT NOT NULL,
+                    quote TEXT NOT NULL,
+                    subject TEXT NOT NULL,
+                    rule_key TEXT NOT NULL,
+                    base_version_id TEXT REFERENCES knowledge_publications(version_id),
+                    content_digest TEXT NOT NULL,
+                    status TEXT NOT NULL CHECK (status IN ('pending','approved','rejected','superseded')),
+                    queued_at REAL NOT NULL,
+                    reviewed_at REAL,
+                    created_revision INTEGER NOT NULL DEFAULT 0,
+                    reviewed_revision INTEGER,
+                    error TEXT,
+                    version_id TEXT REFERENCES knowledge_publications(version_id),
+                    UNIQUE(source_id, source_digest, content_digest)
+                )
+            """)
+            connection.execute(f"""
+                INSERT INTO schedule_reviews (
+                    id,team_id,project_id,source_id,source_digest,statement,quote,subject,rule_key,
+                    base_version_id,content_digest,status,queued_at,reviewed_at,created_revision,
+                    reviewed_revision,error,version_id
+                )
+                SELECT id,team_id,project_id,source_id,source_digest,statement,quote,subject,rule_key,
+                       base_version_id,content_digest,status,queued_at,reviewed_at,{created_expr},
+                       {reviewed_expr},error,version_id
+                FROM schedule_reviews_old
+            """)
+            connection.execute("DROP TABLE schedule_reviews_old")
+            connection.execute("CREATE INDEX IF NOT EXISTS schedule_reviews_pending ON schedule_reviews(team_id,status,queued_at,id)")
+            connection.execute("CREATE INDEX IF NOT EXISTS schedule_reviews_completed ON schedule_reviews(team_id,status,reviewed_at DESC,id DESC)")
+        finally:
+            connection.execute("PRAGMA legacy_alter_table = OFF")
 
     @contextmanager
     def connect(self, *, write=False):

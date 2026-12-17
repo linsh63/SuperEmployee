@@ -8,7 +8,7 @@ from unicodedata import normalize
 
 from harness.backend.knowledge import iso_time
 from harness.backend.store import StoreError, identifier
-from harness.backend.teams import team_role
+from harness.backend.teams import directory_profile, team_role
 from .intake import project_team
 
 
@@ -142,7 +142,10 @@ class ReviewService:
 
     def _votes(self, connection, row):
         votes = []
-        for entry in connection.execute('SELECT * FROM schedule_votes WHERE review_id=?', (row['id'],)):
+        for entry in connection.execute(
+            'SELECT * FROM schedule_votes WHERE review_id=? ORDER BY updated_at ASC, user_id ASC',
+            (row['id'],),
+        ):
             try:
                 voter = self.store.actor_by_id(connection, entry['user_id'])
                 self._read(connection, voter, row['id'])
@@ -151,17 +154,111 @@ class ReviewService:
             votes.append(entry)
         return votes
 
+    def _serialize_votes(self, connection, team_id, entries):
+        serialized = []
+        for entry in entries:
+            profile = directory_profile(connection, entry['user_id'], team_id)
+            if profile and profile['display_name']:
+                name = profile['display_name']
+            else:
+                user_row = connection.execute('SELECT email FROM users WHERE id=?', (entry['user_id'],)).fetchone()
+                name = user_row['email'].split('@', 1)[0] if user_row else entry['user_id'][:8]
+            color = (profile['avatar_color'] if profile and profile['avatar_color'] else None) or 'primary'
+            serialized.append({
+                'user_id': entry['user_id'],
+                'user_name': name,
+                'avatar_text': name[:1] or '?',
+                'avatar_color': color,
+                'vote': 'agree' if entry['vote'] == 1 else 'oppose',
+                'voted_at': iso_time(entry['updated_at']),
+            })
+        return serialized
+
+    def _source_meta(self, connection, actor, row, source):
+        team_row = connection.execute('SELECT shared_project_id FROM teams WHERE id=?', (row['team_id'],)).fetchone()
+        if team_row and team_row['shared_project_id'] == row['project_id']:
+            project_name = '通用'
+        else:
+            proj = connection.execute('SELECT name FROM projects WHERE id=?', (row['project_id'],)).fetchone()
+            project_name = proj['name'] if proj else row['project_id']
+        meta = connection.execute("""
+            SELECT c.id AS container_id, c.name AS container_name, c.kind AS container_kind,
+                   meeting.provider AS meeting_provider,
+                   archive.id AS group_archive_id, archive_group.name AS archive_name,
+                   si.id AS space_item_id, si.title AS space_item_title
+            FROM sources s
+            LEFT JOIN space_sources ss ON ss.source_id = s.id
+            LEFT JOIN space_items si ON si.id = ss.item_id AND si.deleted_at IS NULL
+            LEFT JOIN source_projections sp ON sp.source_id = s.id AND sp.retired = 0
+            LEFT JOIN segments seg ON seg.id = sp.segment_id
+            LEFT JOIN containers c ON c.id = seg.container_id
+            LEFT JOIN feishu_meeting_archives meeting ON meeting.container_id = c.id AND meeting.active = 1
+            LEFT JOIN room_messages rm ON rm.container_id = c.id
+            LEFT JOIN feishu_room_origins ro ON ro.room_id = rm.room_id
+            LEFT JOIN feishu_group_archives archive ON archive.team_id = ro.team_id
+                AND archive.app_id = ro.app_id AND archive.tenant_id = ro.tenant_id
+                AND archive.chat_id = ro.chat_id
+            LEFT JOIN team_groups archive_group ON archive_group.id = archive.chat_id AND archive_group.team_id = archive.team_id
+            WHERE s.id = ?
+            LIMIT 1
+        """, (source['id'],)).fetchone()
+        source_kind = 'document'
+        source_title = source['name']
+        source_space_item_id = source['id']
+        if meta:
+            if meta['space_item_id']:
+                source_kind = 'document'
+                source_title = meta['space_item_title'] or source['name']
+                source_space_item_id = meta['space_item_id']
+            elif meta['meeting_provider']:
+                source_kind = 'meeting'
+                source_title = (meta['container_name'] or source['name']).removesuffix('.json')
+                source_space_item_id = meta['container_id']
+            elif meta['group_archive_id']:
+                source_kind = 'group_chat'
+                source_title = (
+                    f"{meta['archive_name']} · 群聊归档"
+                    if meta['archive_name']
+                    else (meta['container_name'] or source['name'])
+                )
+                source_space_item_id = meta['group_archive_id']
+            elif meta['container_kind'] in ('meeting', 'chat'):
+                source_kind = 'meeting' if meta['container_kind'] == 'meeting' else 'group_chat'
+                roles = self.store._project_roles(connection, actor)
+                container_projects = connection.execute(
+                    'SELECT project_id FROM container_projects WHERE container_id = ?',
+                    (meta['container_id'],),
+                ).fetchall()
+                if meta['container_name'] and all(p[0] in roles for p in container_projects):
+                    source_title = meta['container_name']
+                source_space_item_id = source['id']
+        return {
+            'project_name': project_name,
+            'source_kind': source_kind,
+            'source_title': source_title,
+            'source_space_item_id': source_space_item_id,
+        }
+
     def _detail(self, connection, actor, key):
-        row, _ = self._read(connection, actor, key)
-        # Effective vote totals freeze on approval. Later membership changes still
-        # gate reads, but cannot reverse an already completed decision.
-        if row['status'] == 'approved':
+        row, source = self._read(connection, actor, key)
+        # Effective vote totals and voter records freeze once decided (approved/rejected).
+        # Later membership changes still gate reads, but cannot reverse a completed decision.
+        if row['status'] in ('approved', 'rejected'):
             event = connection.execute("""SELECT detail FROM schedule_audit
-                WHERE review_id=? AND operation='approved' ORDER BY id DESC LIMIT 1""", (key,)).fetchone()
-            counts = json.loads(event['detail'])
+                WHERE review_id=? AND operation=? ORDER BY id DESC LIMIT 1""", (key, row['status'])).fetchone()
+            counts = json.loads(event['detail']) if event else {'agree': 0, 'oppose': 0}
+            if isinstance(counts.get('votes'), list):
+                vote_records = counts['votes']
+            else:
+                raw_votes = connection.execute(
+                    'SELECT * FROM schedule_votes WHERE review_id=? ORDER BY updated_at ASC, user_id ASC',
+                    (key,),
+                ).fetchall()
+                vote_records = self._serialize_votes(connection, row['team_id'], raw_votes)
         else:
             votes = self._votes(connection, row)
             counts = {'agree': sum(v['vote'] == 1 for v in votes), 'oppose': sum(v['vote'] == -1 for v in votes)}
+            vote_records = self._serialize_votes(connection, row['team_id'], votes)
         mine = connection.execute('SELECT vote FROM schedule_votes WHERE review_id=? AND user_id=?',
                                   (key, actor['id'])).fetchone()
         publication = connection.execute('SELECT source_id FROM schedule_review_publications WHERE review_id=?', (key,)).fetchone()
@@ -178,13 +275,16 @@ class ReviewService:
                 evidence_count += int(evidence_source['status']=='ready' and evidence_source['digest']==evidence['source_digest'])
             except StoreError:
                 continue
+        source_meta = self._source_meta(connection, actor, row, source)
         return {**{name: row[name] for name in ('id','team_id','project_id','source_id','statement','quote','subject',
                                                'content_digest','status','error','version_id')},
+                **source_meta,
                 'queued_at': iso_time(row['queued_at']),
                 'reviewed_at': iso_time(row['reviewed_at']) if row['reviewed_at'] is not None else None,
                 'agree_count': counts['agree'], 'oppose_count': counts['oppose'],
                 'net_votes': counts['agree'] - counts['oppose'], 'required_net_votes': 2,
                 'evidence_count': evidence_count,
+                'votes': vote_records,
                 'my_vote': ('agree' if mine['vote'] == 1 else 'oppose') if mine else None,
                 'matter_id': matter['matter_id'] if matter else None,
                 'candidate_source_id': publication['source_id'] if publication else None,
@@ -303,7 +403,8 @@ class ReviewService:
             counts = {'agree':sum(v['vote'] == 1 for v in votes),'oppose':sum(v['vote'] == -1 for v in votes)}
             if counts['agree'] - counts['oppose'] >= 2:
                 self._publish(connection,actor,row,source)
-                self._audit(connection,key,actor['id'],'approved',counts)
+                frozen = {**counts, 'votes': self._serialize_votes(connection, row['team_id'], votes)}
+                self._audit(connection,key,actor['id'],'approved',frozen)
                 for member in connection.execute('SELECT user_id FROM team_members WHERE team_id=?',(row['team_id'],)):
                     try:
                         recipient = self.store.actor_by_id(connection,member['user_id'])
@@ -312,11 +413,39 @@ class ReviewService:
                         continue
                     connection.execute('INSERT OR IGNORE INTO schedule_notices VALUES (?,?,?)',
                                        (key,recipient['id'],self.clock()))
+            elif counts['oppose'] - counts['agree'] >= 2:
+                stamp = self.clock()
+                revision = self.store.database.bump_revision(connection)
+                connection.execute(
+                    "UPDATE schedule_reviews SET status='rejected',reviewed_at=?,reviewed_revision=? WHERE id=?",
+                    (stamp, revision, key),
+                )
+                frozen = {**counts, 'votes': self._serialize_votes(connection, row['team_id'], votes)}
+                self._audit(connection, key, actor['id'], 'rejected', frozen)
             self.store.database.bump_revision(connection)
             response = self._detail(connection,actor,key)
             connection.execute('INSERT INTO schedule_vote_requests VALUES (?,?,?,?,?,?)',
                 (actor['id'],request_id,key,content_hash,value,json.dumps(response,ensure_ascii=False)))
         self.store.cache.invalidate()
+        return response
+
+    def withdraw_vote(self, actor, key, *, content_hash=None):
+        with self.store.database.connect(write=True) as connection:
+            row, _ = self._read(connection, actor, key)
+            if content_hash is not None and content_hash != row['content_digest']:
+                raise StoreError(409, 'review_content_changed')
+            if row['status'] != 'pending':
+                raise StoreError(409, 'review_locked')
+            deleted = connection.execute(
+                'DELETE FROM schedule_votes WHERE review_id=? AND user_id=?',
+                (key, actor['id']),
+            ).rowcount
+            if deleted:
+                self._audit(connection, key, actor['id'], 'vote_withdrawn', {'content_digest': row['content_digest']})
+                self.store.database.bump_revision(connection)
+            response = self._detail(connection, actor, key)
+        if deleted:
+            self.store.cache.invalidate()
         return response
 
     def acknowledge(self, actor, key):

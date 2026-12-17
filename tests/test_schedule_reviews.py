@@ -391,6 +391,108 @@ class ScheduleReviewTests(ScheduleFixture):
         result = self.call('POST',f"/changes/{change['id']}/publish",body={'confirmed':True},status=409)
         self.assertEqual(result['code'],'member_review_required')
 
+    def test_two_net_oppose_votes_reject_and_lock_without_publishing(self):
+        item = self.review()
+        first = self.vote(item, self.users[1], -1)
+        self.assertEqual((first['status'], first['net_votes'], first['oppose_count']), ('pending', -1, 1))
+        second = self.vote(item, self.users[2], -1)
+        self.assertEqual((second['status'], second['net_votes'], second['oppose_count']), ('rejected', -2, 2))
+        self.assertIsNotNone(second['reviewed_at'])
+        self.assertIsNone(second['published_source_id'])
+        self.assertIsNone(second['version_id'])
+        self.assertEqual([v['user_id'] for v in second['votes']], [self.users[1]['id'], self.users[2]['id']])
+        self.assertTrue(all(v['vote'] == 'oppose' and v['user_name'] and v['voted_at'] for v in second['votes']))
+        self.vote(item, self.users[3], 1, status=409)
+        self.call('DELETE', f"/schedule/reviews/{item['id']}/votes", self.users[1], status=409)
+        reviewed = self.call('GET', f'/teams/{self.team}/schedule/reviews?status=reviewed')['items']
+        self.assertEqual([r['id'] for r in reviewed], [item['id']])
+        self.assertEqual(reviewed[0]['status'], 'rejected')
+        with self.store.database.connect() as conn:
+            self.assertEqual(conn.execute('SELECT COUNT(*) FROM knowledge_publications').fetchone()[0], 0)
+        listing = self.call('GET', f'/space/items?team_id={self.team}', self.users[1])
+        self.assertNotIn(item['candidate_source_id'], {entry['id'] for entry in listing})
+
+    def test_vote_withdraw_while_pending_updates_counts_and_is_idempotent(self):
+        item = self.review()
+        voted = self.vote(item, self.users[1], 1)
+        self.assertEqual((voted['agree_count'], voted['my_vote']), (1, 'agree'))
+        self.assertEqual(len(voted['votes']), 1)
+        self.call('DELETE', f"/schedule/reviews/{item['id']}/votes?content_digest={'0'*64}", self.users[1], status=409)
+        withdrawn = self.call('DELETE', f"/schedule/reviews/{item['id']}/votes?content_digest={item['content_digest']}", self.users[1])
+        self.assertEqual((withdrawn['agree_count'], withdrawn['net_votes'], withdrawn['my_vote']), (0, 0, None))
+        self.assertEqual(withdrawn['votes'], [])
+        again = self.call('DELETE', f"/schedule/reviews/{item['id']}/votes", self.users[1])
+        self.assertEqual(again['votes'], [])
+        # Can vote again after withdraw and reach approval cleanly.
+        self.vote(item, self.users[1], 1)
+        approved = self.vote(item, self.users[2], 1)
+        self.assertEqual(approved['status'], 'approved')
+        self.assertEqual(len(approved['votes']), 2)
+        self.call('DELETE', f"/schedule/reviews/{item['id']}/votes", self.users[1], status=409)
+
+    def test_source_meta_returns_kind_title_and_space_item_id(self):
+        document = self.call('POST', '/space/documents', body={
+            'team_id': self.team, 'title': '预算权重变更说明',
+            'content': '提议将预算执行率考核权重改为20%。', 'tags': ['财务项目'],
+        }, status=201)
+        while self.store.process_next(): pass
+        while self.app.state.qa.retriever.index_next(): pass
+        self.assertTrue(self.app.state.writing.process_next())
+        while self.store.process_next(): pass
+        while self.app.state.qa.retriever.index_next(): pass
+        item = self.call('GET', f'/teams/{self.team}/schedule/reviews')['items'][0]
+        self.assertEqual(item['project_name'], '财务项目')
+        self.assertEqual(item['source_kind'], 'document')
+        self.assertEqual(item['source_title'], '预算权重变更说明')
+        self.assertEqual(item['source_space_item_id'], document['id'])
+        rev = self.call('GET', '/auth/access-revision')
+        self.assertIn('schedule_revision', rev)
+        self.assertGreater(rev['schedule_revision'], 0)
+
+    def test_legacy_schedule_reviews_schema_migrates_for_rejected_preserving_fk(self):
+        import sqlite3
+        from harness.backend.store import BackendStore
+        item = self.review()
+        self.vote(item, self.users[1], -1)
+        # Simulate pre-upgrade DB whose schedule_reviews CHECK lacked 'rejected'.
+        with sqlite3.connect(self.root / 'harness.sqlite3') as conn:
+            conn.execute('PRAGMA foreign_keys = OFF')
+            conn.execute('PRAGMA legacy_alter_table = ON')
+            conn.execute('ALTER TABLE schedule_reviews RENAME TO schedule_reviews_new')
+            conn.execute("""
+                CREATE TABLE schedule_reviews (
+                    id TEXT PRIMARY KEY,
+                    team_id TEXT NOT NULL REFERENCES teams(id),
+                    project_id TEXT NOT NULL REFERENCES projects(id),
+                    source_id TEXT NOT NULL REFERENCES sources(id),
+                    source_digest TEXT NOT NULL,
+                    statement TEXT NOT NULL,
+                    quote TEXT NOT NULL,
+                    subject TEXT NOT NULL,
+                    rule_key TEXT NOT NULL,
+                    base_version_id TEXT REFERENCES knowledge_publications(version_id),
+                    content_digest TEXT NOT NULL,
+                    status TEXT NOT NULL CHECK (status IN ('pending','approved','superseded')),
+                    queued_at REAL NOT NULL,
+                    reviewed_at REAL,
+                    created_revision INTEGER NOT NULL DEFAULT 0,
+                    reviewed_revision INTEGER,
+                    error TEXT,
+                    version_id TEXT REFERENCES knowledge_publications(version_id),
+                    UNIQUE(source_id, source_digest, content_digest)
+                )
+            """)
+            conn.execute('INSERT INTO schedule_reviews SELECT * FROM schedule_reviews_new')
+            conn.execute('DROP TABLE schedule_reviews_new')
+            conn.execute('PRAGMA legacy_alter_table = OFF')
+        restarted = BackendStore(self.root)
+        with restarted.database.connect() as conn:
+            self.assertEqual(conn.execute('PRAGMA foreign_key_check').fetchall(), [])
+            sql = conn.execute("SELECT sql FROM sqlite_master WHERE name='schedule_reviews'").fetchone()[0]
+            self.assertIn("'rejected'", sql)
+        rejected = self.vote(item, self.users[2], -1)
+        self.assertEqual(rejected['status'], 'rejected')
+
 
 if __name__ == '__main__':
     unittest.main()

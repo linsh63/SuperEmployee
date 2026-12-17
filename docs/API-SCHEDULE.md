@@ -61,6 +61,7 @@ python -m harness.schedule writing-window-retry WINDOW_ID
 | POST | `/teams/{team_id}/schedule/reviews` | 根据可读原文显式创建审核候选，返回 201 |
 | GET | `/schedule/reviews/{review_id}` | 获取陈述、引文、票数及本人处理情况 |
 | POST | `/schedule/reviews/{review_id}/votes` | 同意／反对 |
+| DELETE | `/schedule/reviews/{review_id}/votes` | 待审期间撤回本人表态（可选 `content_digest` 校验） |
 | POST | `/schedule/reviews/{review_id}/reconsiderations` | 对已通过事项发起具有新内容或来源的复议，返回 201 |
 | GET | `/teams/{team_id}/schedule/notifications` | 获取分配给当前成员的变更知悉通知 |
 | POST | `/schedule/reviews/{review_id}/acknowledgement` | 确认本人已知悉，重复提交保持同一确认时间 |
@@ -76,9 +77,9 @@ python -m harness.schedule writing-window-retry WINDOW_ID
 | `limit` | 每页 1～100 条，默认 50 |
 | `cursor` | 使用上页返回的 `next_cursor`，须沿用相同团队、状态及项目筛选 |
 
-返回为 `{ "items": [...], "next_cursor": null }`。相同时间以 ID 保持确定次序。每项包含 `id`、`team_id`、`project_id`、`source_id`、`statement`、`quote`、`subject`、`content_digest`、`status`、时间、`agree_count`、`oppose_count`、`net_votes`、`my_vote`、`required_net_votes`、`candidate_source_id`、`published_source_id`、`version_id` 和 `acknowledged_at`。
+返回为 `{ "items": [...], "next_cursor": null }`。相同时间以 ID 保持确定次序。每项包含 `id`、`team_id`、`project_id`、`project_name`、`source_id`、`source_kind`、`source_title`、`source_space_item_id`、`statement`、`quote`、`subject`、`content_digest`、`status`、时间、`agree_count`、`oppose_count`、`net_votes`、`votes`（可见成员的表态明细，结案后冻结）、`my_vote`、`required_net_votes`、`candidate_source_id`、`published_source_id`、`version_id` 和 `acknowledged_at`。
 
-审核状态为 `pending / approved / superseded`。`superseded` 表示原文或适用来源失效。撤权后列表只返回当前可见项目及原文。审核的知悉进度按人保存。
+审核状态为 `pending / approved / rejected / superseded`。净赞成票达到 2 时通过并锁定发布；净反对票达到 2 时归为 `rejected`（未通过并锁定，不发布至知识库）；`superseded` 表示原文或适用来源失效。撤权后列表只返回当前可见项目及原文。审核的知悉进度按人保存。
 
 投票请求示例如下。
 
@@ -90,7 +91,7 @@ python -m harness.schedule writing-window-retry WINDOW_ID
 }
 ```
 
-`vote` 可为 `agree` 或 `oppose`。同一成员在待审期间可以更新自己的票。原请求重放返回原回执；界面可重新获取详情查看最新整体结果。净赞成票达到 2 时通过并锁定。后续普通投票返回 `review_locked`，异议使用复议入口。未达到阈值时保持待审，初版未设自动驳回阈值。
+`vote` 可为 `agree` 或 `oppose`。同一成员在待审期间可以更新自己的票，或调用 `DELETE /schedule/reviews/{review_id}/votes` 撤回本人表态。原请求重放返回原回执；界面可重新获取详情查看最新整体结果。净赞成票达到 2 时通过并锁定，净反对票达到 2 时归为未通过（`rejected`）并锁定；锁定后后续普通投票或撤票均返回 `review_locked`，已通过事项的异议使用复议入口。
 
 显式创建和复议的请求如下。
 

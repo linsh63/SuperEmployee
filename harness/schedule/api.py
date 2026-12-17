@@ -51,6 +51,10 @@ def schedule_routes(reviews, writing, current_user, personal=None):
     def vote(review_id: str, body: VoteInput, actor: Actor):
         return reviews.vote(actor,review_id,vote=body.vote,content_hash=body.content_digest,request_id=body.request_id)
 
+    @router.delete('/schedule/reviews/{review_id}/votes')
+    def withdraw_vote(review_id: str, actor: Actor, content_digest: str | None=Query(None,min_length=64,max_length=64)):
+        return reviews.withdraw_vote(actor,review_id,content_hash=content_digest)
+
     @router.post('/schedule/reviews/{review_id}/acknowledgement')
     def acknowledge(review_id: str, actor: Actor):
         return reviews.acknowledge(actor,review_id)

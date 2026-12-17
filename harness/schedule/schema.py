@@ -43,7 +43,7 @@ CREATE TABLE IF NOT EXISTS schedule_reviews (
     rule_key TEXT NOT NULL,
     base_version_id TEXT REFERENCES knowledge_publications(version_id),
     content_digest TEXT NOT NULL,
-    status TEXT NOT NULL CHECK (status IN ('pending','approved','superseded')),
+    status TEXT NOT NULL CHECK (status IN ('pending','approved','rejected','superseded')),
     queued_at REAL NOT NULL,
     reviewed_at REAL,
     created_revision INTEGER NOT NULL DEFAULT 0,

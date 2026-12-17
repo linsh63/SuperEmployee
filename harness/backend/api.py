@@ -368,8 +368,8 @@ def create_app(data_dir: Path, *, rate_limit=60, qa_model=None, embedder=None, k
     @api.get("/auth/access-revision")
     def access_revision(actor: Actor):
         with store.database.connect() as conn:
-            row=conn.execute("SELECT access_revision,team_revision,content_revision FROM runtime WHERE singleton=1").fetchone()
-            return {"revision":row[0],"team_revision":row[1],"content_revision":row[2]}
+            row=conn.execute("SELECT access_revision,team_revision,content_revision,revision FROM runtime WHERE singleton=1").fetchone()
+            return {"revision":row[0],"team_revision":row[1],"content_revision":row[2],"schedule_revision":row[3]}
 
     @api.post("/auth/logout", status_code=204, dependencies=[Depends(current_user)])
     def logout(credentials: Annotated[HTTPAuthorizationCredentials, Depends(bearer)]):
