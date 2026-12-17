@@ -3,6 +3,12 @@
 from __future__ import annotations
 
 from collections import defaultdict
+import re
+
+
+def _bigrams(text: str) -> set[str]:
+    compact = "".join(re.findall(r"[\u4e00-\u9fffA-Za-z0-9]+", text or ""))
+    return {compact[i:i + 2] for i in range(len(compact) - 1)}
 
 
 BUCKETS = (
@@ -304,25 +310,32 @@ def build_chat_multiturn_suite(suite: dict, *, buckets: tuple[str, ...] | None =
 
     # 5. Insufficient-evidence Turn 1 -> elliptical Turn 2 follow-up (tests S2 non-answered carryover).
     if "insufficient_followup" in selected_buckets:
-        added = 0
-        seen_projects = set()
+        candidates = []
         for case in coref_cases:
             targets = _target_projects(case)
-            if len(targets) != 1 or targets[0] in seen_projects:
+            if len(targets) != 1:
                 continue
             target = targets[0]
             snap = case["request"]["snapshot_id"]
-            insuff_list = insufficient_by_project_snap.get((target, snap))
+            insuff_list = insufficient_by_project_snap.get((target, snap)) or []
             if not insuff_list:
                 continue
-            insuff = insuff_list[0]
+            ref_bg = _bigrams(case["request"]["prior_turns"][0]["question"]) | _bigrams(case["request"]["question"])
+            best_insuff = max(insuff_list, key=lambda item: (len(ref_bg & _bigrams(item["request"]["question"])), item["id"]))
+            overlap = len(ref_bg & _bigrams(best_insuff["request"]["question"]))
+            candidates.append((overlap, target, best_insuff, case))
+        candidates.sort(key=lambda row: (-row[0], row[2]["id"], row[3]["id"]))
+        seen_projects = set()
+        for _overlap, target, insuff, case in candidates:
+            if target in seen_projects:
+                continue
             seen_projects.add(target)
             scenarios.append({
                 "id": f"chat-insuff-{insuff['id']}-to-{case['id']}",
                 "bucket": "insufficient_followup",
                 "source_case_id": case["id"],
                 "actor_id": case["request"]["actor_id"],
-                "snapshot_id": snap,
+                "snapshot_id": case["request"]["snapshot_id"],
                 "turns": [
                     {
                         "question": insuff["request"]["question"],
@@ -337,8 +350,7 @@ def build_chat_multiturn_suite(suite: dict, *, buckets: tuple[str, ...] | None =
                     },
                 ],
             })
-            added += 1
-            if added >= 2:
+            if len(seen_projects) >= 2:
                 break
 
     # 6. Mid-session permission revocation forces deterministic rollback & prevents leakage.
