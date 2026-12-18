@@ -14,8 +14,44 @@ from harness.backend.teams import directory_profile
 from .service import OperatingMemoryService, _quote_in_text
 
 
-EXTRACT_PROMPT_VERSION = "operating-memory-m1-v2"
+EXTRACT_PROMPT_VERSION = "operating-memory-m1-v3"
+EXTRACT_MAX_TOKENS = 2800
 LEASE_SECONDS = 300
+
+_UNCHANGED_STRIP_CHARS = " \t\r\n。.;；,，!！()（）[]【】\"'“”‘’"
+_UNCHANGED_VALUES = frozenset({
+    "不变",
+    "仍不变",
+    "暂不变",
+    "依然不变",
+    "保持不变",
+    "仍保持不变",
+    "暂保持不变",
+    "继续保持不变",
+    "维持不变",
+    "无变化",
+    "无变更",
+    "未变化",
+    "未变更",
+    "沿用原规定",
+    "沿用旧规",
+    "沿用原有规定",
+    "维持原状",
+    "维持原规定",
+    "维持原样",
+    "保持原样",
+    "同前",
+    "照旧",
+    "unchanged",
+    "no change",
+    "remains unchanged",
+    "stays the same",
+})
+
+
+def _is_unchanged_noop_value(value: str) -> bool:
+    normalized = (value or "").strip(_UNCHANGED_STRIP_CHARS).lower()
+    return normalized in _UNCHANGED_VALUES
 
 EXTRACTION_PROMPT = """你是企业项目运行记忆提取器。仅从给定的单份项目资料中抽取结构化的【业务状态/依赖关系】与【明确成员职责】，用于后台冲突检测和状态跟踪。
 
@@ -29,7 +65,8 @@ EXTRACTION_PROMPT = """你是企业项目运行记忆提取器。仅从给定的
    - 若无指向实体，`object` 与 `object_type` 均填 `null`。
 5. 完整保留适用范围与例外条件到 `condition`（例如“外包采购不适用”），禁止丢弃限定条件。
 6. `role_memories` 仅当原文明确指明某成员的职责/任务/流程分工，且能对应到 `project_members` 中的真实 `user_id` 时才输出；无法匹配真实 `user_id` 时不得编造。
-7. 若资料无值得沉淀的长期状态或职责，返回空数组 `{"assertions": [], "role_memories": []}`。
+7. 若原文仅声明某项既有规则“保持不变 / 维持不变 / 沿用原规定 / 无变化”，不要输出该条 assertion，避免用“不变”误覆盖旧值。
+8. 面对较长手册或综合制度文档，最多提炼 10 条最核心的长期业务状态或依赖关系，保持陈述精炼；若资料无值得沉淀的长期状态或职责，返回空数组 `{"assertions": [], "role_memories": []}`。
 
 输出严格 JSON：
 {
@@ -350,7 +387,7 @@ class OperatingMemoryExtractor:
         error_code: str | None = None
         try:
             raw_out, raw_usage = self.model.complete_json(
-                "extract_operating_memory", EXTRACTION_PROMPT, payload, max_tokens=2000
+                "extract_operating_memory", EXTRACTION_PROMPT, payload, max_tokens=EXTRACT_MAX_TOKENS
             )
             usage_dict = _normalize_usage(raw_usage, perf_counter() - started)
             parsed = parse_extraction_output(raw_out)
@@ -411,7 +448,7 @@ class OperatingMemoryExtractor:
             valid_member_ids = {m["user_id"] for m in members}
             valid_assertions = []
             for item in parsed.assertions:
-                if not _quote_in_text(item.quote, raw_text):
+                if not _quote_in_text(item.quote, raw_text) or _is_unchanged_noop_value(item.value):
                     continue
                 valid_assertions.append({
                     "subject": item.subject,

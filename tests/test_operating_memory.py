@@ -28,6 +28,7 @@ class OperatingMemoryFixtureModel:
 
     def __init__(self):
         self.calls: list[tuple[str, dict]] = []
+        self.call_kwargs: list[tuple[str, dict]] = []
         self.extract_handler = None
         self.answer_handler = None
 
@@ -37,6 +38,7 @@ class OperatingMemoryFixtureModel:
 
     def complete_json(self, task, prompt, payload, **kwargs):
         self.calls.append((task, payload))
+        self.call_kwargs.append((task, dict(kwargs)))
         if task == "extract_operating_memory":
             if self.extract_handler is not None:
                 return self.extract_handler(payload)
@@ -1415,6 +1417,82 @@ class OperatingMemoryTests(unittest.TestCase):
         self.assertEqual(len(seen), 1)
         by_name = {e["name"]: e for e in seen[0]}
         self.assertEqual(by_name["采购免审额度"]["relations"], ["threshold"])
+
+    def test_extractor_skips_unchanged_noop_values_without_spurious_override(self):
+        s_old = self._add_source(
+            self.project_a,
+            "人才政策v1.md",
+            "新员工试用期为6个月。年假基数为10天。交通补贴标准为每月300元。",
+        )
+        e_prob = self.mem.record_assertions(
+            self.owner,
+            self.project_a,
+            s_old,
+            [
+                {"subject": "新员工试用期", "relation": "duration", "value": "6个月", "quote": "新员工试用期为6个月。"},
+                {"subject": "年假基数", "relation": "days", "value": "10天", "quote": "年假基数为10天。"},
+                {"subject": "交通补贴标准", "relation": "amount", "value": "每月300元", "quote": "交通补贴标准为每月300元。"},
+            ],
+        )["created_edge_ids"]
+
+        s_rev = self._add_source(
+            self.project_a,
+            "人才政策修订通知.md",
+            "本次修订：交通补贴标准调整为每月500元；新员工试用期保持不变。年假基数沿用原规定。",
+        )
+        self.model.extract_handler = lambda payload: (
+            {
+                "assertions": [
+                    {
+                        "subject": "新员工试用期",
+                        "subject_type": "policy",
+                        "relation": "duration",
+                        "value": "保持不变。",
+                        "quote": "新员工试用期保持不变。",
+                    },
+                    {
+                        "subject": "年假基数",
+                        "subject_type": "policy",
+                        "relation": "days",
+                        "value": "沿用原规定",
+                        "quote": "年假基数沿用原规定。",
+                    },
+                    {
+                        "subject": "交通补贴标准",
+                        "subject_type": "policy",
+                        "relation": "amount",
+                        "value": "每月500元",
+                        "quote": "交通补贴标准调整为每月500元",
+                    },
+                ],
+                "role_memories": [],
+            },
+            {"prompt_tokens": 80, "completion_tokens": 40, "total_tokens": 120},
+        )
+        self.extractor.enqueue_manual(self.owner, self.project_a, s_rev)
+        self.assertTrue(self.extractor.process_next())
+
+        idx = self.call("GET", f"/projects/{self.project_a}/operating-memory/index", self.member)
+        by_subj = {s["subject"]: s["value"] for s in idx["states"]}
+        # Unchanged clauses MUST keep their original values and NOT trigger spurious conflicts!
+        self.assertEqual(by_subj["新员工试用期"], "6个月")
+        self.assertEqual(by_subj["年假基数"], "10天")
+        # Real changed clause MUST update and emit exactly 1 direct_override conflict.
+        self.assertEqual(by_subj["交通补贴标准"], "每月500元")
+        self.assertEqual(len(idx["conflicts"]), 1)
+        self.assertEqual(idx["conflicts"][0]["conflict_kind"], "direct_override")
+        self.assertEqual(idx["conflicts"][0]["affected_edge_id"], e_prob[2])
+
+    def test_extractor_uses_expanded_max_tokens_budget_for_long_handbooks(self):
+        from harness.operating_memory.extractor import EXTRACT_MAX_TOKENS
+
+        s_handbook = self._add_source(self.project_a, "综合制度手册.md", "季度复盘截止日为每季末最后一周周五。")
+        self.extractor.enqueue_manual(self.owner, self.project_a, s_handbook)
+        self.assertTrue(self.extractor.process_next())
+        extract_kwargs = [kw for task, kw in self.model.call_kwargs if task == "extract_operating_memory"]
+        self.assertEqual(len(extract_kwargs), 1)
+        self.assertGreaterEqual(extract_kwargs[0].get("max_tokens", 0), 2800)
+        self.assertEqual(extract_kwargs[0].get("max_tokens"), EXTRACT_MAX_TOKENS)
 
 if __name__ == "__main__":
     unittest.main()
