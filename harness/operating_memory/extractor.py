@@ -22,7 +22,7 @@ EXTRACTION_PROMPT = """你是企业项目运行记忆提取器。仅从给定的
 硬性规则：
 1. 只能输出资料原文中明确出现的事实，严禁脑补或推断原文未写的细节。
 2. 每条 assertion 和 role_memory 必须携带 `quote`，且必须是原文中的逐字连续片段。
-3. 复用 `existing_entities` 中已有实体名称（如语义一致，保持完全相同的规范名称）；若原文同时出现该主体的常见简称或别称，填入 `subject_aliases`。
+3. 复用 `existing_entities` 中已有实体名称及其已有 `relations` 名称（如语义一致，保持完全相同的规范名称与 `relation`，避免同类属性换词导致断链）；若原文同时出现该主体的常见简称或别称，填入 `subject_aliases`。
 4. 严格区分【因果/引用依赖】与【普通归属关系】：
    - 当某项规则、配置或文档**依赖或引用**另一实体的值（例如“快递收货地址默认使用总部办公地址”“供应商模板引用快递收货地址”，一旦后者变更前者需同步核对）时，`relation` **必须统一填 `"depends_on"`**，并在 `object` 填写被依赖的规范实体名、`object_type` 填其类型。
    - 若仅为**普通归属、成员隶属或静态位置**（例如“老王属于研发部”“A项目位于北京”，对方变更并不直接导致本条失效），`relation` 使用 `belongs_to` / `member_of` / `located_in`，**禁止使用 `depends_on`**。
@@ -296,24 +296,37 @@ class OperatingMemoryExtractor:
             source_row = connection.execute("SELECT * FROM sources WHERE id = ?", (job["source_id"],)).fetchone()
             raw_text = self.store.blobs.path(job["source_digest"]).read_text(encoding="utf-8")
             # Entity catalog strictly scoped to the SAME (team_id, project_id, visibility) partition!
-            entities = [
-                {
+            entities = []
+            for r in connection.execute(
+                """
+                SELECT id, name, entity_type, aliases_json FROM memory_entities
+                WHERE team_id = ? AND project_id = ? AND visibility = ?
+                ORDER BY updated_at DESC LIMIT 40
+                """,
+                (job["team_id"], job["project_id"], job["visibility"]),
+            ).fetchall():
+                live_edges = [
+                    edge
+                    for edge in connection.execute(
+                        """
+                        SELECT * FROM memory_edges
+                        WHERE expired_at IS NULL AND (subject_entity_id = ? OR object_entity_id = ?)
+                        """,
+                        (r["id"], r["id"]),
+                    ).fetchall()
+                    if self.service._edge_sources_visible(connection, actor["id"], edge) is not None
+                ]
+                if not live_edges:
+                    continue
+                active_relations = list(dict.fromkeys(
+                    edge["relation"] for edge in live_edges if edge["subject_entity_id"] == r["id"]
+                ))[:6]
+                entities.append({
                     "name": r["name"],
                     "type": r["entity_type"],
                     "aliases": json.loads(r["aliases_json"]),
-                }
-                for r in connection.execute(
-                    """
-                    SELECT id, name, entity_type, aliases_json FROM memory_entities
-                    WHERE team_id = ? AND project_id = ? AND visibility = ?
-                    ORDER BY updated_at DESC LIMIT 40
-                    """,
-                    (job["team_id"], job["project_id"], job["visibility"]),
-                ).fetchall()
-                if any(self.service._edge_sources_visible(connection,actor['id'],edge) is not None
-                       for edge in connection.execute('''SELECT * FROM memory_edges WHERE expired_at IS NULL
-                           AND (subject_entity_id=? OR object_entity_id=?)''',(r['id'],r['id'])))
-            ]
+                    "relations": active_relations,
+                })
             members = []
             for m in connection.execute(
                 "SELECT m.user_id, m.role, u.email FROM memberships m JOIN users u ON u.id = m.user_id WHERE m.project_id = ?",

@@ -87,6 +87,9 @@ class ObservedChatModel:
         self.usage.append({"task": task, **(usage or {})})
         return out, usage or {}
 
+    def complete_json(self, task, instructions, data, *, max_tokens, **kwargs):
+        return self.inner.complete_json(task, instructions, data, max_tokens=max_tokens, **kwargs)
+
 
 def _source_publication_events(suite: dict):
     sources = {row["id"]: row for row in suite["sources"]}
@@ -131,7 +134,17 @@ def _source_publication_events(suite: dict):
 class ChatMultiTurnWorkspace:
     """Isolated Team + Chat workspace deterministically populated from a v3 suite."""
 
-    def __init__(self, stack: ExitStack, bundle: Path, suite: dict, model, embedder):
+    def __init__(
+        self,
+        stack: ExitStack,
+        bundle: Path,
+        suite: dict,
+        model,
+        embedder,
+        *,
+        operating_memory: bool = False,
+        operating_memory_noise_limit: int = 8,
+    ):
         self.bundle = bundle.resolve()
         self.suite = suite
         self.clock = ReplayClock()
@@ -143,6 +156,16 @@ class ChatMultiTurnWorkspace:
         self.store = self.app.state.store
         self.qa = self.app.state.qa
         self.chat = Chat(self.store, self.qa)
+        self.operating_memory = operating_memory
+        self.operating_memory_noise_limit = operating_memory_noise_limit
+        self.extracted_sources: set[str] = set()
+        self.noise_extracted_projects: set[str] = set()
+        self.noise_extracted_count = 0
+        self.memory_extract_log: list[dict] = []
+        if self.operating_memory:
+            epoch_clock = lambda: self.clock().timestamp()
+            self.app.state.operating_memory.clock = epoch_clock
+            self.app.state.operating_memory_extractor.clock = epoch_clock
         self.password = token_urlsafe(24)
 
         self.sources = {row["id"]: row for row in suite["sources"]}
@@ -361,6 +384,28 @@ class ChatMultiTurnWorkspace:
             self._index_records(source, backend_id)
             self.imported[source["id"]] = backend_id
             self.backend_sources[backend_id] = source
+            if self.operating_memory:
+                logical_proj = source["project_id"]
+                is_owners = source.get("visibility") == "owners"
+                is_noise = (
+                    not is_owners
+                    and source["id"] not in self.governed
+                    and logical_proj != SHARED_PROJECT
+                    and self.noise_extracted_count < self.operating_memory_noise_limit
+                    and logical_proj not in self.noise_extracted_projects
+                )
+                if is_owners or is_noise:
+                    if is_noise:
+                        self.noise_extracted_projects.add(logical_proj)
+                        self.noise_extracted_count += 1
+                    self._extract_operating_memory(
+                        backend_id,
+                        logical_source_id=source["id"],
+                        logical_project=logical_proj,
+                        trigger_kind="document_ready",
+                        actor_id=self.admin["id"],
+                        category="owners" if is_owners else "noise_doc",
+                    )
 
         for published, rule, order_idx, version, source_id in self.publications:
             if published > captured_at:
@@ -395,7 +440,109 @@ class ChatMultiTurnWorkspace:
             self.store.cache.invalidate()
             self.versions[key] = change["id"]
             self.releases[rel_key] = {"version_id": change["id"]}
+            if self.operating_memory:
+                self._extract_operating_memory(
+                    self.imported[source_id],
+                    logical_source_id=source_id,
+                    logical_project=logical_proj,
+                    trigger_kind="publication",
+                    actor_id=self.admin["id"],
+                    version_id=change["id"],
+                    category="publication",
+                )
         self.clock.at = captured_at
+
+    def _extract_operating_memory(
+        self,
+        backend_source_id: str,
+        *,
+        logical_source_id: str,
+        logical_project: str,
+        trigger_kind: str,
+        actor_id: str,
+        version_id: str | None = None,
+        category: str = "publication",
+    ):
+        if backend_source_id in self.extracted_sources:
+            return
+        self.extracted_sources.add(backend_source_id)
+        extractor = self.app.state.operating_memory_extractor
+        with self.store.database.connect(write=True) as conn:
+            job_id = extractor.enqueue_in_transaction(
+                conn, actor_id, backend_source_id, trigger_kind=trigger_kind, version_id=version_id
+            )
+        if not job_id:
+            return
+        while extractor.process_next():
+            pass
+        with self.store.database.connect() as conn:
+            row = conn.execute(
+                "SELECT status, error, usage_json FROM memory_extract_jobs WHERE id = ?",
+                (job_id,),
+            ).fetchone()
+        usage = json.loads(row["usage_json"]) if row and row["usage_json"] else {}
+        self.memory_extract_log.append({
+            "source_id": logical_source_id,
+            "backend_source_id": backend_source_id,
+            "project_id": logical_project,
+            "category": category,
+            "trigger_kind": trigger_kind,
+            "status": row["status"] if row else "missing",
+            "error": row["error"] if row else None,
+            "usage": usage,
+        })
+
+    def operating_memory_report(self) -> dict | None:
+        if not self.operating_memory:
+            return None
+        with self.store.database.connect() as conn:
+            entities_by_vis = dict(conn.execute(
+                "SELECT visibility, COUNT(*) FROM memory_entities GROUP BY visibility"
+            ).fetchall())
+            edges_by_status = dict(conn.execute(
+                "SELECT authority_status, COUNT(*) FROM memory_edges GROUP BY authority_status"
+            ).fetchall())
+            edges_by_vis = dict(conn.execute(
+                "SELECT visibility, COUNT(*) FROM memory_edges WHERE expired_at IS NULL GROUP BY visibility"
+            ).fetchall())
+            conflicts_by_kind = dict(conn.execute(
+                "SELECT conflict_kind, COUNT(*) FROM memory_conflicts WHERE status = 'open' GROUP BY conflict_kind"
+            ).fetchall())
+            roles_active = conn.execute(
+                "SELECT COUNT(*) FROM project_role_memories WHERE status = 'active' AND expired_at IS NULL"
+            ).fetchone()[0]
+            conflicts_rows = [
+                {
+                    "id": r["id"],
+                    "project_id": self.logical_projects.get(r["project_id"], r["project_id"]),
+                    "visibility": r["visibility"],
+                    "conflict_kind": r["conflict_kind"],
+                    "hop_distance": r["hop_distance"],
+                    "summary": r["summary"],
+                }
+                for r in conn.execute(
+                    "SELECT id, project_id, visibility, conflict_kind, hop_distance, summary FROM memory_conflicts WHERE status = 'open' ORDER BY hop_distance ASC, created_at DESC"
+                ).fetchall()
+            ]
+        return {
+            "jobs_total": len(self.memory_extract_log),
+            "jobs_completed": sum(1 for r in self.memory_extract_log if r["status"] == "completed"),
+            "jobs_failed": sum(1 for r in self.memory_extract_log if r["status"] == "failed"),
+            "jobs_skipped": sum(1 for r in self.memory_extract_log if r["status"] == "skipped"),
+            "prompt_tokens": sum(int((r["usage"] or {}).get("prompt_tokens") or 0) for r in self.memory_extract_log),
+            "completion_tokens": sum(int((r["usage"] or {}).get("completion_tokens") or 0) for r in self.memory_extract_log),
+            "reasoning_tokens": sum(int((r["usage"] or {}).get("reasoning_tokens") or 0) for r in self.memory_extract_log),
+            "total_tokens": sum(int((r["usage"] or {}).get("total_tokens") or 0) for r in self.memory_extract_log),
+            "total_seconds": round(sum(float((r["usage"] or {}).get("seconds") or 0.0) for r in self.memory_extract_log), 3),
+            "entities_by_visibility": entities_by_vis,
+            "edges_by_status": edges_by_status,
+            "active_edges_by_visibility": edges_by_vis,
+            "open_conflicts_by_kind": conflicts_by_kind,
+            "open_conflicts_total": len(conflicts_rows),
+            "roles_active": roles_active,
+            "open_conflicts": conflicts_rows,
+            "extract_runs": self.memory_extract_log,
+        }
 
     def session_state(self, actor_id: str, session_id: str) -> dict | None:
         with self.store.database.connect() as conn:
@@ -444,12 +591,17 @@ class ChatMultiTurnWorkspace:
                 for chunk in node.get(key, ())
             }
             context_chunks = {item["id"] for item in (trace["context_refs"] if trace else [])}
+            context_sources = {item["source_id"] for item in (trace["context_refs"] if trace else []) if item.get("source_id")}
             cited_chunks = {item["id"] for item in answer.get("citations") or []}
 
-            def _projects_for(chunk_set: set[str]) -> list[str]:
+            def _projects_for(chunk_set: set[str], extra_sources: set[str] | None = None) -> list[str]:
                 projs = set()
                 for cid in chunk_set:
                     src = self.backend_sources.get(cid.rsplit(":", 1)[0])
+                    if src:
+                        projs.add(src["project_id"])
+                for sid in (extra_sources or ()):
+                    src = self.backend_sources.get(sid)
                     if src:
                         projs.add(src["project_id"])
                 return sorted(projs)
@@ -461,7 +613,7 @@ class ChatMultiTurnWorkspace:
                 return sorted(recs)
 
             retrieved_projects = _projects_for(retrieved_chunks)
-            context_projects = _projects_for(context_chunks)
+            context_projects = _projects_for(context_chunks, context_sources)
             cited_projects = _projects_for(cited_chunks)
             cited_records = _records_for(cited_chunks)
             context_records = _records_for(context_chunks)
@@ -526,6 +678,8 @@ class ChatMultiTurnWorkspace:
                 "llm_calls": len(self.observed.tasks),
                 "retrieval_calls": len(self.searches),
                 "evidence_reused": bool((trace or {}).get("evidence_reused")),
+                "memory_context_ids": list((trace or {}).get("memory_context_ids") or ()),
+                "qa_tokens": sum(int(u.get("total_tokens") or 0) for u in self.observed.usage),
                 "latency_ms": latency_ms,
                 "session_phase": (state or {}).get("phase"),
                 "active_projects": active_logical,
@@ -688,6 +842,8 @@ def summarize_results(results: list[dict]) -> dict:
         "mean_llm_calls_per_turn": round(mean(t["llm_calls"] for t in all_turns), 2) if all_turns else 0.0,
         "mean_retrieval_calls_per_turn": round(mean(t["retrieval_calls"] for t in all_turns), 2) if all_turns else 0.0,
         "evidence_reused_turns": sum(bool(t.get("evidence_reused")) for t in all_turns),
+        "memory_context_turns": sum(bool(t.get("memory_context_ids")) for t in all_turns),
+        "mean_tokens_per_turn": round(mean(t.get("qa_tokens", 0) for t in all_turns), 1) if all_turns else 0.0,
         "mean_latency_ms": round(mean(t["latency_ms"] for t in all_turns), 1) if all_turns else 0.0,
         "bypass_turns_checked": len(bypass_turns),
         "by_bucket": bucket_summary,
@@ -711,6 +867,8 @@ def render_summary_markdown(report: dict) -> str:
         f"- Efficiency: mean LLM calls/turn = **{s['mean_llm_calls_per_turn']}**, "
         f"mean retrievals/turn = **{s['mean_retrieval_calls_per_turn']}**, "
         f"evidence-reused turns = **{s['evidence_reused_turns']}**, "
+        f"memory-context turns = **{s.get('memory_context_turns', 0)}**, "
+        f"mean tokens/turn = **{s.get('mean_tokens_per_turn', 0.0)}**, "
         f"mean latency = **{s['mean_latency_ms']} ms**",
         "",
         "| Bucket | Scenarios passed | Turns passed | Semantic pass | Planned judgments | Judged | Judge errors | Mean LLM calls | Mean retrievals | Mean latency (ms) |",
@@ -735,6 +893,17 @@ def render_summary_markdown(report: dict) -> str:
                         bad.append("required_evidence_cited")
                     reasons.append(f"T{t['turn_index']}({t['status']}): {','.join(bad)}")
             lines.append(f"- `{row['id']}` (`{row['bucket']}`): " + " ; ".join(reasons))
+    om = report.get("operating_memory")
+    if om:
+        lines.extend([
+            "",
+            "## Operating Memory Extraction & Conflict Audit (M1)",
+            "",
+            f"- Jobs: **{om['jobs_completed']}/{om['jobs_total']}** completed (failed={om['jobs_failed']}, skipped={om['jobs_skipped']})",
+            f"- Amortized extraction cost: **{om['total_tokens']:,} tokens** (prompt={om['prompt_tokens']:,}, completion={om['completion_tokens']:,}, reasoning={om['reasoning_tokens']:,}, seconds={om['total_seconds']}s)",
+            f"- Entities by visibility: `{om['entities_by_visibility']}` · Active edges by visibility: `{om['active_edges_by_visibility']}` · Edges by status: `{om['edges_by_status']}` · Active roles: **{om['roles_active']}**",
+            f"- Open conflicts: **{om['open_conflicts_total']}** (`{om['open_conflicts_by_kind']}`)",
+        ])
     lines.append("")
     return "\n".join(lines)
 
@@ -748,6 +917,8 @@ def run_chat_multiturn_eval(
     buckets: tuple[str, ...] | None = None,
     judge=None,
     allow_holdout: bool = False,
+    operating_memory: bool = False,
+    operating_memory_noise_limit: int = 8,
 ) -> dict:
     suite_path = bundle / "suite.json"
     suite = json.loads(suite_path.read_text(encoding="utf-8"))
@@ -761,8 +932,17 @@ def run_chat_multiturn_eval(
     manifest=build_run_manifest(bundle)
     (output/'run-manifest.json').write_text(json.dumps(manifest,ensure_ascii=False,indent=2)+'\n')
     results = []
+    om_report = None
     with ExitStack() as stack:
-        workspace = ChatMultiTurnWorkspace(stack, bundle, suite, model, embedder)
+        workspace = ChatMultiTurnWorkspace(
+            stack,
+            bundle,
+            suite,
+            model,
+            embedder,
+            operating_memory=operating_memory,
+            operating_memory_noise_limit=operating_memory_noise_limit,
+        )
         for scenario in ordered:
             workspace.advance(snapshots[scenario["snapshot_id"]])
             res = workspace.evaluate_scenario(scenario, judge=judge)
@@ -771,6 +951,7 @@ def run_chat_multiturn_eval(
             sem_tag = f" sem={res['semantic_pass']}" if res["semantic_pass"] is not None else ""
             print(f"[{status_tag}{sem_tag}] {res['bucket']} · {res['id']} "
                   f"(turns={len(res['turns'])}, llm_calls={[t['llm_calls'] for t in res['turns']]})", flush=True)
+        om_report = workspace.operating_memory_report()
 
     final_manifest=build_run_manifest(bundle)
     if any(final_manifest[key]!=manifest[key] for key in ('source_sha256','dataset_sha256','switches')):
@@ -788,6 +969,7 @@ def run_chat_multiturn_eval(
             if judge else None
         ),
         "summary": summarize_results(results),
+        "operating_memory": om_report,
         "scenarios": results,
     }
     (output / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

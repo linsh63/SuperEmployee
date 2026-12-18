@@ -1395,5 +1395,26 @@ class OperatingMemoryTests(unittest.TestCase):
         items_after = provider.fetch_context(self.member, [self.project_a], "谁负责财务采购？", snapshot=(rev2, self.now + 200.0))
         self.assertFalse(any("财务采购初审" in i.summary for i in items_after))
 
+    def test_extractor_passes_only_live_entity_relations_in_existing_entities(self):
+        s_live = self._add_source(self.project_a, "现行额度.md", "采购免审额度800元。")
+        s_recalled = self._add_source(self.project_a, "撤回额度.md", "采购免审额度旧版草稿。")
+        s_next = self._add_source(self.project_a, "新修订.md", "采购免审额度800元，外包也适用。")
+        self.mem.record_assertions(
+            self.owner, self.project_a, s_live,
+            [{"subject": "采购免审额度", "relation": "threshold", "value": "800元", "quote": "采购免审额度800元。"}],
+        )
+        self.mem.record_assertions(
+            self.owner, self.project_a, s_recalled,
+            [{"subject": "采购免审额度", "relation": "stale_rel", "value": "旧版草稿", "quote": "采购免审额度旧版草稿。"}],
+        )
+        self._recall_source(s_recalled)
+        seen = []
+        self.model.extract_handler = lambda payload: (seen.append(payload["existing_entities"]) or {"assertions": []}, {})
+        self.extractor.enqueue_manual(self.owner, self.project_a, s_next)
+        self.extractor.process_next()
+        self.assertEqual(len(seen), 1)
+        by_name = {e["name"]: e for e in seen[0]}
+        self.assertEqual(by_name["采购免审额度"]["relations"], ["threshold"])
+
 if __name__ == "__main__":
     unittest.main()

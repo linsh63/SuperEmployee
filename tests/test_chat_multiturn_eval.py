@@ -424,5 +424,48 @@ class BoundaryScoringTests(unittest.TestCase):
             self.assertNotEqual(first['dataset_sha256'],second['dataset_sha256'])
             self.assertEqual(first['source_sha256'],second['source_sha256'])
 
+    def test_chat_multiturn_eval_with_operating_memory_mode(self):
+        from unittest.mock import patch
+
+        class MemoryEnabledModel(ScriptedMultiTurnModel):
+            def complete_json(self, task, instructions, data, *, max_tokens, **kwargs):
+                self.calls.append((task, data))
+                text = (data.get("content") or "").strip()
+                snippet = next((line.strip() for line in text.splitlines() if line.strip() and not line.startswith("<!--")), "")
+                if not snippet:
+                    return {"assertions": [], "role_memories": []}, {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+                return {
+                    "assertions": [{
+                        "subject": data.get("source_name") or "项目条款",
+                        "subject_type": "policy",
+                        "relation": "rule_value",
+                        "object": None,
+                        "object_type": None,
+                        "value": snippet[:60],
+                        "condition": "",
+                        "fact": snippet[:120],
+                        "quote": snippet[:120],
+                        "confidence": 0.9,
+                    }],
+                    "role_memories": [],
+                }, {"prompt_tokens": 20, "completion_tokens": 15, "total_tokens": 35}
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            bundle = _write_mini_v3_bundle(root)
+            with patch.dict("os.environ", {"HARNESS_CHAT_MEMORY_CONTEXT": "1"}), redirect_stdout(StringIO()):
+                report = run_chat_multiturn_eval(
+                    bundle,
+                    root / "out-om",
+                    MemoryEnabledModel(),
+                    FakeEmbedder(),
+                    buckets=("coreference_followup", "revocation_rollback"),
+                    operating_memory=True,
+                )
+            self.assertIsNotNone(report["operating_memory"])
+            self.assertGreater(report["operating_memory"]["jobs_completed"], 0)
+            self.assertEqual(report["summary"]["revocation_leaks"], 0)
+            self.assertIn("Operating Memory Extraction & Conflict Audit", (root / "out-om" / "summary.md").read_text())
+
 if __name__ == "__main__":
     unittest.main()

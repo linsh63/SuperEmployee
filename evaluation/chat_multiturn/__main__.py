@@ -23,6 +23,12 @@ def main(argv=None) -> int:
     parser.add_argument("--bucket", action="append", choices=BUCKETS, default=[])
     parser.add_argument("--plan", action="store_true", help="list derived multi-turn scenarios without calling models")
     parser.add_argument("--judge", action="store_true", help="add independent semantic judgment on final turns")
+    parser.add_argument(
+        "--operating-memory",
+        action="store_true",
+        help="extract M1 operating memory on published/owners/sample docs before turns (pair with HARNESS_CHAT_MEMORY_CONTEXT=1)",
+    )
+    parser.add_argument("--operating-memory-noise-limit", type=int, default=8)
     parser.add_argument("--timeout", type=int, default=60)
     parser.add_argument("--judge-timeout", type=int, default=70)
     parser.add_argument("--output", type=Path, default=Path(".local/evaluation/chat-multiturn-dev"))
@@ -73,7 +79,15 @@ def main(argv=None) -> int:
         parser.exit(1, "configured embedding provider is unavailable\n")
 
     report = run_chat_multiturn_eval(
-        bundle, output, model, embedder, buckets=buckets, judge=judge, allow_holdout=args.allow_holdout
+        bundle,
+        output,
+        model,
+        embedder,
+        buckets=buckets,
+        judge=judge,
+        allow_holdout=args.allow_holdout,
+        operating_memory=args.operating_memory,
+        operating_memory_noise_limit=args.operating_memory_noise_limit,
     )
     print(f"Report: {output / 'report.json'}")
     print(f"Summary: {output / 'summary.md'}")
