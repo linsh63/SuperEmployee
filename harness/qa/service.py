@@ -2094,6 +2094,14 @@ class AnswerService:
                 for item in [*evidence.values(), *state.get("clarification_refs", [])]}
         for turn in state["history"]:
             refs.update({item["id"]: item for item in turn["context_refs"]})
+        for mem_item in state.get("memory_context") or ():
+            for sid in mem_item.get("source_ids") or ():
+                ref_id = f"memory:{mem_item['id']}:{sid}"
+                refs.setdefault(ref_id, {
+                    "id": ref_id,
+                    "source_id": sid,
+                    "applicable_project_ids": [mem_item["project_id"]],
+                })
         run_id = uuid4().hex
         status = draft.status if draft else "failed"
         if intake_reply is not None:

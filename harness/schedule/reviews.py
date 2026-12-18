@@ -378,6 +378,11 @@ class ReviewService:
             if not connection.execute("""SELECT 1 FROM schedule_review_matters link JOIN schedule_reviews pending
                 ON pending.id=link.review_id WHERE link.matter_id=? AND pending.status='pending'""",(matter['matter_id'],)).fetchone():
                 connection.execute("UPDATE matters SET state='decided',updated_at=MAX(updated_at,?) WHERE id=?",(stamp,matter['matter_id']))
+        from harness.operating_memory.extractor import OperatingMemoryExtractor, auto_extract_enabled
+        if auto_extract_enabled():
+            OperatingMemoryExtractor(self.store, None, clock=self.clock).enqueue_in_transaction(
+                connection, actor['id'], key, trigger_kind='review_approved', review_id=row['id'], version_id=version,
+            )
 
     def vote(self, actor, key, *, vote, content_hash, request_id):
         if vote not in {'agree','oppose'} or not request_id or len(request_id) > 160:

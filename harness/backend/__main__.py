@@ -36,7 +36,9 @@ class BackgroundWorker:
             self.mixed = MixedIngestion(store, qa.model)
             self.matters = MatterService(store, qa.model, inbox=self.inbox)
             from harness.schedule.writing import WritingService
+            from harness.operating_memory.extractor import OperatingMemoryExtractor
             self.writing = WritingService(store,qa.model)
+            self.operating_memory = OperatingMemoryExtractor(store, qa.model)
 
     def process_next(self):
         imported = self.store.process_next()
@@ -50,7 +52,8 @@ class BackgroundWorker:
             attributed = self.mixed.process_next()
             linked = self.matters.process_next() if self.qa.model is not None else False
             written = self.writing.process_next()
-            work = work or indexed or attributed or linked or written
+            extracted = self.operating_memory.process_next() if self.qa.model is not None else False
+            work = work or indexed or attributed or linked or written or extracted
             if not work and self.qa.model is not None:
                 work = self.regressions.process_next(self.qa)
         return work

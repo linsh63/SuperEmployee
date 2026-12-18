@@ -1,0 +1,1122 @@
+"""Phase M1 operating memory: bi-temporal states, 1-2 hop conflicts, roles, and 0/N ACL contracts."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from time import time
+import unittest
+from unittest.mock import patch
+
+from fastapi.testclient import TestClient
+
+from harness.backend import create_app
+from harness.backend.store import StoreError
+from harness.operating_memory.extractor import OperatingMemoryExtractor
+
+
+class DeterministicEmbedder:
+    name = "operating-memory-fixture"
+
+    def embed(self, texts):
+        return [[1.0, 0.0] for _ in texts]
+
+
+class OperatingMemoryFixtureModel:
+    name = "operating-memory-fixture"
+
+    def __init__(self):
+        self.calls: list[tuple[str, dict]] = []
+        self.extract_handler = None
+        self.answer_handler = None
+
+    def complete(self, task, payload, **kwargs):
+        result, _usage = self.complete_json(task, "", payload, **kwargs)
+        return result
+
+    def complete_json(self, task, prompt, payload, **kwargs):
+        self.calls.append((task, payload))
+        if task == "extract_operating_memory":
+            if self.extract_handler is not None:
+                return self.extract_handler(payload)
+            return {"assertions": [], "role_memories": []}, {"prompt_tokens": 50, "completion_tokens": 20, "total_tokens": 70}
+        if task == "classify_request":
+            return {"request_type": "work", "reason": "project_rule", "reply": None}, {"total_tokens": 10}
+        if task == "route":
+            pids = payload.get("selected_project_ids") or [p["id"] for p in payload.get("project_catalog", [])]
+            return {"action": "search", "project_ids": pids, "query": payload.get("question", "")}, {"total_tokens": 10}
+        if task == "interpret":
+            return {
+                "intent": "current",
+                "subject_texts": [],
+                "question_parts": [payload.get("question", "")],
+                "time_focus": "current",
+            }, {"total_tokens": 10}
+        if task == "assess_changes":
+            return {"relevant_pending_ids": []}, {"total_tokens": 10}
+        if task == "respond":
+            if self.answer_handler is not None:
+                return self.answer_handler(payload)
+            ev = payload.get("evidence") or []
+            cids = [ev[0]["id"]] if ev else []
+            mem = payload.get("memory_context") or []
+            suffix = f"（关联提示：{mem[0]['summary']}）" if mem else ""
+            return {
+                "status": "answered" if cids else "insufficient_evidence",
+                "answer": (f"已核对当前规则{suffix}" if cids else "暂无依据"),
+                "citation_ids": cids,
+            }, {"total_tokens": 20}
+        if task == "review_answer_citations":
+            return {"citation_ids": payload.get("citation_ids") or []}, {"total_tokens": 10}
+        return {}, {"total_tokens": 5}
+
+
+class OperatingMemoryTests(unittest.TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.now = time() - 3600.0
+        self.model = OperatingMemoryFixtureModel()
+        self.app = create_app(self.root, qa_model=self.model, embedder=DeterministicEmbedder())
+        self.client = self.enterContext(TestClient(self.app))
+        self.store = self.app.state.store
+        self.mem = self.app.state.operating_memory
+        self.mem.clock = self._clock
+        self.extractor = self.app.state.operating_memory_extractor
+        self.extractor.clock = self._clock
+        self.reviews = self.app.state.reviews
+        self.reviews.clock = self._clock
+
+        self.owner = self.store.create_user("owner@mem.test", "fixture-password")
+        self.member = self.store.create_user("member@mem.test", "fixture-password")
+        self.member2 = self.store.create_user("member2@mem.test", "fixture-password")
+        self.outsider = self.store.create_user("outsider@mem.test", "fixture-password")
+        self.tokens = {
+            u["id"]: self.store.login(u["email"], "fixture-password")
+            for u in (self.owner, self.member, self.member2, self.outsider)
+        }
+
+        team = self.call("POST", "/teams", self.owner, {"name": "记忆测试团队"}, 201)
+        self.team_id = team["id"]
+        self.shared_project = team["sharedProjectId"]
+        for u in (self.member, self.member2):
+            self.call("POST", "/teams/join", u, {"invite_code": team["inviteCode"]})
+
+        proj_a = self.call(
+            "POST",
+            f"/teams/{self.team_id}/projects",
+            self.owner,
+            {
+                "name": "行政采购项目",
+                "bound_group_ids": ["grp_a"],
+                "new_external_groups": [
+                    {
+                        "id": "grp_a",
+                        "platform": "internal",
+                        "platformLabel": "内部",
+                        "groupName": "行政采购群",
+                        "isMultiProject": False,
+                    }
+                ],
+            },
+            201,
+        )
+        proj_b = self.call(
+            "POST",
+            f"/teams/{self.team_id}/projects",
+            self.owner,
+            {
+                "name": "研发交付项目",
+                "bound_group_ids": ["grp_b"],
+                "new_external_groups": [
+                    {
+                        "id": "grp_b",
+                        "platform": "internal",
+                        "platformLabel": "内部",
+                        "groupName": "研发交付群",
+                        "isMultiProject": False,
+                    }
+                ],
+            },
+            201,
+        )
+        self.project_a = proj_a["id"]
+        self.project_b = proj_b["id"]
+
+        with self.store.database.connect(write=True) as conn:
+            conn.execute("INSERT OR REPLACE INTO memberships VALUES (?, ?, 'owner')", (self.owner["id"], self.project_a))
+            conn.execute("INSERT OR REPLACE INTO memberships VALUES (?, ?, 'member')", (self.member["id"], self.project_a))
+            conn.execute("INSERT OR REPLACE INTO memberships VALUES (?, ?, 'member')", (self.member2["id"], self.project_a))
+            conn.execute("INSERT OR REPLACE INTO memberships VALUES (?, ?, 'owner')", (self.owner["id"], self.project_b))
+            conn.execute("INSERT OR REPLACE INTO memberships VALUES (?, ?, 'owner')", (self.owner["id"], self.shared_project))
+            conn.execute("INSERT OR REPLACE INTO memberships VALUES (?, ?, 'member')", (self.member["id"], self.shared_project))
+        self.store.cache.invalidate()
+
+    def _clock(self) -> float:
+        self.now += 10.0
+        return self.now
+
+    def call(self, method: str, path: str, user=None, body=None, expected_status: int = 200):
+        user = user or self.owner
+        resp = self.client.request(
+            method,
+            f"/api/v1{path}",
+            headers={"Authorization": f"Bearer {self.tokens[user['id']]}"},
+            json=body,
+        )
+        self.assertEqual(resp.status_code, expected_status, resp.text)
+        return resp.json() if resp.content else None
+
+    def _add_source(self, project_id: str, filename: str, content: str, *, actor=None, visibility="project") -> str:
+        actor = actor or self.owner
+        resp = self.call(
+            "POST",
+            f"/projects/{project_id}/sources",
+            actor,
+            {"filename": filename, "content": content, "visibility": visibility},
+            202,
+        )
+        source_id = resp["id"]
+        while self.store.process_next():
+            pass
+        while self.app.state.qa.retriever.index_next():
+            pass
+        return source_id
+
+    def _recall_source(self, source_id: str):
+        """Simulate a genuine Feishu recall tombstone feeding the feishu_recalled_sources view."""
+        from uuid import uuid4
+
+        ev_id = f"recall-{uuid4().hex}"
+        room_id = f"room-{uuid4().hex}"
+        now = self._clock()
+        with self.store.database.connect(write=True) as conn:
+            conn.execute(
+                """
+                INSERT INTO containers (id, name, kind, digest, fingerprint, actor_id, request_id, created_at, status)
+                VALUES (?, 'feishu-room', 'chat', 'd', ?, ?, ?, ?, 'classified')
+                """,
+                (room_id, f"fp-{room_id}", self.owner["id"], ev_id, now),
+            )
+            conn.execute(
+                """
+                INSERT INTO feishu_events (id, room_id, actor_id, payload, question, received_at, status)
+                VALUES (?, ?, ?, '{}', NULL, ?, 'done')
+                """,
+                (ev_id, room_id, self.owner["id"], now),
+            )
+            conn.execute(
+                "INSERT INTO feishu_files (event_id, room_id, name, source_id, container_id) VALUES (?, ?, 'file.md', ?, NULL)",
+                (ev_id, room_id, source_id),
+            )
+            conn.execute(
+                """
+                INSERT INTO feishu_message_recalls (id, app_id, tenant_id, chat_id, message_id, source_event_id, recalled_at, received_at)
+                VALUES (?, 'app1', 't1', 'chat1', ?, ?, ?, ?)
+                """,
+                (ev_id, f"msg-{ev_id}", f"sev-{ev_id}", now, now),
+            )
+            self.store.database.bump_access_revision(conn)
+        self.store.cache.invalidate()
+
+    def test_bitemporal_override_preserves_raw_source_and_flags_conflict(self):
+        doc1_text = "公司采购制度规定：采购免审额度为500元，外包采购不适用。"
+        doc2_text = "最新审批结论：采购免审额度提高到800元，外包采购不适用。"
+        s1 = self._add_source(self.project_a, "采购制度v1.md", doc1_text)
+        s2 = self._add_source(self.project_a, "采购决议v2.md", doc2_text)
+
+        res1 = self.mem.record_assertions(
+            self.owner,
+            self.project_a,
+            s1,
+            [
+                {
+                    "subject": "采购免审额度",
+                    "subject_type": "policy",
+                    "relation": "threshold",
+                    "value": "500元",
+                    "condition": "外包采购不适用",
+                    "fact": "采购免审额度为500元（外包采购不适用）",
+                    "quote": "采购免审额度为500元，外包采购不适用。",
+                }
+            ],
+        )
+        self.assertEqual(len(res1["created_edge_ids"]), 1)
+        e1_id = res1["created_edge_ids"][0]
+
+        res2 = self.mem.record_assertions(
+            self.owner,
+            self.project_a,
+            s2,
+            [
+                {
+                    "subject": "采购免审额度",
+                    "subject_type": "policy",
+                    "relation": "threshold",
+                    "value": "800元",
+                    "condition": "外包采购不适用",
+                    "fact": "采购免审额度提高到800元（外包采购不适用）",
+                    "quote": "采购免审额度提高到800元，外包采购不适用。",
+                }
+            ],
+        )
+        self.assertEqual(res2["superseded_edge_ids"], [e1_id])
+        self.assertEqual(len(res2["created_conflict_ids"]), 1)
+        e2_id = res2["created_edge_ids"][0]
+
+        # Original raw source in Space/blobs MUST remain 100% untouched!
+        raw_resp = self.client.get(
+            f"/api/v1/sources/{s1}/raw",
+            headers={"Authorization": f"Bearer {self.tokens[self.member['id']]}"},
+        )
+        self.assertEqual(raw_resp.status_code, 200)
+        self.assertEqual(raw_resp.text, doc1_text)
+
+        # Layer 1 active index returns only 800元 + open direct_override conflict.
+        idx = self.call("GET", f"/projects/{self.project_a}/operating-memory/index?q=采购免审额度", self.member)
+        self.assertEqual([item["id"] for item in idx["states"]], [e2_id])
+        self.assertEqual(idx["states"][0]["value"], "800元")
+        self.assertEqual(len(idx["conflicts"]), 1)
+        self.assertEqual(idx["conflicts"][0]["conflict_kind"], "direct_override")
+        self.assertEqual(idx["conflicts"][0]["affected_source_id"], s1)
+
+        # Layer 1 with include_history=true preserves bi-temporal history (valid_to set on old edge).
+        hist = self.call(
+            "GET", f"/projects/{self.project_a}/operating-memory/index?include_history=true", self.member
+        )
+        by_id = {item["id"]: item for item in hist["states"]}
+        self.assertEqual(by_id[e1_id]["authority_status"], "superseded")
+        self.assertIsNotNone(by_id[e1_id]["valid_to"])
+        self.assertEqual(by_id[e2_id]["supersedes_edge_id"], e1_id)
+
+        # Layer 2 edge detail returns verbatim provenance & linked conflict.
+        detail = self.call("GET", f"/projects/{self.project_a}/operating-memory/edges/{e2_id}", self.member)
+        self.assertEqual(detail["provenance"][0]["quote"], "采购免审额度提高到800元，外包采购不适用。")
+        self.assertEqual(len(detail["conflicts"]), 1)
+
+    def test_dependency_impact_two_hops_moving_house_case(self):
+        # Classic "user moved house -> shipping address & vendor template impacted" 1-2 hop propagation!
+        s_office = self._add_source(self.project_a, "办公信息.md", "总部办公地址为上海市浦东新区张江高科A座3楼。")
+        s_ship = self._add_source(
+            self.project_a, "采购收货指南.md", "快递收货地址默认寄送至总部办公地址（张江高科A座3楼）。"
+        )
+        s_vendor = self._add_source(
+            self.project_a, "供应商发货模板.md", "供应商发货模板中的收件地址引用快递收货地址。"
+        )
+        s_move = self._add_source(
+            self.project_a, "搬迁公告.md", "总部办公地址正式变更为上海市徐汇区漕河泾B座8楼。"
+        )
+
+        self.mem.record_assertions(
+            self.owner,
+            self.project_a,
+            s_office,
+            [
+                {
+                    "subject": "总部办公地址",
+                    "subject_type": "location",
+                    "relation": "current_address",
+                    "value": "上海市浦东新区张江高科A座3楼",
+                    "quote": "总部办公地址为上海市浦东新区张江高科A座3楼。",
+                }
+            ],
+        )
+        self.mem.record_assertions(
+            self.owner,
+            self.project_a,
+            s_ship,
+            [
+                {
+                    "subject": "快递收货地址",
+                    "subject_type": "location",
+                    "relation": "depends_on",
+                    "object": "总部办公地址",
+                    "object_type": "location",
+                    "value": "默认寄送至总部办公地址（张江高科A座3楼）",
+                    "quote": "快递收货地址默认寄送至总部办公地址（张江高科A座3楼）。",
+                }
+            ],
+        )
+        self.mem.record_assertions(
+            self.owner,
+            self.project_a,
+            s_vendor,
+            [
+                {
+                    "subject": "供应商发货模板",
+                    "subject_type": "deliverable",
+                    "relation": "depends_on",
+                    "object": "快递收货地址",
+                    "object_type": "location",
+                    "value": "收件地址引用快递收货地址",
+                    "quote": "供应商发货模板中的收件地址引用快递收货地址。",
+                }
+            ],
+        )
+
+        # Trigger move!
+        move_res = self.mem.record_assertions(
+            self.owner,
+            self.project_a,
+            s_move,
+            [
+                {
+                    "subject": "总部办公地址",
+                    "subject_type": "location",
+                    "relation": "current_address",
+                    "value": "上海市徐汇区漕河泾B座8楼",
+                    "quote": "总部办公地址正式变更为上海市徐汇区漕河泾B座8楼。",
+                }
+            ],
+        )
+        self.assertEqual(len(move_res["created_conflict_ids"]), 3)
+
+        conflicts = self.call("GET", f"/projects/{self.project_a}/operating-memory/conflicts", self.member)["items"]
+        by_hop = {(c["conflict_kind"], c["hop_distance"]): c for c in conflicts}
+        self.assertIn(("direct_override", 0), by_hop)
+        self.assertEqual(by_hop[("direct_override", 0)]["affected_source_id"], s_office)
+        self.assertIn(("dependency_impact", 1), by_hop)
+        self.assertEqual(by_hop[("dependency_impact", 1)]["affected_source_id"], s_ship)
+        self.assertIn("快递收货地址", by_hop[("dependency_impact", 1)]["summary"])
+        self.assertIn(("dependency_impact", 2), by_hop)
+        self.assertEqual(by_hop[("dependency_impact", 2)]["affected_source_id"], s_vendor)
+        self.assertIn("供应商发货模板", by_hop[("dependency_impact", 2)]["summary"])
+
+        # Resolve hop-1 conflict via API -> leaves open list.
+        hop1_id = by_hop[("dependency_impact", 1)]["id"]
+        resolved = self.call(
+            "POST",
+            f"/projects/{self.project_a}/operating-memory/conflicts/{hop1_id}/resolve",
+            self.member,
+            {"status": "resolved", "note": "已更新收货指南"},
+        )
+        self.assertEqual(resolved["status"], "resolved")
+        remaining = self.call("GET", f"/projects/{self.project_a}/operating-memory/conflicts", self.member)["items"]
+        self.assertNotIn(hop1_id, [c["id"] for c in remaining])
+
+    def test_condition_reversal_creates_condition_conflict(self):
+        # Reinforces BC-01: same numeric value (800元) with polarity flip in condition MUST supersede & conflict!
+        s1 = self._add_source(self.project_a, "条款1.md", "采购免审额度800元，外包类除外。")
+        s2 = self._add_source(self.project_a, "条款2.md", "采购免审额度800元，外包类也适用。")
+        self.mem.record_assertions(
+            self.owner,
+            self.project_a,
+            s1,
+            [
+                {
+                    "subject": "采购免审额度",
+                    "relation": "threshold",
+                    "value": "800元",
+                    "condition": "外包类除外",
+                    "quote": "采购免审额度800元，外包类除外。",
+                }
+            ],
+        )
+        res2 = self.mem.record_assertions(
+            self.owner,
+            self.project_a,
+            s2,
+            [
+                {
+                    "subject": "采购免审额度",
+                    "relation": "threshold",
+                    "value": "800元",
+                    "condition": "外包类也适用",
+                    "quote": "采购免审额度800元，外包类也适用。",
+                }
+            ],
+        )
+        self.assertEqual(len(res2["superseded_edge_ids"]), 1)
+        conflicts = self.call("GET", f"/projects/{self.project_a}/operating-memory/conflicts", self.member)["items"]
+        self.assertEqual(len(conflicts), 1)
+        self.assertEqual(conflicts[0]["conflict_kind"], "condition_conflict")
+
+    def test_proposed_never_overrides_approved_and_unclassified_chat_forced_proposed(self):
+        s_rule = self._add_source(self.project_a, "现行规则.md", "现行采购免审额度800元。")
+        s_chat = self._add_source(self.project_a, "群聊讨论.md", "建议把采购免审额度提到900元。")
+        with self.store.database.connect(write=True) as conn:
+            conn.execute("INSERT OR IGNORE INTO unclassified_chat_sources VALUES (?)", (s_chat,))
+
+        r1 = self.mem.record_assertions(
+            self.owner,
+            self.project_a,
+            s_rule,
+            [{"subject": "采购免审额度", "relation": "threshold", "value": "800元", "quote": "现行采购免审额度800元。"}],
+        )
+        approved_id = r1["created_edge_ids"][0]
+
+        # Even if caller asks for 'approved', unclassified chat without review_id is forced to 'proposed'!
+        r2 = self.mem.record_assertions(
+            self.owner,
+            self.project_a,
+            s_chat,
+            [
+                {
+                    "subject": "采购免审额度",
+                    "relation": "threshold",
+                    "value": "900元",
+                    "authority_status": "approved",
+                    "quote": "建议把采购免审额度提到900元。",
+                }
+            ],
+        )
+        self.assertEqual(r2["superseded_edge_ids"], [])
+        detail_approved = self.call("GET", f"/projects/{self.project_a}/operating-memory/edges/{approved_id}", self.member)
+        self.assertEqual(detail_approved["authority_status"], "approved")
+        self.assertIsNone(detail_approved["valid_to"])
+
+        prop_id = r2["created_edge_ids"][0]
+        detail_prop = self.call("GET", f"/projects/{self.project_a}/operating-memory/edges/{prop_id}", self.member)
+        self.assertEqual(detail_prop["authority_status"], "proposed")
+
+        conflicts = self.call("GET", f"/projects/{self.project_a}/operating-memory/conflicts", self.member)["items"]
+        self.assertEqual([c["conflict_kind"] for c in conflicts], ["pending_contradiction"])
+
+    def test_role_memory_real_user_and_human_override_precedence(self):
+        s1 = self._add_source(self.project_a, "分工说明.md", "成员甲负责财务采购初审，成员乙负责供应商对账。")
+
+        # Reject non-existent / prose user names.
+        with self.assertRaises(StoreError) as ctx:
+            self.mem.record_role_memories(
+                self.owner,
+                self.project_a,
+                s1,
+                [
+                    {
+                        "user_id": "张三(未核验人名)",
+                        "facet": "role",
+                        "domain": "财务采购",
+                        "summary": "负责财务采购初审",
+                        "quote": "成员甲负责财务采购初审",
+                    }
+                ],
+            )
+        self.assertEqual(ctx.exception.code, "unknown_role_member")
+
+        # Valid real member extraction.
+        r1 = self.mem.record_role_memories(
+            self.owner,
+            self.project_a,
+            s1,
+            [
+                {
+                    "user_id": self.member["id"],
+                    "facet": "role",
+                    "domain": "财务采购",
+                    "summary": "负责财务采购初审",
+                    "quote": "成员甲负责财务采购初审",
+                }
+            ],
+        )
+        self.assertEqual(len(r1["created_role_ids"]), 1)
+
+        # Non-owner cannot manually override role memories.
+        self.call(
+            "PUT",
+            f"/projects/{self.project_a}/operating-memory/roles/{self.member['id']}",
+            self.member,
+            {"facet": "role", "domain": "财务采购", "summary": "我自己升级为终审"},
+            expected_status=404,
+        )
+
+        # Owner applies explicit human correction.
+        corrected = self.call(
+            "PUT",
+            f"/projects/{self.project_a}/operating-memory/roles/{self.member['id']}",
+            self.owner,
+            {"facet": "role", "domain": "财务采购", "summary": "负责财务采购初审及500元以下对账"},
+        )
+        self.assertEqual(corrected["origin"], "user_corrected")
+        self.assertEqual(corrected["corrected_by"], self.owner["id"])
+
+        # Subsequent automated extraction MUST NOT overwrite human correction!
+        s2 = self._add_source(self.project_a, "补充会议.md", "成员甲仅协助财务采购录入。")
+        r2 = self.mem.record_role_memories(
+            self.owner,
+            self.project_a,
+            s2,
+            [
+                {
+                    "user_id": self.member["id"],
+                    "facet": "role",
+                    "domain": "财务采购",
+                    "summary": "仅协助财务采购录入",
+                    "quote": "成员甲仅协助财务采购录入。",
+                }
+            ],
+        )
+        self.assertEqual(r2["created_role_ids"], [])
+        self.assertEqual(len(r2["skipped_user_override_ids"]), 1)
+        roles = self.call("GET", f"/projects/{self.project_a}/operating-memory/roles", self.member)["items"]
+        self.assertEqual(len(roles), 1)
+        self.assertEqual(roles[0]["summary"], "负责财务采购初审及500元以下对账")
+
+        # Owner retracts role memory cleanly.
+        self.call(
+            "PUT",
+            f"/projects/{self.project_a}/operating-memory/roles/{self.member['id']}",
+            self.owner,
+            {"facet": "role", "domain": "财务采购", "retract": True},
+        )
+        roles_after = self.call("GET", f"/projects/{self.project_a}/operating-memory/roles", self.member)["items"]
+        self.assertEqual(roles_after, [])
+
+    def test_strict_project_and_owners_visibility_isolation(self):
+        s_owner_a = self._add_source(
+            self.project_a, "高管预算底线.md", "高管内部底线：年度预算上限120万元。", visibility="owners"
+        )
+        s_owner_a2 = self._add_source(
+            self.project_a, "高管预算修订.md", "高管内部底线修订：年度预算上限调整为150万元。", visibility="owners"
+        )
+        s_proj_b = self._add_source(self.project_b, "研发发布窗口.md", "研发发布窗口固定为每周四晚。")
+        s_shared = self._add_source(self.shared_project, "通用差旅制度.md", "全团队统一差旅餐补标准为100元/天。")
+
+        # Attempting to downgrade an owners source into project-visible memory MUST fail!
+        with self.assertRaises(StoreError) as ctx:
+            self.mem.record_assertions(
+                self.owner,
+                self.project_a,
+                s_owner_a,
+                [
+                    {
+                        "subject": "年度预算上限",
+                        "relation": "cap",
+                        "value": "120万元",
+                        "quote": "年度预算上限120万元。",
+                    }
+                ],
+                visibility="project",
+            )
+        self.assertEqual(ctx.exception.code, "memory_visibility_downgrade")
+
+        # Record valid owners edges + conflict, project_b edge, and team_shared edge.
+        o1 = self.mem.record_assertions(
+            self.owner,
+            self.project_a,
+            s_owner_a,
+            [{"subject": "年度预算上限", "relation": "cap", "value": "120万元", "quote": "年度预算上限120万元。"}],
+        )
+        o2 = self.mem.record_assertions(
+            self.owner,
+            self.project_a,
+            s_owner_a2,
+            [{"subject": "年度预算上限", "relation": "cap", "value": "150万元", "quote": "年度预算上限调整为150万元。"}],
+        )
+        self.mem.record_role_memories(
+            self.owner,
+            self.project_a,
+            s_owner_a,
+            [
+                {
+                    "user_id": self.owner["id"],
+                    "facet": "role",
+                    "domain": "高管预算",
+                    "summary": "掌握年度预算底线审批权",
+                    "quote": "高管内部底线：年度预算上限120万元。",
+                }
+            ],
+        )
+        self.mem.record_assertions(
+            self.owner,
+            self.project_b,
+            s_proj_b,
+            [{"subject": "研发发布窗口", "relation": "schedule", "value": "每周四晚", "quote": "研发发布窗口固定为每周四晚。"}],
+        )
+        sh = self.mem.record_assertions(
+            self.owner,
+            self.shared_project,
+            s_shared,
+            [{"subject": "差旅餐补标准", "relation": "allowance", "value": "100元/天", "quote": "全团队统一差旅餐补标准为100元/天。"}],
+        )
+        self.assertEqual(sh["scope_kind"], "team_shared")
+
+        # Regular member in project_a sees ZERO owners edges/conflicts/roles!
+        member_idx = self.call("GET", f"/projects/{self.project_a}/operating-memory/index", self.member)
+        self.assertEqual(member_idx["states"], [])
+        self.assertEqual(member_idx["conflicts"], [])
+        self.assertEqual(member_idx["roles"], [])
+        # Direct edge detail & visibility=owners probe return 404!
+        self.call(
+            "GET",
+            f"/projects/{self.project_a}/operating-memory/edges/{o2['created_edge_ids'][0]}",
+            self.member,
+            expected_status=404,
+        )
+        self.call(
+            "GET",
+            f"/projects/{self.project_a}/operating-memory/index?visibility=owners",
+            self.member,
+            expected_status=404,
+        )
+
+        # Owner sees owners edge + conflict + role cleanly.
+        owner_idx = self.call("GET", f"/projects/{self.project_a}/operating-memory/index", self.owner)
+        self.assertEqual([s["id"] for s in owner_idx["states"]], o2["created_edge_ids"])
+        self.assertEqual(len(owner_idx["conflicts"]), 1)
+        self.assertEqual(len(owner_idx["roles"]), 1)
+
+        # Member has NO access to project_b, outsider has NO access anywhere.
+        self.call("GET", f"/projects/{self.project_b}/operating-memory/index", self.member, expected_status=404)
+        self.call("GET", f"/projects/{self.project_a}/operating-memory/index", self.outsider, expected_status=404)
+        self.call("GET", f"/projects/{self.shared_project}/operating-memory/index", self.outsider, expected_status=404)
+
+        # Team shared memory is visible to member in shared_project, never mixed into project_a.
+        shared_idx = self.call("GET", f"/projects/{self.shared_project}/operating-memory/index", self.member)
+        self.assertEqual(len(shared_idx["states"]), 1)
+        self.assertEqual(shared_idx["states"][0]["scope_kind"], "team_shared")
+        self.assertEqual(o1["scope_kind"], "project")
+
+    def test_instant_invalidation_on_recall_space_edit_delete_and_member_revoke(self):
+        # 1. Create a Space document (v1) and a superseding source -> creates conflict against Space doc v1.
+        item = self.call(
+            "POST",
+            "/space/documents",
+            self.owner,
+            {
+                "team_id": self.team_id,
+                "title": "收货地址指南",
+                "content": "快递收货地址默认使用张江A座3楼。",
+                "tags": ["行政采购项目"],
+            },
+            201,
+        )
+        while self.store.process_next():
+            pass
+        while self.app.state.qa.retriever.index_next():
+            pass
+        with self.store.database.connect() as conn:
+            s_space_v1 = conn.execute(
+                "SELECT source_id FROM space_sources WHERE item_id = ? AND version = 1",
+                (item["id"],),
+            ).fetchone()["source_id"]
+
+        s_change = self._add_source(self.project_a, "地址变更.md", "快递收货地址现调整为漕河泾B座8楼。")
+        e_v1 = self.mem.record_assertions(
+            self.owner,
+            self.project_a,
+            s_space_v1,
+            [{"subject": "快递收货地址", "relation": "current_address", "value": "张江A座3楼", "quote": "快递收货地址默认使用张江A座3楼。"}],
+        )["created_edge_ids"][0]
+        e_v2_res = self.mem.record_assertions(
+            self.owner,
+            self.project_a,
+            s_change,
+            [{"subject": "快递收货地址", "relation": "current_address", "value": "漕河泾B座8楼", "quote": "快递收货地址现调整为漕河泾B座8楼。"}],
+        )
+        e_v2 = e_v2_res["created_edge_ids"][0]
+        self.assertEqual(len(self.call("GET", f"/projects/{self.project_a}/operating-memory/conflicts", self.member)["items"]), 1)
+
+        # 2. Space edit (v1 -> v2) IMMEDIATELY hides v1 conflict & v1 edge in 0ms!
+        self.call(
+            "PUT",
+            f"/space/items/{item['id']}",
+            self.owner,
+            {"title": "收货地址指南", "content": "快递收货地址已同步更新为漕河泾B座8楼。"},
+        )
+        while self.store.process_next():
+            pass
+        while self.app.state.qa.retriever.index_next():
+            pass
+        self.assertEqual(
+            self.call("GET", f"/projects/{self.project_a}/operating-memory/conflicts", self.member)["items"], []
+        )
+        self.call(
+            "GET", f"/projects/{self.project_a}/operating-memory/edges/{e_v1}", self.member, expected_status=404
+        )
+
+        # 3. Record edge on Space v2, then DELETE Space item -> 0ms invisible!
+        with self.store.database.connect() as conn:
+            s_space_v2 = conn.execute(
+                "SELECT source_id FROM space_sources WHERE item_id = ? AND version = 2",
+                (item["id"],),
+            ).fetchone()["source_id"]
+        e_space_v2 = self.mem.record_assertions(
+            self.owner,
+            self.project_a,
+            s_space_v2,
+            [{"subject": "收货文档状态", "relation": "status", "value": "已更新", "quote": "快递收货地址已同步更新为漕河泾B座8楼。"}],
+        )["created_edge_ids"][0]
+        self.call("DELETE", f"/space/items/{item['id']}", self.owner, expected_status=204)
+        self.call(
+            "GET", f"/projects/{self.project_a}/operating-memory/edges/{e_space_v2}", self.member, expected_status=404
+        )
+
+        # 4. Feishu recall on s_change IMMEDIATELY hides e_v2 in 0ms!
+        self._recall_source(s_change)
+        self.call("GET", f"/projects/{self.project_a}/operating-memory/edges/{e_v2}", self.member, expected_status=404)
+        self.assertEqual(self.call("GET", f"/projects/{self.project_a}/operating-memory/index", self.member)["states"], [])
+
+        # 5. Member revoke IMMEDIATELY blocks all endpoints (404)!
+        s_live = self._add_source(self.project_a, "正常文档.md", "周会时间为每周一上午十点。")
+        self.mem.record_assertions(
+            self.owner,
+            self.project_a,
+            s_live,
+            [{"subject": "周会时间", "relation": "schedule", "value": "每周一上午十点", "quote": "周会时间为每周一上午十点。"}],
+        )
+        self.assertEqual(len(self.call("GET", f"/projects/{self.project_a}/operating-memory/index", self.member)["states"]), 1)
+        with self.store.database.connect(write=True) as conn:
+            conn.execute(
+                "DELETE FROM memberships WHERE user_id = ? AND project_id = ?",
+                (self.member["id"], self.project_a),
+            )
+            self.store.database.bump_access_revision(conn)
+        self.store.cache.invalidate()
+        self.call("GET", f"/projects/{self.project_a}/operating-memory/index", self.member, expected_status=404)
+
+    def test_transitive_review_origin_recall_hides_derived_memory(self):
+        origin_text = "大家确认完：差旅住宿上限提高到600元，通过审核后执行。"
+        s_origin = self._add_source(self.project_a, "群消息原件.md", origin_text)
+
+        review = self.reviews.create(
+            self.owner,
+            self.team_id,
+            s_origin,
+            {
+                "statement": "差旅住宿上限提高到600元。",
+                "quote": "差旅住宿上限提高到600元，通过审核后执行。",
+                "subject": "差旅住宿上限",
+            },
+        )
+        while self.store.process_next():
+            pass
+        while self.app.state.qa.retriever.index_next():
+            pass
+
+        with patch.dict(os.environ, {"HARNESS_OPERATING_MEMORY_AUTO_EXTRACT": "1"}):
+            self.reviews.vote(
+                self.owner, review["id"], vote="agree", content_hash=review["content_digest"], request_id="v1"
+            )
+            approved = self.reviews.vote(
+                self.member, review["id"], vote="agree", content_hash=review["content_digest"], request_id="v2"
+            )
+        self.assertEqual(approved["status"], "approved")
+        pub_source = approved["published_source_id"]
+
+        # Verify auto-extract job was queued in the same approval transaction!
+        with self.store.database.connect() as conn:
+            job = conn.execute(
+                "SELECT * FROM memory_extract_jobs WHERE source_id = ? AND trigger_kind = 'review_approved'",
+                (pub_source,),
+            ).fetchone()
+        self.assertIsNotNone(job)
+
+        # Record memory derived from published conclusion source.
+        edge_id = self.mem.record_assertions(
+            self.owner,
+            self.project_a,
+            pub_source,
+            [{"subject": "差旅住宿上限", "relation": "limit", "value": "600元", "quote": "差旅住宿上限提高到600元。"}],
+            trigger_review_id=review["id"],
+            trigger_version_id=approved["version_id"],
+        )["created_edge_ids"][0]
+
+        # Visible before recall.
+        self.call("GET", f"/projects/{self.project_a}/operating-memory/edges/{edge_id}", self.member)
+
+        # Recall the UPSTREAM origin message -> derived memory edge immediately becomes 404!
+        self._recall_source(s_origin)
+        self.call("GET", f"/projects/{self.project_a}/operating-memory/edges/{edge_id}", self.member, expected_status=404)
+
+    def test_extractor_worker_echo_strip_reasoning_tokens_and_midflight_recall(self):
+        doc_text = "最新政策：总部办公地址为漕河泾B座8楼。成员甲负责采购审批初审。"
+        s_doc = self._add_source(self.project_a, "办公政策.md", doc_text)
+
+        # Simulate DeepSeek json_object echo + 1 bad fabricated quote (must drop) + 1 valid quote + reasoning_tokens!
+        def handle_extract(payload):
+            return (
+                {
+                    "type": "json_object",
+                    "assertions": [
+                        {
+                            "subject": "总部办公地址",
+                            "subject_type": "location",
+                            "relation": "current_address",
+                            "value": "漕河泾B座8楼",
+                            "quote": "总部办公地址为漕河泾B座8楼。",
+                            "confidence": 0.95,
+                        },
+                        {
+                            "subject": "编造条款",
+                            "relation": "fake",
+                            "value": "999元",
+                            "quote": "这是一句原文不存在的编造引文",
+                        },
+                    ],
+                    "role_memories": [
+                        {
+                            "user_id": self.member["id"],
+                            "facet": "role",
+                            "domain": "采购审批",
+                            "summary": "负责采购审批初审",
+                            "quote": "成员甲负责采购审批初审。",
+                        }
+                    ],
+                },
+                {
+                    "prompt_tokens": 100,
+                    "completion_tokens": 40,
+                    "completion_tokens_details": {"reasoning_tokens": 60},
+                    "total_tokens": 140,
+                },
+            )
+
+        self.model.extract_handler = handle_extract
+        job = self.call("POST", f"/projects/{self.project_a}/operating-memory/extract/{s_doc}", self.owner, expected_status=202)
+        self.assertEqual(job["status"], "queued")
+
+        self.assertTrue(self.extractor.process_next())
+        self.assertFalse(self.extractor.process_next())
+
+        # Valid assertion & role saved; fabricated quote dropped; reasoning_tokens counted into total_tokens (200)!
+        idx = self.call("GET", f"/projects/{self.project_a}/operating-memory/index", self.member)
+        self.assertEqual([s["subject"] for s in idx["states"]], ["总部办公地址"])
+        self.assertEqual(len(idx["roles"]), 1)
+        with self.store.database.connect() as conn:
+            row = conn.execute("SELECT status, usage_json FROM memory_extract_jobs WHERE id = ?", (job["id"],)).fetchone()
+        self.assertEqual(row["status"], "completed")
+        import json
+        usage = json.loads(row["usage_json"])
+        self.assertEqual(usage["reasoning_tokens"], 60)
+        self.assertEqual(usage["total_tokens"], 200)
+
+        # Mid-flight recall test: source recalled WHILE LLM call is in flight -> job skips with 0 writes!
+        s_mid = self._add_source(self.project_a, "中途撤回文档.md", "测试条文：机密补贴500元。")
+
+        def recall_midflight(payload):
+            self._recall_source(s_mid)
+            return (
+                {
+                    "assertions": [
+                        {
+                            "subject": "机密补贴",
+                            "relation": "amount",
+                            "value": "500元",
+                            "quote": "机密补贴500元。",
+                        }
+                    ],
+                    "role_memories": [],
+                },
+                {"prompt_tokens": 20, "completion_tokens": 10, "total_tokens": 30},
+            )
+
+        self.model.extract_handler = recall_midflight
+        mid_job = self.call("POST", f"/projects/{self.project_a}/operating-memory/extract/{s_mid}", self.owner, expected_status=202)
+        self.assertTrue(self.extractor.process_next())
+        with self.store.database.connect() as conn:
+            mid_row = conn.execute("SELECT status, error FROM memory_extract_jobs WHERE id = ?", (mid_job["id"],)).fetchone()
+            leaked = conn.execute("SELECT 1 FROM memory_entities WHERE canonical_key = '机密补贴'").fetchone()
+        self.assertEqual(mid_row["status"], "skipped")
+        self.assertEqual(mid_row["error"], "source_unavailable_at_commit")
+        self.assertIsNone(leaked)
+
+    def test_chat_memory_provider_integration_and_acl_enforcement(self):
+        # Set up moving-house conflict (project visibility) + owners-only state (owners visibility).
+        s_office = self._add_source(self.project_a, "旧办公地址.md", "总部办公地址是张江高科A座3楼。")
+        s_ship = self._add_source(self.project_a, "收货规则.md", "快递收货地址默认寄送至总部办公地址。")
+        s_move = self._add_source(self.project_a, "搬迁通知.md", "总部办公地址变更为漕河泾B座8楼。")
+        s_secret = self._add_source(
+            self.project_a, "高管地址机密.md", "总部办公地址租金预算为每月50万元。", visibility="owners"
+        )
+
+        self.mem.record_assertions(
+            self.owner,
+            self.project_a,
+            s_office,
+            [{"subject": "总部办公地址", "relation": "current_address", "value": "张江高科A座3楼", "quote": "总部办公地址是张江高科A座3楼。"}],
+        )
+        self.mem.record_assertions(
+            self.owner,
+            self.project_a,
+            s_ship,
+            [
+                {
+                    "subject": "快递收货地址",
+                    "relation": "depends_on",
+                    "object": "总部办公地址",
+                    "value": "默认寄送至总部办公地址",
+                    "quote": "快递收货地址默认寄送至总部办公地址。",
+                }
+            ],
+        )
+        self.mem.record_assertions(
+            self.owner,
+            self.project_a,
+            s_move,
+            [{"subject": "总部办公地址", "relation": "current_address", "value": "漕河泾B座8楼", "quote": "总部办公地址变更为漕河泾B座8楼。"}],
+        )
+        self.mem.record_assertions(
+            self.owner,
+            self.project_a,
+            s_secret,
+            [{"subject": "总部办公地址租金", "relation": "budget", "value": "每月50万元", "quote": "总部办公地址租金预算为每月50万元。"}],
+        )
+
+        captured_payloads: list[dict] = []
+
+        def capture_respond(payload):
+            captured_payloads.append(payload)
+            ev = payload.get("evidence") or []
+            cids = [ev[0]["id"]] if ev else []
+            req = payload.get("required_status")
+            status = req or ("answered" if cids else "insufficient_evidence")
+            return {
+                "status": status,
+                "answer": "总部办公地址已变更为漕河泾B座8楼。",
+                "citation_ids": cids if status != "clarify" else [],
+            }, {"total_tokens": 20}
+
+        self.model.answer_handler = capture_respond
+
+        # 1. Default OFF: HARNESS_CHAT_MEMORY_CONTEXT=0 -> memory_context NOT injected!
+        with patch.dict(os.environ, {"HARNESS_CHAT_MEMORY_CONTEXT": "0"}):
+            self.call(
+                "POST",
+                "/answers",
+                self.member,
+                {"question": "总部办公地址和快递收货地址现在怎么用？", "scope": {"kind": "projects", "project_ids": [self.project_a]}},
+            )
+        self.assertNotIn("memory_context", captured_payloads[-1])
+
+        # 2. Enabled: HARNESS_CHAT_MEMORY_CONTEXT=1 -> member receives conflict/state but NEVER owners secret!
+        with patch.dict(os.environ, {"HARNESS_CHAT_MEMORY_CONTEXT": "1"}):
+            resp = self.call(
+                "POST",
+                "/answers",
+                self.member,
+                {"question": "总部办公地址和快递收货地址现在怎么用？", "scope": {"kind": "projects", "project_ids": [self.project_a]}},
+            )
+        mem_ctx = captured_payloads[-1].get("memory_context") or []
+        self.assertGreaterEqual(len(mem_ctx), 1)
+        self.assertTrue(any(item["category"] == "conflict" for item in mem_ctx))
+        self.assertFalse(any("50万元" in item["summary"] for item in mem_ctx))
+
+        # 3. Recalling a source referenced by memory_context invalidates historical run read cleanly!
+        run_id = resp["run_id"]
+        self.call("GET", f"/runs/{run_id}", self.member)
+        self._recall_source(s_ship)
+        self.call("GET", f"/runs/{run_id}", self.member, expected_status=404)
+
+    def test_owner_retraction_and_value_readoption_without_collision(self):
+        s1 = self._add_source(self.project_a, "制度1.md", "免审额度500元。")
+        s2 = self._add_source(self.project_a, "制度2.md", "免审额度800元。")
+        s3 = self._add_source(self.project_a, "制度3.md", "免审额度回调回500元。")
+
+        e1 = self.mem.record_assertions(
+            self.owner, self.project_a, s1,
+            [{"subject": "免审额度", "relation": "threshold", "value": "500元", "quote": "免审额度500元。"}],
+        )["created_edge_ids"][0]
+        e2 = self.mem.record_assertions(
+            self.owner, self.project_a, s2,
+            [{"subject": "免审额度", "relation": "threshold", "value": "800元", "quote": "免审额度800元。"}],
+        )["created_edge_ids"][0]
+        # Re-adopting 500元 MUST NOT collide with superseded e1!
+        e3_res = self.mem.record_assertions(
+            self.owner, self.project_a, s3,
+            [{"subject": "免审额度", "relation": "threshold", "value": "500元", "quote": "免审额度回调回500元。"}],
+        )
+        e3 = e3_res["created_edge_ids"][0]
+        self.assertEqual(e3_res["superseded_edge_ids"], [e2])
+        self.assertNotEqual(e3, e1)
+
+        # Non-owner cannot retract an edge.
+        self.call("DELETE", f"/projects/{self.project_a}/operating-memory/edges/{e3}", self.member, expected_status=404)
+
+        # Owner retracts e3 -> disappears from active index & open conflicts auto-dismissed, raw doc untouched!
+        retracted = self.call("DELETE", f"/projects/{self.project_a}/operating-memory/edges/{e3}", self.owner)
+        self.assertEqual(retracted["authority_status"], "retracted")
+        idx = self.call("GET", f"/projects/{self.project_a}/operating-memory/index", self.member)
+        self.assertEqual(idx["states"], [])
+        self.assertEqual(idx["conflicts"], [])
+        raw = self.client.get(
+            f"/api/v1/sources/{s3}/raw", headers={"Authorization": f"Bearer {self.tokens[self.member['id']]}"}
+        )
+        self.assertEqual(raw.status_code, 200)
+        self.assertEqual(raw.text, "免审额度回调回500元。")
+
+    def test_bitemporal_snapshot_time_travel_in_provider(self):
+        s1 = self._add_source(self.project_a, "一月规则.md", "报销限额为300元。")
+        s2 = self._add_source(self.project_a, "二月规则.md", "报销限额调整为600元。")
+
+        t1 = self.now - 100.0
+        r1 = self.mem.record_assertions(
+            self.owner, self.project_a, s1,
+            [{"subject": "报销限额", "relation": "limit", "value": "300元", "quote": "报销限额为300元。"}],
+            valid_at=t1,
+        )
+        rev1 = r1["revision"]
+
+        t2 = self.now - 50.0
+        r2 = self.mem.record_assertions(
+            self.owner, self.project_a, s2,
+            [{"subject": "报销限额", "relation": "limit", "value": "600元", "quote": "报销限额调整为600元。"}],
+            valid_at=t2,
+        )
+        rev2 = r2["revision"]
+
+        provider = self.app.state.qa.memory_provider
+        # Historical snapshot (rev1, t1+10) sees ONLY 300元, never future 600元!
+        past_items = provider.fetch_context(self.member, [self.project_a], "报销限额是多少？", snapshot=(rev1, t1 + 10.0))
+        self.assertEqual([i.category for i in past_items], ["state"])
+        self.assertIn("300元", past_items[0].summary)
+
+        # Current snapshot (rev2, t2+10) sees 600元 state + direct_override conflict, never active 300元 state!
+        curr_items = provider.fetch_context(self.member, [self.project_a], "报销限额是多少？", snapshot=(rev2, t2 + 10.0))
+        states = [i for i in curr_items if i.category == "state"]
+        self.assertEqual(len(states), 1)
+        self.assertIn("600元", states[0].summary)
+
+    def test_extractor_lease_fencing_and_default_off_zero_overhead(self):
+        # 1. Default OFF: importing a document creates ZERO extract jobs.
+        with patch.dict(os.environ, {"HARNESS_OPERATING_MEMORY_AUTO_EXTRACT": "0"}):
+            s_off = self._add_source(self.project_a, "普通文档.md", "默认关闭时不自动入队。")
+        with self.store.database.connect() as conn:
+            cnt_off = conn.execute("SELECT COUNT(*) FROM memory_extract_jobs WHERE source_id = ?", (s_off,)).fetchone()[0]
+        self.assertEqual(cnt_off, 0)
+
+        # 2. Enabled: importing a document auto-enqueues 'document_ready'; expired worker cannot overwrite newer completion!
+        with patch.dict(os.environ, {"HARNESS_OPERATING_MEMORY_AUTO_EXTRACT": "1"}):
+            s_on = self._add_source(self.project_a, "自动提取文档.md", "部署窗口为周三晚上十点。")
+        with self.store.database.connect() as conn:
+            job_row = conn.execute(
+                "SELECT id, trigger_kind, status FROM memory_extract_jobs WHERE source_id = ?", (s_on,)
+            ).fetchone()
+        self.assertIsNotNone(job_row)
+        self.assertEqual(job_row["trigger_kind"], "document_ready")
+
+        def hijack_lease(payload):
+            # Simulate worker 1 pausing past lease expiry and worker 2 completing the job first!
+            with self.store.database.connect(write=True) as conn:
+                conn.execute(
+                    "UPDATE memory_extract_jobs SET status = 'completed', lease_token = NULL, lease_until = NULL, usage_json = '{\"winner\": 2}' WHERE id = ?",
+                    (job_row["id"],),
+                )
+            return (
+                {
+                    "assertions": [
+                        {
+                            "subject": "部署窗口",
+                            "relation": "schedule",
+                            "value": "旧worker不应写入",
+                            "quote": "部署窗口为周三晚上十点。",
+                        }
+                    ],
+                    "role_memories": [],
+                },
+                {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+            )
+
+        self.model.extract_handler = hijack_lease
+        self.assertTrue(self.extractor.process_next())
+        with self.store.database.connect() as conn:
+            after = conn.execute("SELECT status, usage_json FROM memory_extract_jobs WHERE id = ?", (job_row["id"],)).fetchone()
+            edges = conn.execute("SELECT COUNT(*) FROM memory_edges").fetchone()[0]
+        self.assertEqual(after["status"], "completed")
+        self.assertEqual(after["usage_json"], '{"winner": 2}')
+        self.assertEqual(edges, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

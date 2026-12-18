@@ -49,6 +49,8 @@ def accept_recall(store, event):
             WHERE event_id=? AND status='queued'""", (key,))
         connection.execute("""UPDATE write_intakes SET status='failed',error='feishu_message_recalled'
             WHERE status='queued' AND source_id IN (SELECT source_id FROM feishu_recalled_sources)""")
+        connection.execute("""UPDATE memory_extract_jobs SET status='skipped',error='feishu_message_recalled',completed_at=?
+            WHERE status='queued' AND source_id IN (SELECT source_id FROM feishu_recalled_sources)""", (time(),))
         store.database.bump_access_revision(connection)
     store.cache.invalidate()
     return True

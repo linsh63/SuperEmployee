@@ -447,6 +447,26 @@ class BackendStore:
                 "UPDATE sources SET status = ? WHERE id = ?",
                 ("ready" if error is None else "failed", job["source_id"]),
             )
+            if error is None:
+                from harness.operating_memory.extractor import OperatingMemoryExtractor, auto_extract_enabled
+                if auto_extract_enabled():
+                    is_pending_review = connection.execute(
+                        "SELECT 1 FROM schedule_review_publications WHERE source_id = ?",
+                        (job["source_id"],),
+                    ).fetchone() is not None
+                    is_chat_proj = connection.execute(
+                        """
+                        SELECT 1 FROM source_projections sp
+                        JOIN segments g ON g.id = sp.segment_id
+                        JOIN containers c ON c.id = g.container_id
+                        WHERE sp.source_id = ? AND c.kind = 'chat'
+                        """,
+                        (job["source_id"],),
+                    ).fetchone() is not None
+                    if not is_pending_review and not is_chat_proj:
+                        OperatingMemoryExtractor(self, None).enqueue_in_transaction(
+                            connection, actor["id"], job["source_id"], trigger_kind="document_ready",
+                        )
             self.jobs.finish(connection, job["id"], round((perf_counter() - started) * 1_000, 3), error)
             if error is not None:
                 self.database.bump_revision(connection)

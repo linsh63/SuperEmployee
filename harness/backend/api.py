@@ -221,8 +221,14 @@ def create_app(data_dir: Path, *, rate_limit=60, qa_model=None, embedder=None, k
     matters = MatterService(store, qa.model, inbox=inbox)
     from harness.schedule.reviews import ReviewService
     from harness.schedule.writing import WritingService
+    from harness.operating_memory.extractor import OperatingMemoryExtractor
+    from harness.operating_memory.provider import OperatingMemoryProvider
+    from harness.operating_memory.service import OperatingMemoryService
     reviews = ReviewService(store)
     writing = WritingService(store,qa.model)
+    operating_memory = OperatingMemoryService(store)
+    operating_memory_extractor = OperatingMemoryExtractor(store, qa.model, operating_memory)
+    qa.memory_provider = OperatingMemoryProvider(store, operating_memory)
     from harness.schedule.personal import PersonalSchedules
     personal_schedules = PersonalSchedules(store,qa)
     setup = feishu_setup or configured_feishu_setup()
@@ -278,6 +284,8 @@ def create_app(data_dir: Path, *, rate_limit=60, qa_model=None, embedder=None, k
     app.state.matters = matters
     app.state.reviews = reviews
     app.state.writing = writing
+    app.state.operating_memory = operating_memory
+    app.state.operating_memory_extractor = operating_memory_extractor
     app.state.personal_schedules = personal_schedules
     app.state.group_answers = group_answers
     app.state.feishu_minutes = meetings
@@ -621,6 +629,8 @@ def create_app(data_dir: Path, *, rate_limit=60, qa_model=None, embedder=None, k
     api.include_router(chat_routes(Chat(store, qa), current_user))
     from harness.schedule.api import schedule_routes
     api.include_router(schedule_routes(reviews,writing,current_user,personal_schedules))
+    from harness.operating_memory.api import operating_memory_routes
+    api.include_router(operating_memory_routes(operating_memory, operating_memory_extractor, current_user))
     if memory is not None:
         from harness.memory.api import memory_routes
         api.include_router(memory_routes(memory, current_user))
