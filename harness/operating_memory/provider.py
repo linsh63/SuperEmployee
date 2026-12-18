@@ -54,9 +54,10 @@ class OperatingMemoryProvider:
                 (expr, *authorized_projects, MAX_MEMORY_ITEMS * 8),
             ).fetchall()
 
-            # Split into conflicts first (highest value over raw RAG), then approved states.
+            # Split into conflicts first (highest value over raw RAG), then approved states, then role memories.
             conflict_ids: list[str] = []
             edge_ids: list[str] = []
+            role_ids: list[str] = []
             for row in fts_rows:
                 role = roles.get(row["project_id"])
                 if row["visibility"] not in self.service._allowed_visibilities(role):
@@ -65,6 +66,8 @@ class OperatingMemoryProvider:
                     conflict_ids.append(row["item_id"])
                 elif row["item_kind"] == "edge":
                     edge_ids.append(row["item_id"])
+                elif row["item_kind"] == "role":
+                    role_ids.append(row["item_id"])
 
             # Also pull open conflicts linked to any matched edge (even if conflict summary used slightly different wording).
             if edge_ids:
@@ -173,6 +176,50 @@ class OperatingMemoryProvider:
                         valid_from=iso_time(erow["valid_at"]),
                         valid_to=iso_time(erow["invalid_at"]) if erow["invalid_at"] is not None else None,
                         confidence=erow["confidence"],
+                    )
+                )
+
+            # 3. Emit verified active source-backed project role memories.
+            for rid in role_ids:
+                if len(items) >= MAX_MEMORY_ITEMS:
+                    break
+                rrow = connection.execute(
+                    """
+                    SELECT * FROM project_role_memories
+                    WHERE id = ? AND status = 'active' AND expired_at IS NULL
+                      AND created_revision <= ? AND created_at <= ?
+                      AND (expired_revision IS NULL OR expired_revision > ?)
+                    """,
+                    (rid, snap_revision, snap_at, snap_revision),
+                ).fetchone()
+                if rrow is None or rrow["project_id"] not in authorized_projects:
+                    continue
+                if rrow["visibility"] not in self.service._allowed_visibilities(roles[rrow["project_id"]]):
+                    continue
+                sources = self.service._role_sources_visible(
+                    connection, actor["id"], rrow, snapshot_revision=snap_revision
+                )
+                if not sources:
+                    continue
+                _, scope_kind = self.service._scope_partition(connection, rrow["project_id"])
+                summary = f"项目职责（{rrow['domain_key']}）：{rrow['summary']}"[:240]
+                if not summary or used_chars + len(summary) > MAX_MEMORY_TOTAL_CHARS:
+                    continue
+                item_id = f"role:{rrow['id']}"
+                if item_id in seen_ids:
+                    continue
+                seen_ids.add(item_id)
+                used_chars += len(summary)
+                items.append(
+                    MemoryItem(
+                        id=item_id,
+                        scope_kind=scope_kind,
+                        project_id=rrow["project_id"],
+                        category="state",
+                        summary=summary,
+                        source_ids=[s["source_id"] for s in sources],
+                        valid_from=iso_time(rrow["created_at"]),
+                        confidence=rrow["confidence"],
                     )
                 )
 

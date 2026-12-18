@@ -7,14 +7,14 @@ import os
 from time import perf_counter, time
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from harness.backend.store import StoreError, identifier
 from harness.backend.teams import directory_profile
 from .service import OperatingMemoryService, _quote_in_text
 
 
-EXTRACT_PROMPT_VERSION = "operating-memory-m1-v1"
+EXTRACT_PROMPT_VERSION = "operating-memory-m1-v2"
 LEASE_SECONDS = 300
 
 EXTRACTION_PROMPT = """你是企业项目运行记忆提取器。仅从给定的单份项目资料中抽取结构化的【业务状态/依赖关系】与【明确成员职责】，用于后台冲突检测和状态跟踪。
@@ -22,8 +22,11 @@ EXTRACTION_PROMPT = """你是企业项目运行记忆提取器。仅从给定的
 硬性规则：
 1. 只能输出资料原文中明确出现的事实，严禁脑补或推断原文未写的细节。
 2. 每条 assertion 和 role_memory 必须携带 `quote`，且必须是原文中的逐字连续片段。
-3. 复用 `existing_entities` 中已有实体名称（如语义一致，保持完全相同的规范名称），以便准确关联旧状态与依赖冲突。
-4. 当某项规则/配置明确依赖另一实体（例如“快递收货地址默认使用总部办公地址”“供应商模板引用采购免审额度”），务必在 `object` 填写被依赖的规范实体名，并用 `relation: "depends_on"`（或相应关系）表达依赖。
+3. 复用 `existing_entities` 中已有实体名称（如语义一致，保持完全相同的规范名称）；若原文同时出现该主体的常见简称或别称，填入 `subject_aliases`。
+4. 严格区分【因果/引用依赖】与【普通归属关系】：
+   - 当某项规则、配置或文档**依赖或引用**另一实体的值（例如“快递收货地址默认使用总部办公地址”“供应商模板引用快递收货地址”，一旦后者变更前者需同步核对）时，`relation` **必须统一填 `"depends_on"`**，并在 `object` 填写被依赖的规范实体名、`object_type` 填其类型。
+   - 若仅为**普通归属、成员隶属或静态位置**（例如“老王属于研发部”“A项目位于北京”，对方变更并不直接导致本条失效），`relation` 使用 `belongs_to` / `member_of` / `located_in`，**禁止使用 `depends_on`**。
+   - 若无指向实体，`object` 与 `object_type` 均填 `null`。
 5. 完整保留适用范围与例外条件到 `condition`（例如“外包采购不适用”），禁止丢弃限定条件。
 6. `role_memories` 仅当原文明确指明某成员的职责/任务/流程分工，且能对应到 `project_members` 中的真实 `user_id` 时才输出；无法匹配真实 `user_id` 时不得编造。
 7. 若资料无值得沉淀的长期状态或职责，返回空数组 `{"assertions": [], "role_memories": []}`。
@@ -34,9 +37,10 @@ EXTRACTION_PROMPT = """你是企业项目运行记忆提取器。仅从给定的
     {
       "subject": "规范主体名",
       "subject_type": "policy|resource|location|schedule|metric|deliverable|person|organization|other",
-      "relation": "简短规范属性或关系，如 current_address / threshold / depends_on / deadline / rule_value",
+      "subject_aliases": ["可选：原文中出现的简称或别称"],
+      "relation": "简短规范属性或关系，依赖必须填 depends_on；属性如 current_address / threshold / deadline / rule_value；普通归属如 belongs_to / located_in",
       "object": "可选：被依赖或指向的规范实体名，无则 null",
-      "object_type": "policy|resource|location|schedule|metric|deliverable|person|organization|other",
+      "object_type": "当 object 非空时必填（policy|resource|location|schedule|metric|deliverable|person|organization|other），无 object 时填 null",
       "value": "核心值或结论摘要",
       "condition": "适用范围或例外条件，无则空字符串",
       "fact": "不超过200字的完整客观陈述（含条件）",
@@ -71,17 +75,27 @@ class ExtractedAssertion(BaseModel):
         "policy", "resource", "location", "schedule", "metric",
         "deliverable", "person", "organization", "other",
     ] = "other"
+    subject_aliases: list[str] = Field(default_factory=list, max_length=8)
     relation: str = Field(min_length=1, max_length=80)
     object: str | None = Field(default=None, max_length=120)
     object_type: Literal[
         "policy", "resource", "location", "schedule", "metric",
         "deliverable", "person", "organization", "other",
-    ] = "other"
+    ] | None = None
     value: str = Field(min_length=1, max_length=240)
     condition: str = Field(default="", max_length=240)
     fact: str = Field(default="", max_length=240)
     quote: str = Field(min_length=1, max_length=4000)
     confidence: float = Field(default=0.8, ge=0.0, le=1.0)
+
+    @model_validator(mode="after")
+    def _validate_object_type(self):
+        if self.object is None or not self.object.strip():
+            self.object = None
+            self.object_type = "other"
+        elif self.object_type is None:
+            raise ValueError("object_type is required when object is non-empty")
+        return self
 
 
 class ExtractedRoleMemory(BaseModel):
@@ -389,9 +403,10 @@ class OperatingMemoryExtractor:
                 valid_assertions.append({
                     "subject": item.subject,
                     "subject_type": item.subject_type,
+                    "subject_aliases": item.subject_aliases,
                     "relation": item.relation,
                     "object": item.object,
-                    "object_type": item.object_type,
+                    "object_type": item.object_type or "other",
                     "value": item.value,
                     "condition": item.condition,
                     "fact": item.fact,

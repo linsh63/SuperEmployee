@@ -1200,5 +1200,200 @@ class OperatingMemoryTests(unittest.TestCase):
                 'scope':{'kind':'projects','project_ids':[self.project_a]}},expected_status=404)
         with self.store.database.connect() as conn:self.assertEqual(conn.execute('SELECT count(*) FROM qa_runs').fetchone()[0],0)
 
+    def test_extraction_allows_null_object_type_only_when_object_is_null(self):
+        from pydantic import ValidationError
+        from harness.operating_memory.extractor import parse_extraction_output
+
+        # object=None & object_type=None -> accepted and normalized to "other"
+        ok = parse_extraction_output({
+            "assertions": [
+                {
+                    "subject": "总部办公地址",
+                    "subject_type": "location",
+                    "subject_aliases": ["总部地址", "公司地址"],
+                    "relation": "current_address",
+                    "object": None,
+                    "object_type": None,
+                    "value": "张江A座3楼",
+                    "condition": "",
+                    "fact": "总部办公地址为张江A座3楼。",
+                    "quote": "总部办公地址为张江A座3楼。",
+                }
+            ],
+            "role_memories": [],
+        })
+        self.assertEqual(len(ok.assertions), 1)
+        self.assertIsNone(ok.assertions[0].object)
+        self.assertEqual(ok.assertions[0].object_type, "other")
+        self.assertEqual(ok.assertions[0].subject_aliases, ["总部地址", "公司地址"])
+
+        # Non-empty object with object_type=None MUST fail strict validation!
+        with self.assertRaises(ValidationError):
+            parse_extraction_output({
+                "assertions": [
+                    {
+                        "subject": "快递收货地址",
+                        "subject_type": "policy",
+                        "relation": "depends_on",
+                        "object": "总部办公地址",
+                        "object_type": None,
+                        "value": "寄送至总部办公地址",
+                        "quote": "快递收货地址默认寄送至总部办公地址。",
+                    }
+                ],
+                "role_memories": [],
+            })
+
+        # Non-empty object with invalid enum MUST fail strict validation!
+        with self.assertRaises(ValidationError):
+            parse_extraction_output({
+                "assertions": [
+                    {
+                        "subject": "快递收货地址",
+                        "subject_type": "policy",
+                        "relation": "depends_on",
+                        "object": "总部办公地址",
+                        "object_type": "invalid_type",
+                        "value": "寄送至总部办公地址",
+                        "quote": "快递收货地址默认寄送至总部办公地址。",
+                    }
+                ],
+                "role_memories": [],
+            })
+
+    def test_non_dependency_relations_do_not_trigger_false_dependency_impacts(self):
+        s_dept = self._add_source(self.project_a, "部门编制v1.md", "研发部当前编制30人。")
+        s_member = self._add_source(self.project_a, "人员花名册.md", "老王属于研发部。")
+        s_budget = self._add_source(self.project_a, "预算公式.md", "部门团建预算公式依赖研发部编制。")
+        s_dept_v2 = self._add_source(self.project_a, "部门编制v2.md", "研发部最新编制扩充为45人。")
+
+        self.mem.record_assertions(
+            self.owner, self.project_a, s_dept,
+            [{"subject": "研发部", "subject_type": "organization", "relation": "headcount", "value": "30人", "quote": "研发部当前编制30人。"}],
+        )
+        self.mem.record_assertions(
+            self.owner, self.project_a, s_member,
+            [{"subject": "老王", "subject_type": "person", "relation": "belongs_to", "object": "研发部", "object_type": "organization", "value": "研发部成员", "quote": "老王属于研发部。"}],
+        )
+        self.mem.record_assertions(
+            self.owner, self.project_a, s_budget,
+            [{"subject": "部门团建预算公式", "subject_type": "policy", "relation": "depends_on", "object": "研发部", "object_type": "organization", "value": "依赖研发部编制", "quote": "部门团建预算公式依赖研发部编制。"}],
+        )
+
+        self.mem.record_assertions(
+            self.owner, self.project_a, s_dept_v2,
+            [{"subject": "研发部", "subject_type": "organization", "relation": "headcount", "value": "45人", "quote": "研发部最新编制扩充为45人。"}],
+        )
+        conflicts = self.call("GET", f"/projects/{self.project_a}/operating-memory/conflicts", self.member)["items"]
+        dep_conflicts = [c for c in conflicts if c["conflict_kind"] == "dependency_impact"]
+        # ONLY the genuine depends_on edge (s_budget) is alerted; ordinary belongs_to (s_member) MUST NOT alarm!
+        self.assertEqual([c["affected_source_id"] for c in dep_conflicts], [s_budget])
+
+    def test_unique_alias_matching_connects_renamed_entities_and_respects_partitions(self):
+        s_office = self._add_source(self.project_a, "办公指南.md", "总部办公地址（简称总部地址、公司地址）位于张江A座3楼。")
+        s_ship = self._add_source(self.project_a, "收货规则.md", "快递收货地址默认寄送至总部地址。")
+        s_move = self._add_source(self.project_a, "搬家公告.md", "公司地址已搬迁至漕河泾B座8楼。")
+        s_owners_alias = self._add_source(self.project_a, "高管地址.md", "总部地址对应租约代号A1。", visibility="owners")
+
+        e1 = self.mem.record_assertions(
+            self.owner, self.project_a, s_office,
+            [{
+                "subject": "总部办公地址",
+                "subject_type": "location",
+                "subject_aliases": ["总部地址", "公司地址"],
+                "relation": "current_address",
+                "value": "张江A座3楼",
+                "quote": "总部办公地址（简称总部地址、公司地址）位于张江A座3楼。",
+            }],
+        )["created_edge_ids"][0]
+        # Doc 2 references alias "总部地址" -> must resolve to canonical "总部办公地址"!
+        self.mem.record_assertions(
+            self.owner, self.project_a, s_ship,
+            [{
+                "subject": "快递收货地址",
+                "subject_type": "policy",
+                "relation": "depends_on",
+                "object": "总部地址",
+                "object_type": "location",
+                "value": "默认寄送至总部地址",
+                "quote": "快递收货地址默认寄送至总部地址。",
+            }],
+        )
+        # Doc 3 updates via alias "公司地址" -> must supersede e1 AND trigger hop-1 dependency_impact on s_ship!
+        res3 = self.mem.record_assertions(
+            self.owner, self.project_a, s_move,
+            [{
+                "subject": "公司地址",
+                "subject_type": "location",
+                "relation": "current_address",
+                "value": "漕河泾B座8楼",
+                "quote": "公司地址已搬迁至漕河泾B座8楼。",
+            }],
+        )
+        self.assertEqual(res3["superseded_edge_ids"], [e1])
+        conflicts = self.call("GET", f"/projects/{self.project_a}/operating-memory/conflicts", self.member)["items"]
+        kinds = {(c["conflict_kind"], c["affected_source_id"]) for c in conflicts}
+        self.assertIn(("direct_override", s_office), kinds)
+        self.assertIn(("dependency_impact", s_ship), kinds)
+
+        # Owners partition MUST create its own separate entity and never cross-merge with project visibility!
+        self.mem.record_assertions(
+            self.owner, self.project_a, s_owners_alias,
+            [{
+                "subject": "总部地址",
+                "subject_type": "location",
+                "relation": "lease_code",
+                "value": "A1",
+                "quote": "总部地址对应租约代号A1。",
+            }],
+        )
+        with self.store.database.connect() as conn:
+            ents = conn.execute(
+                "SELECT visibility, canonical_key FROM memory_entities WHERE project_id = ? AND (canonical_key = '总部办公地址' OR canonical_key = '总部地址')",
+                (self.project_a,),
+            ).fetchall()
+        self.assertEqual({(r["visibility"], r["canonical_key"]) for r in ents}, {("project", "总部办公地址"), ("owners", "总部地址")})
+
+    def test_provider_emits_source_backed_role_memory_and_hides_superseded_role_after_correction(self):
+        s_roles = self._add_source(self.project_a, "职责分工.md", "成员甲负责财务采购初审，并跟进供应商对账。")
+        s_owner_role = self._add_source(self.project_a, "高管分工.md", "负责人审批财务采购机密底线。", visibility="owners")
+        self.mem.record_role_memories(
+            self.owner, self.project_a, s_roles,
+            [{
+                "user_id": self.member["id"],
+                "facet": "tasks",
+                "domain": "财务采购",
+                "summary": "成员甲负责财务采购初审",
+                "quote": "成员甲负责财务采购初审",
+            }],
+        )
+        self.mem.record_role_memories(
+            self.owner, self.project_a, s_owner_role,
+            [{
+                "user_id": self.owner["id"],
+                "facet": "role",
+                "domain": "财务采购机密",
+                "summary": "负责人审批财务采购机密底线",
+                "quote": "负责人审批财务采购机密底线。",
+            }],
+        )
+        with self.store.database.connect() as conn:
+            rev = self.store.database.revision(conn)
+        provider = self.app.state.qa.memory_provider
+        # Member receives project-visible role memory, NEVER owners role memory!
+        items = provider.fetch_context(self.member, [self.project_a], "谁负责财务采购？", snapshot=(rev, self.now + 100.0))
+        self.assertTrue(any(i.id.startswith("role:") and "财务采购初审" in i.summary for i in items))
+        self.assertFalse(any("机密底线" in i.summary for i in items))
+
+        # Owner corrects the role -> stale extracted role is immediately excluded from Chat memory_context!
+        self.mem.correct_role_memory(
+            self.owner, self.project_a, self.member["id"],
+            facet="tasks", domain="财务采购", summary="改为负责财务采购终审",
+        )
+        with self.store.database.connect() as conn:
+            rev2 = self.store.database.revision(conn)
+        items_after = provider.fetch_context(self.member, [self.project_a], "谁负责财务采购？", snapshot=(rev2, self.now + 200.0))
+        self.assertFalse(any("财务采购初审" in i.summary for i in items_after))
+
 if __name__ == "__main__":
     unittest.main()

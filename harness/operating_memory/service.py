@@ -21,6 +21,9 @@ ENTITY_TYPES = frozenset({
 })
 ROLE_FACETS = frozenset({"role", "tasks", "workflow", "knowhow"})
 CONFLICT_RESOLUTIONS = frozenset({"acknowledged", "resolved", "dismissed"})
+DEPENDENCY_RELATIONS = frozenset({
+    "depends_on", "references", "derived_from", "inherits_from", "uses", "follows", "依赖", "引用",
+})
 
 _STOP_WORDS = frozenset("""
     请问 咱们 这边 一下 多少 怎么 什么 哪个 哪些 是否 可以 需要 目前 现在 根据 按照 关于 相关
@@ -368,13 +371,33 @@ class OperatingMemoryService:
             (team_id, project_id, visibility, key),
         ).fetchone()
         incoming_aliases = [_collapse_ws(a) for a in (aliases or []) if _collapse_ws(a) and _collapse_ws(a) != clean_name]
+        if existing is None:
+            # Fallback: unique unambiguous alias match strictly within the exact same partition.
+            incoming_keys = {key, *(normalize_key(a) for a in incoming_aliases)}
+            candidates = connection.execute(
+                """
+                SELECT * FROM memory_entities
+                WHERE team_id = ? AND project_id = ? AND visibility = ?
+                """,
+                (team_id, project_id, visibility),
+            ).fetchall()
+            matches = []
+            for row in candidates:
+                row_keys = {row["canonical_key"], *(normalize_key(a) for a in json.loads(row["aliases_json"]))}
+                if incoming_keys & row_keys:
+                    matches.append(row)
+            if len(matches) == 1:
+                existing = matches[0]
         if existing is not None:
-            merged = list(dict.fromkeys([*json.loads(existing["aliases_json"]), *incoming_aliases]))[:20]
-            if merged != json.loads(existing["aliases_json"]):
+            extra_aliases = [clean_name, *incoming_aliases] if clean_name != existing["name"] else incoming_aliases
+            current_aliases = json.loads(existing["aliases_json"])
+            merged = list(dict.fromkeys([*current_aliases, *(a for a in extra_aliases if a != existing["name"])]))[:20]
+            if merged != current_aliases:
                 connection.execute(
                     "UPDATE memory_entities SET aliases_json = ?, updated_at = ? WHERE id = ?",
                     (json.dumps(merged, ensure_ascii=False), now, existing["id"]),
                 )
+                existing = connection.execute("SELECT * FROM memory_entities WHERE id = ?", (existing["id"],)).fetchone()
             return dict(existing)
         eid = identifier()
         connection.execute(
@@ -785,20 +808,23 @@ class OperatingMemoryService:
         now: float,
         revision: int,
     ) -> list[str]:
-        """Traverse 1-2 hops of active dependency edges in the exact same partition."""
+        """Traverse 1-2 hops of active explicit dependency edges in the exact same partition."""
         created: list[str] = []
         visited_entities = {subject_entity["id"]}
+        dep_rels = sorted(DEPENDENCY_RELATIONS)
+        dep_placeholders = ", ".join("?" for _ in dep_rels)
         hop1_rows = connection.execute(
-            """
+            f"""
             SELECT e.*, subj.name AS subject_name
             FROM memory_edges AS e
             JOIN memory_entities AS subj ON subj.id = e.subject_entity_id
             WHERE e.team_id = ? AND e.project_id = ? AND e.visibility = ?
               AND e.object_entity_id = ? AND e.id != ?
+              AND e.relation IN ({dep_placeholders})
               AND e.authority_status = 'approved' AND e.expired_at IS NULL
             ORDER BY e.valid_at DESC, e.id ASC
             """,
-            (team_id, project_id, visibility, subject_entity["id"], trigger_edge_id),
+            (team_id, project_id, visibility, subject_entity["id"], trigger_edge_id, *dep_rels),
         ).fetchall()
 
         hop1_subjects: list[tuple[str, str]] = []
@@ -836,16 +862,17 @@ class OperatingMemoryService:
 
         for hop1_entity_id, hop1_name in hop1_subjects:
             hop2_rows = connection.execute(
-                """
+                f"""
                 SELECT e.*, subj.name AS subject_name
                 FROM memory_edges AS e
                 JOIN memory_entities AS subj ON subj.id = e.subject_entity_id
                 WHERE e.team_id = ? AND e.project_id = ? AND e.visibility = ?
                   AND e.object_entity_id = ? AND e.id != ?
+                  AND e.relation IN ({dep_placeholders})
                   AND e.authority_status = 'approved' AND e.expired_at IS NULL
                 ORDER BY e.valid_at DESC, e.id ASC
                 """,
-                (team_id, project_id, visibility, hop1_entity_id, trigger_edge_id),
+                (team_id, project_id, visibility, hop1_entity_id, trigger_edge_id, *dep_rels),
             ).fetchall()
             for dep2 in hop2_rows:
                 if dep2["subject_entity_id"] in visited_entities:
