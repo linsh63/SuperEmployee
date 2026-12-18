@@ -463,6 +463,11 @@ class OperatingMemoryService:
         for raw in assertions:
             if not isinstance(raw, dict):
                 raise StoreError(422, "invalid_memory_assertion")
+            operation = str(raw.get("operation") or "upsert")
+            if operation not in ("upsert", "keep_unchanged"):
+                raise StoreError(422, "invalid_memory_operation")
+            if operation == "keep_unchanged":
+                continue
             subject_name = _collapse_ws(raw.get("subject") or "")
             relation = normalize_key(raw.get("relation") or "")
             value_text = _collapse_ws(raw.get("value") or "")

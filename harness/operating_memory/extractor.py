@@ -14,71 +14,39 @@ from harness.backend.teams import directory_profile
 from .service import OperatingMemoryService, _quote_in_text
 
 
-EXTRACT_PROMPT_VERSION = "operating-memory-m1-v3"
+EXTRACT_PROMPT_VERSION = "operating-memory-m1-v4"
 EXTRACT_MAX_TOKENS = 2800
 LEASE_SECONDS = 300
-
-_UNCHANGED_STRIP_CHARS = " \t\r\n。.;；,，!！()（）[]【】\"'“”‘’"
-_UNCHANGED_VALUES = frozenset({
-    "不变",
-    "仍不变",
-    "暂不变",
-    "依然不变",
-    "保持不变",
-    "仍保持不变",
-    "暂保持不变",
-    "继续保持不变",
-    "维持不变",
-    "无变化",
-    "无变更",
-    "未变化",
-    "未变更",
-    "沿用原规定",
-    "沿用旧规",
-    "沿用原有规定",
-    "维持原状",
-    "维持原规定",
-    "维持原样",
-    "保持原样",
-    "同前",
-    "照旧",
-    "unchanged",
-    "no change",
-    "remains unchanged",
-    "stays the same",
-})
-
-
-def _is_unchanged_noop_value(value: str) -> bool:
-    normalized = (value or "").strip(_UNCHANGED_STRIP_CHARS).lower()
-    return normalized in _UNCHANGED_VALUES
 
 EXTRACTION_PROMPT = """你是企业项目运行记忆提取器。仅从给定的单份项目资料中抽取结构化的【业务状态/依赖关系】与【明确成员职责】，用于后台冲突检测和状态跟踪。
 
 硬性规则：
 1. 只能输出资料原文中明确出现的事实，严禁脑补或推断原文未写的细节。
 2. 每条 assertion 和 role_memory 必须携带 `quote`，且必须是原文中的逐字连续片段。
-3. 复用 `existing_entities` 中已有实体名称及其已有 `relations` 名称（如语义一致，保持完全相同的规范名称与 `relation`，避免同类属性换词导致断链）；若原文同时出现该主体的常见简称或别称，填入 `subject_aliases`。
+3. 参考 `existing_entities` 中已有实体名称及其当前活跃的 `relations` / `active_states`：如语义一致，复用完全相同的规范名称与 `relation`（避免同类属性换词导致断链）；若原文同时出现该主体的常见简称或别称，填入 `subject_aliases`。
 4. 严格区分【因果/引用依赖】与【普通归属关系】：
    - 当某项规则、配置或文档**依赖或引用**另一实体的值（例如“快递收货地址默认使用总部办公地址”“供应商模板引用快递收货地址”，一旦后者变更前者需同步核对）时，`relation` **必须统一填 `"depends_on"`**，并在 `object` 填写被依赖的规范实体名、`object_type` 填其类型。
    - 若仅为**普通归属、成员隶属或静态位置**（例如“老王属于研发部”“A项目位于北京”，对方变更并不直接导致本条失效），`relation` 使用 `belongs_to` / `member_of` / `located_in`，**禁止使用 `depends_on`**。
    - 若无指向实体，`object` 与 `object_type` 均填 `null`。
 5. 完整保留适用范围与例外条件到 `condition`（例如“外包采购不适用”），禁止丢弃限定条件。
 6. `role_memories` 仅当原文明确指明某成员的职责/任务/流程分工，且能对应到 `project_members` 中的真实 `user_id` 时才输出；无法匹配真实 `user_id` 时不得编造。
-7. 若原文仅声明某项既有规则“保持不变 / 维持不变 / 沿用原规定 / 无变化”，不要输出该条 assertion，避免用“不变”误覆盖旧值。
+7. 用 `operation` 严格区分具体状态写入与“维持不变”声明：
+   - `"upsert"`（默认）：原文明确给出具体的业务状态值、修订后新值、条件变化、依赖关系或废止结论，`value` 必须填写具体内容。
+   - `"keep_unchanged"`：原文仅声明某项既有规则保持不变、沿用原口径或暂不调整且未给出新值；建议直接省略，如确需输出必须标记 `operation: "keep_unchanged"`，严禁把“不变/维持原状”作为 `upsert` 的 `value` 覆盖 `active_states` 中的旧值。
 8. 面对较长手册或综合制度文档，最多提炼 10 条最核心的长期业务状态或依赖关系，保持陈述精炼；若资料无值得沉淀的长期状态或职责，返回空数组 `{"assertions": [], "role_memories": []}`。
 
 输出严格 JSON：
 {
   "assertions": [
     {
+      "operation": "upsert|keep_unchanged（默认 upsert；仅声明维持原状时填 keep_unchanged）",
       "subject": "规范主体名",
       "subject_type": "policy|resource|location|schedule|metric|deliverable|person|organization|other",
       "subject_aliases": ["可选：原文中出现的简称或别称"],
       "relation": "简短规范属性或关系，依赖必须填 depends_on；属性如 current_address / threshold / deadline / rule_value；普通归属如 belongs_to / located_in",
       "object": "可选：被依赖或指向的规范实体名，无则 null",
       "object_type": "当 object 非空时必填（policy|resource|location|schedule|metric|deliverable|person|organization|other），无 object 时填 null",
-      "value": "核心值或结论摘要",
+      "value": "当 operation=upsert 时必填核心值或结论摘要；operation=keep_unchanged 时可为空字符串或 null",
       "condition": "适用范围或例外条件，无则空字符串",
       "fact": "不超过200字的完整客观陈述（含条件）",
       "quote": "原文逐字片段",
@@ -107,6 +75,7 @@ def auto_extract_enabled() -> bool:
 class ExtractedAssertion(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    operation: Literal["upsert", "keep_unchanged"] | None = "upsert"
     subject: str = Field(min_length=1, max_length=120)
     subject_type: Literal[
         "policy", "resource", "location", "schedule", "metric",
@@ -119,19 +88,28 @@ class ExtractedAssertion(BaseModel):
         "policy", "resource", "location", "schedule", "metric",
         "deliverable", "person", "organization", "other",
     ] | None = None
-    value: str = Field(min_length=1, max_length=240)
+    value: str | None = Field(default=None, max_length=240)
     condition: str = Field(default="", max_length=240)
     fact: str = Field(default="", max_length=240)
     quote: str = Field(min_length=1, max_length=4000)
     confidence: float = Field(default=0.8, ge=0.0, le=1.0)
 
     @model_validator(mode="after")
-    def _validate_object_type(self):
+    def _validate_fields(self):
+        if self.operation is None:
+            self.operation = "upsert"
         if self.object is None or not self.object.strip():
             self.object = None
             self.object_type = "other"
         elif self.object_type is None:
             raise ValueError("object_type is required when object is non-empty")
+        cleaned_value = (self.value or "").strip()
+        if self.operation == "upsert":
+            if not cleaned_value:
+                raise ValueError("value is required when operation is upsert")
+            self.value = cleaned_value
+        else:
+            self.value = cleaned_value
         return self
 
 
@@ -347,22 +325,47 @@ class OperatingMemoryExtractor:
                     for edge in connection.execute(
                         """
                         SELECT * FROM memory_edges
-                        WHERE expired_at IS NULL AND (subject_entity_id = ? OR object_entity_id = ?)
+                        WHERE team_id = ? AND project_id = ? AND visibility = ?
+                          AND expired_at IS NULL
+                          AND (subject_entity_id = ? OR object_entity_id = ?)
+                        ORDER BY CASE WHEN authority_status = 'approved' THEN 0 ELSE 1 END,
+                                 valid_at DESC, created_at DESC, id DESC
                         """,
-                        (r["id"], r["id"]),
+                        (job["team_id"], job["project_id"], job["visibility"], r["id"], r["id"]),
                     ).fetchall()
                     if self.service._edge_sources_visible(connection, actor["id"], edge) is not None
                 ]
                 if not live_edges:
                     continue
-                active_relations = list(dict.fromkeys(
-                    edge["relation"] for edge in live_edges if edge["subject_entity_id"] == r["id"]
-                ))[:6]
+                subj_edges = [
+                    edge for edge in live_edges
+                    if edge["subject_entity_id"] == r["id"] and edge["authority_status"] in ("approved", "proposed")
+                ]
+                active_relations = list(dict.fromkeys(edge["relation"] for edge in subj_edges))[:6]
+                active_states = []
+                seen_states = set()
+                for edge in subj_edges:
+                    state_key = (edge["relation"], edge["value_text"], edge["condition_text"])
+                    if state_key in seen_states:
+                        continue
+                    seen_states.add(state_key)
+                    state_entry = {
+                        "relation": edge["relation"],
+                        "value": edge["value_text"][:120],
+                    }
+                    if edge["condition_text"]:
+                        state_entry["condition"] = edge["condition_text"][:100]
+                    if edge["authority_status"] != "approved":
+                        state_entry["status"] = edge["authority_status"]
+                    active_states.append(state_entry)
+                    if len(active_states) >= 6:
+                        break
                 entities.append({
                     "name": r["name"],
                     "type": r["entity_type"],
                     "aliases": json.loads(r["aliases_json"]),
                     "relations": active_relations,
+                    "active_states": active_states,
                 })
             members = []
             for m in connection.execute(
@@ -448,9 +451,10 @@ class OperatingMemoryExtractor:
             valid_member_ids = {m["user_id"] for m in members}
             valid_assertions = []
             for item in parsed.assertions:
-                if not _quote_in_text(item.quote, raw_text) or _is_unchanged_noop_value(item.value):
+                if item.operation == "keep_unchanged" or not _quote_in_text(item.quote, raw_text):
                     continue
                 valid_assertions.append({
+                    "operation": item.operation,
                     "subject": item.subject,
                     "subject_type": item.subject_type,
                     "subject_aliases": item.subject_aliases,

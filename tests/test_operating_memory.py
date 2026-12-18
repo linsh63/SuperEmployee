@@ -1397,17 +1397,28 @@ class OperatingMemoryTests(unittest.TestCase):
         items_after = provider.fetch_context(self.member, [self.project_a], "谁负责财务采购？", snapshot=(rev2, self.now + 200.0))
         self.assertFalse(any("财务采购初审" in i.summary for i in items_after))
 
-    def test_extractor_passes_only_live_entity_relations_in_existing_entities(self):
-        s_live = self._add_source(self.project_a, "现行额度.md", "采购免审额度800元。")
+    def test_extractor_passes_only_live_entity_relations_and_active_states(self):
+        s_live = self._add_source(self.project_a, "现行额度.md", "采购免审额度800元，外包除外。")
         s_recalled = self._add_source(self.project_a, "撤回额度.md", "采购免审额度旧版草稿。")
+        s_owners = self._add_source(self.project_a, "高管机密额度.md", "采购免审额度机密底线2000元。", visibility="owners")
         s_next = self._add_source(self.project_a, "新修订.md", "采购免审额度800元，外包也适用。")
         self.mem.record_assertions(
             self.owner, self.project_a, s_live,
-            [{"subject": "采购免审额度", "relation": "threshold", "value": "800元", "quote": "采购免审额度800元。"}],
+            [{
+                "subject": "采购免审额度",
+                "relation": "threshold",
+                "value": "800元",
+                "condition": "外包除外",
+                "quote": "采购免审额度800元，外包除外。",
+            }],
         )
         self.mem.record_assertions(
             self.owner, self.project_a, s_recalled,
             [{"subject": "采购免审额度", "relation": "stale_rel", "value": "旧版草稿", "quote": "采购免审额度旧版草稿。"}],
+        )
+        self.mem.record_assertions(
+            self.owner, self.project_a, s_owners,
+            [{"subject": "采购免审额度", "relation": "secret_cap", "value": "2000元", "quote": "采购免审额度机密底线2000元。"}],
         )
         self._recall_source(s_recalled)
         seen = []
@@ -1417,14 +1428,69 @@ class OperatingMemoryTests(unittest.TestCase):
         self.assertEqual(len(seen), 1)
         by_name = {e["name"]: e for e in seen[0]}
         self.assertEqual(by_name["采购免审额度"]["relations"], ["threshold"])
+        self.assertEqual(
+            by_name["采购免审额度"]["active_states"],
+            [{"relation": "threshold", "value": "800元", "condition": "外包除外"}],
+        )
 
-    def test_extractor_skips_unchanged_noop_values_without_spurious_override(self):
+    def test_extractor_operation_keep_unchanged_and_schema_contract(self):
+        from pydantic import ValidationError
+        from harness.operating_memory.extractor import parse_extraction_output
+
+        # Schema contract: keep_unchanged allows null/empty value; upsert requires non-empty value.
+        parsed_keep = parse_extraction_output({
+            "assertions": [
+                {
+                    "operation": "keep_unchanged",
+                    "subject": "年假基数",
+                    "subject_type": "policy",
+                    "relation": "days",
+                    "value": None,
+                    "quote": "年假基数按现行口径继续执行。",
+                }
+            ],
+            "role_memories": [],
+        })
+        self.assertEqual(parsed_keep.assertions[0].operation, "keep_unchanged")
+        self.assertEqual(parsed_keep.assertions[0].value, "")
+
+        parsed_null_op = parse_extraction_output({
+            "assertions": [
+                {
+                    "operation": None,
+                    "subject": "年假基数",
+                    "subject_type": "policy",
+                    "relation": "days",
+                    "value": "12天",
+                    "quote": "年假基数调整为12天。",
+                }
+            ],
+            "role_memories": [],
+        })
+        self.assertEqual(parsed_null_op.assertions[0].operation, "upsert")
+        self.assertEqual(parsed_null_op.assertions[0].value, "12天")
+
+        with self.assertRaises(ValidationError):
+            parse_extraction_output({
+                "assertions": [
+                    {
+                        "operation": "upsert",
+                        "subject": "年假基数",
+                        "subject_type": "policy",
+                        "relation": "days",
+                        "value": "   ",
+                        "quote": "年假基数调整。",
+                    }
+                ],
+                "role_memories": [],
+            })
+
         s_old = self._add_source(
             self.project_a,
             "人才政策v1.md",
             "新员工试用期为6个月。年假基数为10天。交通补贴标准为每月300元。",
         )
-        e_prob = self.mem.record_assertions(
+        e_ids = self.mem.record_assertions(
             self.owner,
             self.project_a,
             s_old,
@@ -1438,50 +1504,83 @@ class OperatingMemoryTests(unittest.TestCase):
         s_rev = self._add_source(
             self.project_a,
             "人才政策修订通知.md",
-            "本次修订：交通补贴标准调整为每月500元；新员工试用期保持不变。年假基数沿用原规定。",
+            "本次修订：交通补贴标准调整为每月500元；新员工试用期不作调整。年假基数按现行口径继续执行。",
         )
-        self.model.extract_handler = lambda payload: (
-            {
-                "assertions": [
-                    {
-                        "subject": "新员工试用期",
-                        "subject_type": "policy",
-                        "relation": "duration",
-                        "value": "保持不变。",
-                        "quote": "新员工试用期保持不变。",
-                    },
-                    {
-                        "subject": "年假基数",
-                        "subject_type": "policy",
-                        "relation": "days",
-                        "value": "沿用原规定",
-                        "quote": "年假基数沿用原规定。",
-                    },
-                    {
-                        "subject": "交通补贴标准",
-                        "subject_type": "policy",
-                        "relation": "amount",
-                        "value": "每月500元",
-                        "quote": "交通补贴标准调整为每月500元",
-                    },
-                ],
-                "role_memories": [],
-            },
-            {"prompt_tokens": 80, "completion_tokens": 40, "total_tokens": 120},
-        )
+        seen_entities: list[list[dict]] = []
+
+        def handle_rev(payload):
+            seen_entities.append(payload["existing_entities"])
+            return (
+                {
+                    "assertions": [
+                        {
+                            "operation": "keep_unchanged",
+                            "subject": "新员工试用期",
+                            "subject_type": "policy",
+                            "relation": "duration",
+                            "value": None,
+                            "quote": "新员工试用期不作调整。",
+                        },
+                        {
+                            "operation": "keep_unchanged",
+                            "subject": "年假基数",
+                            "subject_type": "policy",
+                            "relation": "days",
+                            "value": "继续按现行口径执行",
+                            "quote": "年假基数按现行口径继续执行。",
+                        },
+                        {
+                            "operation": "upsert",
+                            "subject": "交通补贴标准",
+                            "subject_type": "policy",
+                            "relation": "amount",
+                            "value": "每月500元",
+                            "quote": "交通补贴标准调整为每月500元",
+                        },
+                    ],
+                    "role_memories": [],
+                },
+                {"prompt_tokens": 80, "completion_tokens": 40, "total_tokens": 120},
+            )
+
+        self.model.extract_handler = handle_rev
         self.extractor.enqueue_manual(self.owner, self.project_a, s_rev)
         self.assertTrue(self.extractor.process_next())
 
+        # Extractor MUST pass existing active_states so the model sees current values before deciding.
+        by_ent = {e["name"]: e for e in seen_entities[0]}
+        self.assertEqual(by_ent["新员工试用期"]["active_states"], [{"relation": "duration", "value": "6个月"}])
+        self.assertEqual(by_ent["年假基数"]["active_states"], [{"relation": "days", "value": "10天"}])
+        self.assertEqual(by_ent["交通补贴标准"]["active_states"], [{"relation": "amount", "value": "每月300元"}])
+
         idx = self.call("GET", f"/projects/{self.project_a}/operating-memory/index", self.member)
         by_subj = {s["subject"]: s["value"] for s in idx["states"]}
-        # Unchanged clauses MUST keep their original values and NOT trigger spurious conflicts!
+        # keep_unchanged clauses MUST leave active edges untouched and create NO spurious conflicts!
         self.assertEqual(by_subj["新员工试用期"], "6个月")
         self.assertEqual(by_subj["年假基数"], "10天")
-        # Real changed clause MUST update and emit exactly 1 direct_override conflict.
+        # Real upsert MUST update and emit exactly 1 direct_override conflict.
         self.assertEqual(by_subj["交通补贴标准"], "每月500元")
         self.assertEqual(len(idx["conflicts"]), 1)
         self.assertEqual(idx["conflicts"][0]["conflict_kind"], "direct_override")
-        self.assertEqual(idx["conflicts"][0]["affected_edge_id"], e_prob[2])
+        self.assertEqual(idx["conflicts"][0]["affected_edge_id"], e_ids[2])
+
+        # Direct service API also honors keep_unchanged as a no-op and rejects unknown operations.
+        noop_res = self.mem.record_assertions(
+            self.owner,
+            self.project_a,
+            s_rev,
+            [{"operation": "keep_unchanged", "subject": "年假基数", "relation": "days", "quote": "年假基数按现行口径继续执行。"}],
+        )
+        self.assertEqual(noop_res["created_edge_ids"], [])
+        self.assertEqual(noop_res["superseded_edge_ids"], [])
+        with self.assertRaises(StoreError) as bad_op:
+            self.mem.record_assertions(
+                self.owner,
+                self.project_a,
+                s_rev,
+                [{"operation": "delete_all", "subject": "年假基数", "relation": "days", "value": "x", "quote": "年假基数按现行口径继续执行。"}],
+            )
+        self.assertEqual(bad_op.exception.status, 422)
 
     def test_extractor_uses_expanded_max_tokens_budget_for_long_handbooks(self):
         from harness.operating_memory.extractor import EXTRACT_MAX_TOKENS
