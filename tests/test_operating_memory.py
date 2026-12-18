@@ -1118,5 +1118,87 @@ class OperatingMemoryTests(unittest.TestCase):
         self.assertEqual(edges, 0)
 
 
+    def test_member_cannot_write_or_enqueue_and_outsider_cannot_be_corrected(self):
+        source=self._add_source(self.project_a,'boundary.md','免审额度800元。')
+        for fn in (lambda:self.extractor.enqueue_manual(self.member,self.project_a,source),
+                   lambda:self.mem.record_assertions(self.member,self.project_a,source,
+                       [{'subject':'额度','relation':'limit','value':'800','quote':'免审额度800元。'}]),
+                   lambda:self.mem.correct_role_memory(self.owner,self.project_a,self.outsider['id'],
+                       facet='role',domain='财务',summary='负责人')):
+            with self.assertRaises(StoreError) as error:fn()
+            self.assertEqual(error.exception.status,404)
+
+    def test_expired_extractor_without_takeover_never_commits(self):
+        source=self._add_source(self.project_a,'lease.md','免审额度800元。')
+        self.extractor.enqueue_manual(self.owner,self.project_a,source)
+        def expired(payload):
+            with self.store.database.connect(write=True) as conn:
+                conn.execute("UPDATE memory_extract_jobs SET lease_until=0 WHERE status='running'")
+            return {'assertions':[{'subject':'额度','relation':'limit','value':'800','quote':'免审额度800元。'}]},{}
+        self.model.extract_handler=expired
+        self.extractor.process_next()
+        with self.store.database.connect() as conn:
+            self.assertEqual(conn.execute('SELECT count(*) FROM memory_edges').fetchone()[0],0)
+            self.assertEqual(conn.execute('SELECT error FROM memory_extract_jobs').fetchone()[0],'lease_expired')
+
+    def test_retired_entity_names_never_enter_extraction_context(self):
+        source=self._add_source(self.project_a,'old.md','秘密采购地址为A楼。')
+        self.mem.record_assertions(self.owner,self.project_a,source,
+            [{'subject':'秘密采购地址','relation':'address','value':'A楼','quote':'秘密采购地址为A楼。'}])
+        self._recall_source(source)
+        new=self._add_source(self.project_a,'new.md','采购额度800元。')
+        self.extractor.enqueue_manual(self.owner,self.project_a,new)
+        seen=[]
+        self.model.extract_handler=lambda payload:(seen.append(payload['existing_entities']) or {'assertions':[]}, {})
+        self.extractor.process_next()
+        self.assertEqual(seen,[[]])
+
+    def test_proposal_cannot_borrow_unrelated_review_trigger(self):
+        source=self._add_source(self.project_a,'pending.md','建议免审额度1200元。')
+        with self.store.database.connect(write=True) as conn:
+            conn.execute('INSERT INTO unclassified_chat_sources VALUES (?)',(source,))
+        review=self.reviews.create(self.owner,self.team_id,source,{'statement':'建议免审额度1200元。','quote':'建议免审额度1200元。','subject':'额度'})
+        result=self.mem.record_assertions(self.owner,self.project_a,source,
+            [{'subject':'额度','relation':'limit','value':'1200','quote':'建议免审额度1200元。'}],trigger_review_id=review['id'])
+        with self.store.database.connect() as conn:
+            row=conn.execute('SELECT authority_status FROM memory_edges WHERE id=?',(result['created_edge_ids'][0],)).fetchone()
+        self.assertEqual(row[0],'proposed')
+
+    def test_future_conflict_not_in_historical_provider_context(self):
+        old=self._add_source(self.project_a,'old.md','额度800元。')
+        new=self._add_source(self.project_a,'new.md','额度900元。')
+        first=self.mem.record_assertions(self.owner,self.project_a,old,
+            [{'subject':'额度','relation':'limit','value':'800','quote':'额度800元。'}])
+        before=self.now
+        self.mem.record_assertions(self.owner,self.project_a,new,
+            [{'subject':'额度','relation':'limit','value':'900','quote':'额度900元。'}],valid_at=before+10000)
+        with self.store.database.connect() as conn:rev=self.store.database.revision(conn)
+        items=self.app.state.qa.memory_provider.fetch_context(self.member,[self.project_a],'额度',snapshot=(rev,before))
+        self.assertFalse(any(item.category=='conflict' for item in items))
+        self.assertFalse(any('900' in item.summary for item in items))
+
+    def test_human_role_retraction_blocks_later_automatic_resurrection(self):
+        source=self._add_source(self.project_a,'roles.md','成员甲负责采购。')
+        self.mem.correct_role_memory(self.owner,self.project_a,self.member['id'],facet='role',domain='采购',summary='采购审核')
+        self.mem.correct_role_memory(self.owner,self.project_a,self.member['id'],facet='role',domain='采购',retract=True)
+        result=self.mem.record_role_memories(self.owner,self.project_a,source,
+            [{'user_id':self.member['id'],'facet':'role','domain':'采购','summary':'负责采购','quote':'成员甲负责采购。'}])
+        self.assertEqual(result['created_role_ids'],[])
+
+    def test_memory_withdrawn_during_respond_blocks_qa_commit(self):
+        source=self._add_source(self.project_a,'memory-only.md','总部办公地址为张江A座。')
+        self.mem.record_assertions(self.owner,self.project_a,source,
+            [{'subject':'总部办公地址','relation':'address','value':'张江A座','quote':'总部办公地址为张江A座。'}])
+        def recall(payload):
+            self.assertTrue(payload.get('memory_context'))
+            self._recall_source(source)
+            e=payload.get('evidence') or []
+            return {'status':'answered','answer':'总部办公地址为张江A座。','citation_ids':[r['id'] for r in e[:1]]},{}
+        self.model.answer_handler=recall
+        with patch.dict(os.environ,{'HARNESS_CHAT_MEMORY_CONTEXT':'1'}):
+            self.call('POST','/answers',self.member,{'question':'总部办公地址？',
+                'scope':{'kind':'projects','project_ids':[self.project_a]}},expected_status=404)
+        with self.store.database.connect() as conn:self.assertEqual(conn.execute('SELECT count(*) FROM qa_runs').fetchone()[0],0)
+
 if __name__ == "__main__":
     unittest.main()

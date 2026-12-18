@@ -413,7 +413,7 @@ class OperatingMemoryService:
         # Never downgrade owners-only evidence into project-visible memory.
         if source["visibility"] == "owners" and target_visibility == "project":
             raise StoreError(422, "memory_visibility_downgrade")
-        self._require_project_access(connection, actor, project_id, visibility=target_visibility)
+        self._require_project_access(connection, actor, project_id, visibility=target_visibility,owner_required=True)
 
         team_id, scope_kind = self._scope_partition(connection, project_id)
         raw_text = self.store.blobs.path(source["digest"]).read_text(encoding="utf-8")
@@ -466,7 +466,11 @@ class OperatingMemoryService:
             authority = str(raw.get("authority_status") or "approved")
             if authority not in ("proposed", "approved"):
                 raise StoreError(422, "invalid_memory_authority")
-            if (is_unclassified_chat or is_unapproved_proposal) and not trigger_review_id and not trigger_version_id:
+            verified_publication = connection.execute('''SELECT 1 FROM schedule_review_publications p
+                JOIN schedule_reviews r ON r.id=p.review_id WHERE p.source_id=? AND r.status='approved'
+                AND (? IS NULL OR r.id=?) AND (? IS NULL OR r.version_id=?)''',
+                (source_id,trigger_review_id,trigger_review_id,trigger_version_id,trigger_version_id)).fetchone()
+            if (is_unclassified_chat or is_unapproved_proposal) and not verified_publication:
                 authority = "proposed"
 
             subject_ent = self._upsert_entity(
@@ -799,6 +803,8 @@ class OperatingMemoryService:
 
         hop1_subjects: list[tuple[str, str]] = []
         for dep in hop1_rows:
+            if dep['subject_entity_id'] in visited_entities:
+                continue
             dep_sources = self._edge_live_system(connection, dep)
             if not dep_sources or any(s["source_id"] == trigger_source_id for s in dep_sources):
                 continue
@@ -890,7 +896,7 @@ class OperatingMemoryService:
             raise StoreError(422, "invalid_memory_visibility")
         if source["visibility"] == "owners" and target_visibility == "project":
             raise StoreError(422, "memory_visibility_downgrade")
-        self._require_project_access(connection, actor, project_id, visibility=target_visibility)
+        self._require_project_access(connection, actor, project_id, visibility=target_visibility,owner_required=True)
 
         team_id, _ = self._scope_partition(connection, project_id)
         raw_text = self.store.blobs.path(source["digest"]).read_text(encoding="utf-8")
@@ -928,16 +934,22 @@ class OperatingMemoryService:
                 """
                 SELECT 1 FROM users u WHERE u.id = ? AND (
                     EXISTS (SELECT 1 FROM memberships m WHERE m.user_id = u.id AND m.project_id = ?)
-                    OR EXISTS (SELECT 1 FROM membership_history mh WHERE mh.user_id = u.id AND mh.project_id = ?)
                 )
                 """,
-                (target_user_id, project_id, project_id),
+                (target_user_id, project_id),
             ).fetchone()
             if member_exists is None:
                 raise StoreError(422, "unknown_role_member")
 
             domain_key = normalize_key(domain_raw)
             provenance = self._collect_provenance(connection, source, quote)
+            corrected=connection.execute('''SELECT id FROM project_role_memories WHERE team_id=? AND project_id=?
+                AND visibility=? AND user_id=? AND facet=? AND domain_key=? AND origin='user_corrected'
+                ORDER BY updated_at DESC,id DESC LIMIT 1''',
+                (team_id,project_id,target_visibility,target_user_id,facet,domain_key)).fetchone()
+            if corrected is not None:
+                skipped_user_override.append(corrected['id'])
+                continue
 
             existing = connection.execute(
                 """
@@ -1038,7 +1050,8 @@ class OperatingMemoryService:
 
         with self.store.database.connect(write=True) as connection:
             self._require_project_access(connection, actor, project_id, visibility=visibility, owner_required=True)
-            if not connection.execute("SELECT 1 FROM users WHERE id = ?", (target_user_id,)).fetchone():
+            if not connection.execute("SELECT 1 FROM memberships WHERE user_id = ? AND project_id=?",
+                                      (target_user_id,project_id)).fetchone():
                 raise StoreError(404, "not_found")
             team_id, _ = self._scope_partition(connection, project_id)
             now = self.clock()

@@ -90,7 +90,7 @@ class OperatingMemoryProvider:
                     "SELECT * FROM memory_conflicts WHERE id = ? AND status = 'open'",
                     (cid,),
                 ).fetchone()
-                if crow is None or crow["project_id"] not in roles:
+                if crow is None or crow["project_id"] not in authorized_projects or crow['created_at']>snap_at:
                     continue
                 if crow["visibility"] not in self.service._allowed_visibilities(roles[crow["project_id"]]):
                     continue
@@ -100,6 +100,8 @@ class OperatingMemoryProvider:
                 if pair is None:
                     continue
                 trigger_edge, _ = pair
+                if trigger_edge['valid_at']>snap_at or (trigger_edge['invalid_at'] is not None and snap_at>=trigger_edge['invalid_at']):
+                    continue
                 trig_sources = self.service._edge_sources_visible(
                     connection, actor["id"], trigger_edge, snapshot_revision=snap_revision
                 )
@@ -139,7 +141,7 @@ class OperatingMemoryProvider:
                     """,
                     (eid, snap_revision, snap_revision),
                 ).fetchone()
-                if erow is None or erow["project_id"] not in roles:
+                if erow is None or erow["project_id"] not in authorized_projects:
                     continue
                 if erow["visibility"] not in self.service._allowed_visibilities(roles[erow["project_id"]]):
                     continue

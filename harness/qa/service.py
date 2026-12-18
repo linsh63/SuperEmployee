@@ -1592,6 +1592,11 @@ class AnswerService:
                     self._consume_summary(state)
                 self._require_projects(connection, state["actor"], (*state["selected"], *candidates),
                                        role_ceiling=role_ceiling)
+                for memory in state.get('memory_context') or ():
+                    if not self.retriever.evidence_visible(connection,state['actor'],[memory['project_id']],
+                            [{'source_id':sid} for sid in memory.get('source_ids',[])],
+                            role_ceiling=role_ceiling):
+                        raise StoreError(404,'not_found')
                 if refs and not self.retriever.evidence_visible(
                     connection, state["actor"], state["projects"], refs, snapshot=state["snapshot"],
                     role_ceiling=role_ceiling,

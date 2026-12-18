@@ -164,6 +164,21 @@ class OperatingMemoryExtractor:
             if connection.execute("SELECT 1 FROM unclassified_chat_sources WHERE source_id = ?", (source_id,)).fetchone():
                 return None
         team_id, _ = self.service._scope_partition(connection, source["project_id"])
+        # Automatic publications may be submitted by the final member voter.
+        # Extraction writes require a currently authorized project owner; never
+        # borrow the voter's identity or grant it additional permissions.
+        actor=self.store.actor_by_id(connection,actor_id)
+        if self.store._project_roles(connection,actor).get(source['project_id'])!='owner':
+            owner=None
+            for row in connection.execute("SELECT user_id FROM memberships WHERE project_id=? AND role='owner' ORDER BY user_id",
+                    (source['project_id'],)):
+                candidate=self.store.actor_by_id(connection,row['user_id'])
+                if (self.store._project_roles(connection,candidate).get(source['project_id'])=='owner'
+                        and self.service._source_visible(connection,candidate['id'],source_id,source['digest'],
+                            expected_project_id=source['project_id'],expected_visibility=source['visibility'])):
+                    owner=candidate['id'];break
+            if owner is None:return None
+            actor_id=owner
         job_id = identifier()
         changed = connection.execute(
             """
@@ -188,6 +203,7 @@ class OperatingMemoryExtractor:
 
     def enqueue_manual(self, actor: dict, project_id: str, source_id: str) -> dict:
         with self.store.database.connect(write=True) as connection:
+            self.service._require_project_access(connection,actor,project_id,owner_required=True)
             source = self.store._source(connection, actor, source_id)
             if source["status"] != "ready" or source["project_id"] != project_id:
                 raise StoreError(404, "not_found")
@@ -240,6 +256,11 @@ class OperatingMemoryExtractor:
 
             # Validate source liveness & gather same-partition context strictly inside (team_id, project_id, visibility).
             actor = self.store.actor_by_id(connection, job["actor_id"])
+            if self.store._project_roles(connection,actor).get(job['project_id'])!='owner':
+                connection.execute("""UPDATE memory_extract_jobs SET status='skipped',completed_at=?,
+                    error='memory_owner_required',lease_token=NULL,lease_until=NULL WHERE id=? AND lease_token=?""",
+                    (self.clock(),job['id'],lease_token))
+                return True
             if not self.service._source_visible(
                 connection,
                 actor["id"],
@@ -269,12 +290,15 @@ class OperatingMemoryExtractor:
                 }
                 for r in connection.execute(
                     """
-                    SELECT name, entity_type, aliases_json FROM memory_entities
+                    SELECT id, name, entity_type, aliases_json FROM memory_entities
                     WHERE team_id = ? AND project_id = ? AND visibility = ?
                     ORDER BY updated_at DESC LIMIT 40
                     """,
                     (job["team_id"], job["project_id"], job["visibility"]),
                 ).fetchall()
+                if any(self.service._edge_sources_visible(connection,actor['id'],edge) is not None
+                       for edge in connection.execute('''SELECT * FROM memory_edges WHERE expired_at IS NULL
+                           AND (subject_entity_id=? OR object_entity_id=?)''',(r['id'],r['id'])))
             ]
             members = []
             for m in connection.execute(
@@ -313,10 +337,15 @@ class OperatingMemoryExtractor:
         # Commit fenced by lease_token so an expired worker can never overwrite newer state.
         with self.store.database.connect(write=True) as connection:
             current_job = connection.execute(
-                "SELECT status, lease_token FROM memory_extract_jobs WHERE id = ?",
+                "SELECT status, lease_token, lease_until FROM memory_extract_jobs WHERE id = ?",
                 (job["id"],),
             ).fetchone()
-            if current_job is None or current_job["lease_token"] != lease_token:
+            if current_job is None or current_job["lease_token"] != lease_token or current_job['status']!='running':
+                return True
+            if current_job['lease_until'] is None or current_job['lease_until']<=self.clock():
+                connection.execute("""UPDATE memory_extract_jobs SET status='failed',error='lease_expired',
+                    completed_at=?,lease_token=NULL,lease_until=NULL,usage_json=? WHERE id=? AND lease_token=?""",
+                    (self.clock(),json.dumps(usage_dict),job['id'],lease_token))
                 return True
             if error_code is not None or parsed is None:
                 connection.execute(
