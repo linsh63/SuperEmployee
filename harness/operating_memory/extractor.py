@@ -502,6 +502,12 @@ class OperatingMemoryExtractor:
                     valid_roles,
                     visibility=job["visibility"],
                 )
+            if job['review_id']:
+                from harness.autonomy.gate import bot_automation_enabled, gate_for
+                if bot_automation_enabled():
+                    from harness.schedule.reviews import ReviewService
+                    gate_for(self.store, ReviewService(self.store, clock=self.clock)).notify_post_approval_conflicts_in_transaction(
+                        connection, actor, job['review_id'])
             connection.execute(
                 """
                 UPDATE memory_extract_jobs

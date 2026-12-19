@@ -67,6 +67,11 @@ class WritingService:
         self.reviews = ReviewService(store, clock=clock)
         self.windows = ChatWindows(store,self.reviews,lambda:self.clock())
 
+    def _admit_automation(self, connection, review_id):
+        from harness.autonomy.gate import bot_automation_enabled, gate_for
+        if bot_automation_enabled():
+            gate_for(self.store, self.reviews).evaluate_review_admission_in_transaction(connection, review_id)
+
     def submit(self, actor, source_id):
         with self.store.database.connect(write=True) as connection:
             self.store._source(connection, actor, source_id)
@@ -575,6 +580,7 @@ class WritingService:
                             self.reviews.append_evidence(connection, actor, existing, primary_sid, claim['quote'])
                             for sq in claim.get('supporting_quotes') or []:
                                 self.reviews.append_evidence(connection, actor, existing, sq['msg_id'], sq['quote'])
+                            self._admit_automation(connection, existing)
                             created_review_ids.append(existing)
                             if card is not None:
                                 prev_row = connection.execute(
@@ -618,6 +624,7 @@ class WritingService:
                             )
                         for sq in claim.get('supporting_quotes') or []:
                             self.reviews.append_evidence(connection, actor, new_id, sq['msg_id'], sq['quote'])
+                        self._admit_automation(connection, new_id)
                         created_review_ids.append(new_id)
                         if card is not None:
                             created_row = connection.execute(
@@ -889,6 +896,8 @@ class WritingService:
                                 )
                                 ids.append(new)
                                 outcome['action'] = 'create_review'
+                    for review_id in set(ids):
+                        self._admit_automation(connection, review_id)
                     connection.execute('DELETE FROM write_context_dependencies WHERE source_id=?', (job['source_id'],))
                     connection.executemany(
                         'INSERT INTO write_context_dependencies VALUES (?,?,?)',

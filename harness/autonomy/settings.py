@@ -103,5 +103,11 @@ class BotSettingsService:
                 (team_id, updated['autonomy_level'], json.dumps(updated['capabilities'], sort_keys=True),
                  updated['revision'], updated['updated_by'], updated['updated_at']))
             Database.bump_team_revision(connection)
+            if current['autonomy_level'] != 'manual' and updated['autonomy_level'] == 'manual':
+                from .gate import bot_automation_enabled, gate_for
+                if bot_automation_enabled():
+                    from harness.schedule.reviews import ReviewService
+                    gate_for(self.store, ReviewService(self.store)).trip_team_in_transaction(
+                        connection, team_id, 'team_manual', actor['id'])
         self.store.cache.invalidate()
         return updated

@@ -21,10 +21,14 @@ def active_version(alias, snapshot):
     revision, applies_at = snapshot
     return f"""
         {alias}.revision <= ? AND {alias}.effective_at <= ?
+        AND NOT EXISTS (SELECT 1 FROM schedule_review_disputes AS disputed
+                        WHERE disputed.version_id = {alias}.version_id)
         AND NOT EXISTS (
             SELECT 1 FROM knowledge_publications AS newer
             WHERE newer.project_id = {alias}.project_id AND newer.rule_key = {alias}.rule_key
                 AND newer.revision > {alias}.revision AND newer.revision <= ? AND newer.effective_at <= ?
+                AND NOT EXISTS (SELECT 1 FROM schedule_review_disputes AS disputed
+                                WHERE disputed.version_id = newer.version_id)
         )
     """, (revision, applies_at, revision, applies_at)
 

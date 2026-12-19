@@ -194,6 +194,8 @@ class OperatingMemoryService:
             """
             SELECT s.id FROM sources AS s
             WHERE s.id = ? AND s.digest = ? AND s.status = 'ready' AND s.project_id = ?
+              AND NOT EXISTS (SELECT 1 FROM knowledge_publications p JOIN schedule_review_disputes d
+                              ON d.version_id=p.version_id WHERE p.source_id=s.id)
               AND NOT EXISTS (SELECT 1 FROM feishu_recalled_sources r WHERE r.source_id = s.id)
               AND NOT EXISTS (
                   SELECT 1 FROM source_projections p

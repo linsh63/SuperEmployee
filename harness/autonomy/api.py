@@ -44,6 +44,12 @@ class PolicyDecisionInput(BaseModel):
     reason: str | None = None
 
 
+class ReviewDisputeInput(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    reason: str = Field(min_length=1, max_length=1200)
+
+
 def bot_settings_routes(service, current_user):
     router = APIRouter()
     Actor = Annotated[dict, Depends(current_user)]
@@ -57,6 +63,17 @@ def bot_settings_routes(service, current_user):
         return service.update(actor, team_id, autonomy_level=body.autonomy_level,
             capabilities=body.capabilities.model_dump(exclude_unset=True) if body.capabilities is not None else None,
             expected_revision=body.expected_revision)
+
+    return router
+
+
+def dispute_routes(service, current_user):
+    router = APIRouter()
+    Actor = Annotated[dict, Depends(current_user)]
+
+    @router.post('/schedule/reviews/{review_id}/dispute')
+    def dispute(review_id: str, body: ReviewDisputeInput, actor: Actor):
+        return service.dispute_auto_review(actor, review_id, reason=body.reason)
 
     return router
 

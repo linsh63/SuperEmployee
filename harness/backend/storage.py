@@ -270,6 +270,8 @@ class Database:
                         "initiator_user_id":"TEXT REFERENCES users(id)", "domain_key":"TEXT",
                         "approval_mode":"TEXT NOT NULL DEFAULT 'manual_vote'", "policy_id":"TEXT",
                         "auto_approval_state":"TEXT",
+                        "disputed_at":"REAL", "disputed_by":"TEXT REFERENCES users(id)",
+                        "dispute_reason":"TEXT",
                     },
                 }
                 for table, required in additions.items():
@@ -380,6 +382,10 @@ class Database:
             with connection:
                 connection.execute("BEGIN IMMEDIATE" if write else "BEGIN")
                 yield connection
+                if write:
+                    hook = getattr(self, 'autonomy_before_commit', None)
+                    if hook is not None:
+                        hook(connection)
 
     @staticmethod
     def bump_revision(connection):

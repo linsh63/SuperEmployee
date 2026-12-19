@@ -55,7 +55,14 @@ class ReviewService:
         connection.execute("""INSERT INTO schedule_audit(review_id,actor_id,operation,detail,occurred_at)
             VALUES (?,?,?,?,?)""", (review_id, actor_id, operation, json.dumps(detail, ensure_ascii=False), self.clock()))
 
-    def create_in_transaction(self, connection, actor, team_id, source_id, claim, *, dependencies=None):
+    def _latest_publication(self, connection, project_id, rule_key):
+        # Preserve latest-revision CAS, including scheduled publications. Disputes
+        # remain a negative authorization fact even after automation is switched off.
+        return connection.execute('''SELECT p.* FROM knowledge_publications p WHERE p.project_id=? AND p.rule_key=?
+            AND NOT EXISTS (SELECT 1 FROM schedule_review_disputes d WHERE d.version_id=p.version_id)
+            ORDER BY p.revision DESC LIMIT 1''', (project_id, rule_key)).fetchone()
+
+    def create_in_transaction(self, connection, actor, team_id, source_id, claim, *, dependencies=None, reconsideration_of=None):
         source = self._source(connection, actor, team_id, source_id)
         if connection.execute('SELECT 1 FROM schedule_review_publications WHERE source_id=?',(source_id,)).fetchone():
             raise StoreError(422,'original_review_evidence_required')
@@ -68,21 +75,25 @@ class ReviewService:
             raise StoreError(422, 'invalid_review_evidence')
         rule_key = claim.get('rule_key')
         if rule_key:
-            publication = connection.execute("""SELECT * FROM knowledge_publications WHERE project_id=? AND rule_key=?
-                ORDER BY revision DESC LIMIT 1""", (source['project_id'], rule_key)).fetchone()
-            if publication is None:
+            publication = self._latest_publication(connection, source['project_id'], rule_key)
+            if publication is None and reconsideration_of is None:
                 raise StoreError(422, 'unknown_review_rule')
-            previous_source = self.store._source(connection, actor, publication['source_id'])
+            if publication is not None:
+                previous_source = self.store._source(connection, actor, publication['source_id'])
         else:
             normalized = ' '.join(normalize('NFKC', subject).casefold().split())
             rule_key = 'schedule-' + sha256(normalized.encode()).hexdigest()[:32]
-            publication = connection.execute("""SELECT * FROM knowledge_publications WHERE project_id=? AND rule_key=?
-                ORDER BY revision DESC LIMIT 1""", (source['project_id'], rule_key)).fetchone()
+            publication = self._latest_publication(connection, source['project_id'], rule_key)
             if publication is not None:
                 previous_source = self.store._source(connection, actor, publication['source_id'])
         if publication is not None and previous_source['visibility'] != source['visibility']:
             raise StoreError(422,'review_scope_changed')
         fingerprint = content_digest([statement, quote, subject, rule_key])
+        if reconsideration_of is not None:
+            previous, _ = self._read(connection, actor, reconsideration_of)
+            if previous['project_id'] != source['project_id'] or previous['rule_key'] != rule_key:
+                raise StoreError(409, 'invalid_reconsideration')
+            fingerprint = content_digest([fingerprint, 'reconsideration', reconsideration_of])
         prior = connection.execute("""SELECT id FROM schedule_reviews
             WHERE source_id=? AND source_digest=? AND content_digest=?""",
             (source_id, source['digest'], fingerprint)).fetchone()
@@ -298,10 +309,20 @@ class ReviewService:
             except StoreError:
                 continue
         source_meta = self._source_meta(connection, actor, row, source)
+        impacts, conflicts = [], []
+        from harness.autonomy.gate import bot_automation_enabled, gate_for
+        if bot_automation_enabled():
+            gate = gate_for(self.store, self)
+            impacts = gate.impact_warnings_in_transaction(connection, actor, row, source)
+            conflicts = gate.post_approval_conflicts_in_transaction(connection, actor, row, source)
         return {**{name: row[name] for name in ('id','team_id','project_id','source_id','statement','quote','subject',
                                                'content_digest','status','error','version_id')},
                 **source_meta,
                 'initiator_user_id': row['initiator_user_id'], 'approval_mode': row['approval_mode'],
+                'policy_id': row['policy_id'], 'auto_approval_state': row['auto_approval_state'],
+                'disputed_at': iso_time(row['disputed_at']) if row['disputed_at'] is not None else None,
+                'disputed_by': row['disputed_by'], 'dispute_reason': row['dispute_reason'],
+                'impact_warnings': impacts, 'post_approval_conflicts': conflicts,
                 'queued_at': iso_time(row['queued_at']),
                 'reviewed_at': iso_time(row['reviewed_at']) if row['reviewed_at'] is not None else None,
                 'agree_count': counts['agree'], 'oppose_count': counts['oppose'],
@@ -367,9 +388,7 @@ class ReviewService:
             return {'items':[item for item,_ in visible], 'next_cursor':next_cursor}
 
     def _publish(self, connection, actor, row, source):
-        latest = connection.execute("""SELECT version_id FROM knowledge_publications
-            WHERE project_id=? AND rule_key=? ORDER BY revision DESC LIMIT 1""",
-            (row['project_id'],row['rule_key'])).fetchone()
+        latest = self._latest_publication(connection, row['project_id'], row['rule_key'])
         if row['base_version_id'] != (latest['version_id'] if latest else None):
             raise StoreError(409, 'stale_review_base')
         if latest is not None:
@@ -402,7 +421,9 @@ class ReviewService:
                 ON pending.id=link.review_id WHERE link.matter_id=? AND pending.status='pending'""",(matter['matter_id'],)).fetchone():
                 connection.execute("UPDATE matters SET state='decided',updated_at=MAX(updated_at,?) WHERE id=?",(stamp,matter['matter_id']))
         from harness.operating_memory.extractor import OperatingMemoryExtractor, auto_extract_enabled
-        if auto_extract_enabled():
+        from harness.autonomy.gate import bot_automation_enabled
+        from harness.autonomy.settings import team_memory_enabled
+        if auto_extract_enabled() or (bot_automation_enabled() and team_memory_enabled(connection, row['team_id'])):
             OperatingMemoryExtractor(self.store, None, clock=self.clock).enqueue_in_transaction(
                 connection, actor['id'], key, trigger_kind='review_approved', review_id=row['id'], version_id=version,
             )
@@ -515,6 +536,9 @@ class ReviewService:
             if new == key:
                 raise StoreError(409,'reconsideration_requires_new_content')
             connection.execute('INSERT OR IGNORE INTO schedule_review_relations VALUES (?,?)',(new,key))
+            from harness.autonomy.gate import bot_automation_enabled, gate_for
+            if bot_automation_enabled():
+                gate_for(self.store, self).trip_related_in_transaction(connection, previous, 'review_reconsidered', actor['id'])
             return self._detail(connection,actor,new)
 
     def notices(self, actor, team_id):

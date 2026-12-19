@@ -186,6 +186,13 @@ PROJECTION_ACCESS += """ AND NOT EXISTS (
     SELECT 1 FROM feishu_recalled_sources recalled WHERE recalled.source_id=s.id
 )"""
 
+# An append-only dispute revokes the derived conclusion, including cached Chat
+# references and M1 provenance. Original evidence and immutable run rows remain.
+PROJECTION_ACCESS += """ AND NOT EXISTS (
+    SELECT 1 FROM knowledge_publications published JOIN schedule_review_disputes disputed
+      ON disputed.version_id=published.version_id WHERE published.source_id=s.id
+)"""
+
 PROJECTION_ACCESS += """ AND NOT EXISTS (
     SELECT 1 FROM space_sources AS sx JOIN space_items AS item ON item.id = sx.item_id
     WHERE sx.source_id = s.id AND (

@@ -59,4 +59,14 @@ CREATE TABLE IF NOT EXISTS policy_audit (
 );
 CREATE INDEX IF NOT EXISTS project_policy_evidence_source ON project_policy_evidence(source_id);
 CREATE INDEX IF NOT EXISTS policy_audit_policy ON policy_audit(policy_id, id);
+CREATE TABLE IF NOT EXISTS schedule_review_disputes (
+    review_id TEXT PRIMARY KEY REFERENCES schedule_reviews(id),
+    version_id TEXT NOT NULL UNIQUE REFERENCES knowledge_publications(version_id),
+    project_id TEXT NOT NULL REFERENCES projects(id),
+    policy_id TEXT REFERENCES project_policies(id),
+    disputed_by TEXT NOT NULL REFERENCES users(id),
+    reason TEXT NOT NULL,
+    replacement_review_id TEXT REFERENCES schedule_reviews(id),
+    disputed_at REAL NOT NULL
+);
 """

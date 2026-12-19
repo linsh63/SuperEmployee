@@ -55,6 +55,9 @@ CREATE TABLE IF NOT EXISTS schedule_reviews (
     approval_mode TEXT NOT NULL DEFAULT 'manual_vote',
     policy_id TEXT,
     auto_approval_state TEXT,
+    disputed_at REAL,
+    disputed_by TEXT REFERENCES users(id),
+    dispute_reason TEXT,
     UNIQUE(source_id, source_digest, content_digest)
 );
 CREATE INDEX IF NOT EXISTS schedule_reviews_pending ON schedule_reviews(team_id,status,queued_at,id);

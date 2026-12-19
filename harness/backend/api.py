@@ -231,6 +231,9 @@ def create_app(data_dir: Path, *, rate_limit=60, qa_model=None, embedder=None, k
     autonomy_policies = PolicyService(store, reviews)
     writing = WritingService(store,qa.model)
     operating_memory = OperatingMemoryService(store)
+    from harness.autonomy.gate import AutonomyGateService
+    autonomy_gate = AutonomyGateService(store, reviews, operating_memory, autonomy_policies)
+    autonomy_gate.attach()
     operating_memory_extractor = OperatingMemoryExtractor(store, qa.model, operating_memory)
     qa.memory_provider = OperatingMemoryProvider(store, operating_memory)
     from harness.schedule.personal import PersonalSchedules
@@ -291,6 +294,7 @@ def create_app(data_dir: Path, *, rate_limit=60, qa_model=None, embedder=None, k
     app.state.operating_memory = operating_memory
     app.state.bot_settings = bot_settings
     app.state.autonomy_policies = autonomy_policies
+    app.state.autonomy_gate = autonomy_gate
     app.state.operating_memory_extractor = operating_memory_extractor
     app.state.personal_schedules = personal_schedules
     app.state.group_answers = group_answers
@@ -635,9 +639,10 @@ def create_app(data_dir: Path, *, rate_limit=60, qa_model=None, embedder=None, k
     api.include_router(chat_routes(Chat(store, qa), current_user))
     from harness.schedule.api import schedule_routes
     api.include_router(schedule_routes(reviews,writing,current_user,personal_schedules))
-    from harness.autonomy.api import bot_settings_routes, policy_routes
+    from harness.autonomy.api import bot_settings_routes, policy_routes, dispute_routes
     api.include_router(bot_settings_routes(bot_settings,current_user))
     api.include_router(policy_routes(autonomy_policies,current_user))
+    api.include_router(dispute_routes(autonomy_gate,current_user))
     from harness.operating_memory.api import operating_memory_routes
     api.include_router(operating_memory_routes(operating_memory, operating_memory_extractor, current_user))
     if memory is not None:

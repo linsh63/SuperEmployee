@@ -39,6 +39,8 @@ class BackgroundWorker:
             from harness.operating_memory.extractor import OperatingMemoryExtractor
             self.writing = WritingService(store,qa.model)
             self.operating_memory = OperatingMemoryExtractor(store, qa.model)
+            from harness.autonomy.gate import gate_for
+            self.autonomy_gate = gate_for(store, self.writing.reviews)
 
     def process_next(self):
         imported = self.store.process_next()
@@ -49,11 +51,12 @@ class BackgroundWorker:
         work = work or scheduled
         if self.qa is not None:
             indexed = self.qa.retriever.index_next()
+            auto_approved = self.autonomy_gate.execute_auto_approvals_next()
             attributed = self.mixed.process_next()
             linked = self.matters.process_next() if self.qa.model is not None else False
             written = self.writing.process_next()
             extracted = self.operating_memory.process_next() if self.qa.model is not None else False
-            work = work or indexed or attributed or linked or written or extracted
+            work = work or indexed or auto_approved or attributed or linked or written or extracted
             if not work and self.qa.model is not None:
                 work = self.regressions.process_next(self.qa)
         return work
