@@ -20,6 +20,7 @@ from .group_archives import register_archives
 from .meeting_schema import SCHEMA as MEETING_SCHEMA
 from harness.memory.schema import SCHEMA as MEMORY_SCHEMA
 from harness.operating_memory.schema import SCHEMA as OPERATING_MEMORY_SCHEMA
+from harness.autonomy.schema import SCHEMA as AUTONOMY_SCHEMA
 from harness.schedule.schema import SCHEMA as SCHEDULE_SCHEMA
 
 
@@ -242,7 +243,7 @@ class Database:
             connection.execute("PRAGMA journal_mode = WAL")
             connection.executescript(SCHEMA + MIXED_INGESTION_SCHEMA + MATTER_SCHEMA + FEISHU_SCHEMA + TEAM_SCHEMA
                                      + SPACE_SCHEMA + CHAT_SCHEMA + MEETING_SCHEMA + MEMORY_SCHEMA + SCHEDULE_SCHEMA
-                                     + OPERATING_MEMORY_SCHEMA)
+                                     + OPERATING_MEMORY_SCHEMA + AUTONOMY_SCHEMA)
             with connection:
                 connection.execute("BEGIN IMMEDIATE")
                 self._ensure_outbox(connection)
@@ -264,7 +265,12 @@ class Database:
                     "change_regressions": {"queue_ms": "REAL", "duration_ms": "REAL"},
                     "task_dispatches": {"queue_ms": "REAL", "duration_ms": "REAL"},
                     "qa_chunks": {"char_start": "INTEGER", "char_end": "INTEGER"},
-                    "schedule_reviews": {"created_revision":"INTEGER NOT NULL DEFAULT 0", "reviewed_revision":"INTEGER"},
+                    "schedule_reviews": {
+                        "created_revision":"INTEGER NOT NULL DEFAULT 0", "reviewed_revision":"INTEGER",
+                        "initiator_user_id":"TEXT REFERENCES users(id)", "domain_key":"TEXT",
+                        "approval_mode":"TEXT NOT NULL DEFAULT 'manual_vote'", "policy_id":"TEXT",
+                        "auto_approval_state":"TEXT",
+                    },
                 }
                 for table, required in additions.items():
                     columns = {row[1] for row in connection.execute(f"PRAGMA table_info({table})")}

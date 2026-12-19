@@ -90,12 +90,13 @@ class ReviewService:
             return prior['id']
         key = identifier()
         revision = self.store.database.bump_revision(connection)
+        initiator = self._source_initiator(connection, source)
         connection.execute("""INSERT INTO schedule_reviews
             (id,team_id,project_id,source_id,source_digest,statement,quote,subject,rule_key,
-             base_version_id,content_digest,status,queued_at,created_revision)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,'pending',?,?)""",
+             base_version_id,content_digest,status,queued_at,created_revision,initiator_user_id)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,'pending',?,?,?)""",
             (key, team_id, source['project_id'], source_id, source['digest'], statement, quote, subject,
-             rule_key, publication['version_id'] if publication else None, fingerprint, self.clock(),revision))
+             rule_key, publication['version_id'] if publication else None, fingerprint, self.clock(),revision,initiator))
         self._audit(connection, key, actor['id'], 'created', {'source_digest': source['digest']})
         for dependency_id,digest in (dependencies or {}).items():
             dependency = self._source(connection,actor,team_id,dependency_id)
@@ -121,6 +122,27 @@ class ReviewService:
         self.store.jobs.enqueue(connection,candidate,actor['id'],'review:'+key)
         self.store.database.bump_revision(connection)
         return key
+
+    @staticmethod
+    def _source_initiator(connection, source):
+        """Only immutable ingestion provenance can establish an initiator identity."""
+        origins = connection.execute('''SELECT c.kind,c.id,m.actor_id,
+            EXISTS (SELECT 1 FROM feishu_meeting_archives meeting WHERE meeting.container_id=c.id) AS meeting
+            FROM source_projections p JOIN segments g ON g.id=p.segment_id
+            JOIN containers c ON c.id=g.container_id
+            LEFT JOIN room_messages m ON m.container_id=c.id
+            WHERE p.source_id=?''', (source['id'],)).fetchall()
+        if any(row['kind'] == 'meeting' or row['meeting'] for row in origins):
+            return None
+        speakers = {row['actor_id'] for row in origins if row['actor_id'] is not None}
+        if speakers:
+            return next(iter(speakers)) if len(speakers) == 1 else None
+        # A chat import without authenticated per-message provenance is not a
+        # single-author document; do not treat its uploader as the speaker.
+        if any(row['kind'] == 'chat' for row in origins):
+            return None
+        user = connection.execute('SELECT id FROM users WHERE id=?', (source['imported_by'],)).fetchone()
+        return user['id'] if user else None
 
     def create(self, actor, team_id, source_id, claim):
         with self.store.database.connect(write=True) as connection:
@@ -279,6 +301,7 @@ class ReviewService:
         return {**{name: row[name] for name in ('id','team_id','project_id','source_id','statement','quote','subject',
                                                'content_digest','status','error','version_id')},
                 **source_meta,
+                'initiator_user_id': row['initiator_user_id'], 'approval_mode': row['approval_mode'],
                 'queued_at': iso_time(row['queued_at']),
                 'reviewed_at': iso_time(row['reviewed_at']) if row['reviewed_at'] is not None else None,
                 'agree_count': counts['agree'], 'oppose_count': counts['oppose'],

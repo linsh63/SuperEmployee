@@ -482,7 +482,11 @@ class ScheduleReviewTests(ScheduleFixture):
                     UNIQUE(source_id, source_digest, content_digest)
                 )
             """)
-            conn.execute('INSERT INTO schedule_reviews SELECT * FROM schedule_reviews_new')
+            # The fixture deliberately retains the pre-M2-A column layout.
+            columns = ('id,team_id,project_id,source_id,source_digest,statement,quote,subject,rule_key,'
+                       'base_version_id,content_digest,status,queued_at,reviewed_at,created_revision,'
+                       'reviewed_revision,error,version_id')
+            conn.execute(f'INSERT INTO schedule_reviews ({columns}) SELECT {columns} FROM schedule_reviews_new')
             conn.execute('DROP TABLE schedule_reviews_new')
             conn.execute('PRAGMA legacy_alter_table = OFF')
         restarted = BackendStore(self.root)

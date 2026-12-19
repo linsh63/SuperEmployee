@@ -50,6 +50,11 @@ CREATE TABLE IF NOT EXISTS schedule_reviews (
     reviewed_revision INTEGER,
     error TEXT,
     version_id TEXT REFERENCES knowledge_publications(version_id),
+    initiator_user_id TEXT REFERENCES users(id),
+    domain_key TEXT,
+    approval_mode TEXT NOT NULL DEFAULT 'manual_vote',
+    policy_id TEXT,
+    auto_approval_state TEXT,
     UNIQUE(source_id, source_digest, content_digest)
 );
 CREATE INDEX IF NOT EXISTS schedule_reviews_pending ON schedule_reviews(team_id,status,queued_at,id);
