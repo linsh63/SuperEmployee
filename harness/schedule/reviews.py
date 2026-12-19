@@ -472,6 +472,9 @@ class ReviewService:
                 frozen = {**counts, 'votes': self._serialize_votes(connection, row['team_id'], votes)}
                 self._audit(connection, key, actor['id'], 'rejected', frozen)
             self.store.database.bump_revision(connection)
+            from harness.autonomy.gate import bot_automation_enabled, gate_for
+            if bot_automation_enabled():
+                gate_for(self.store, self).reconcile_in_transaction(connection)
             response = self._detail(connection,actor,key)
             connection.execute('INSERT INTO schedule_vote_requests VALUES (?,?,?,?,?,?)',
                 (actor['id'],request_id,key,content_hash,value,json.dumps(response,ensure_ascii=False)))

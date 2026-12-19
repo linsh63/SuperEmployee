@@ -65,14 +65,16 @@ class AutonomyGateService:
             sources = self.memory._edge_sources_visible(connection, actor['id'], edge)
             if sources:
                 by_object.setdefault(edge['object_entity_id'], []).append((edge, sources))
-        visited, frontier, impacts = set(matched), set(matched), {}
+        visited, frontier, impacts, seen_edges = set(matched), set(matched), {}, set()
         for distance in (1, 2):
             following = set()
             for entity_id in sorted(frontier):
                 for edge, sources in by_object.get(entity_id, []):
-                    if edge['subject_entity_id'] in visited:
+                    if edge['id'] in seen_edges or edge['subject_entity_id'] == edge['object_entity_id']:
                         continue
-                    following.add(edge['subject_entity_id'])
+                    seen_edges.add(edge['id'])
+                    if edge['subject_entity_id'] not in visited:
+                        following.add(edge['subject_entity_id'])
                     for source in sources:
                         row = self.store._source(connection, actor, source['source_id'])
                         impacts.setdefault(row['id'], dict(source_id=row['id'], name=row['name'],
@@ -393,6 +395,15 @@ class AutonomyGateService:
                         self.reviews.append_evidence(connection, actor, new, evidence['source_id'], evidence['quote'])
             else:
                 new = replacement['id']
+                # Reuse must preserve the entire old provenance closure too.
+                for sid, digest in dependencies.items():
+                    evidence = self.store._source(connection, actor, sid)
+                    if evidence['digest'] != digest or evidence['status'] != 'ready':
+                        raise StoreError(409, 'write_context_changed')
+                    connection.execute('INSERT OR IGNORE INTO schedule_review_dependencies VALUES (?,?,?)', (new, sid, digest))
+                for evidence in connection.execute('SELECT * FROM schedule_review_evidence WHERE review_id=?', (review_id,)).fetchall():
+                    if evidence['source_id'] != row['source_id']:
+                        self.reviews.append_evidence(connection, actor, new, evidence['source_id'], evidence['quote'])
             connection.execute('INSERT OR IGNORE INTO schedule_review_relations VALUES (?,?)', (new, review_id))
             latest = self.reviews._latest_publication(connection, row['project_id'], row['rule_key'])
             connection.execute("UPDATE schedule_reviews SET auto_approval_state='fallback_manual',policy_id=NULL,domain_key=?,base_version_id=? WHERE id=?",

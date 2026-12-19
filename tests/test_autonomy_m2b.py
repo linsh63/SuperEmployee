@@ -269,6 +269,9 @@ class AutonomyPolicyTests(schedule.ScheduleFixture):
         self.decision(policy, 'resume')
         self.decision(policy, 'reject', 409)
         self.decision(policy, 'revoke')
+        self.assertEqual(self.replay()['items'], [])
+        self.history()
+        self.history()
         candidate = self.replay()['items'][0]
         self.decision(candidate, 'reject')
         self.decision(candidate, 'approve', 409)

@@ -363,13 +363,14 @@ class PolicyService:
             if action in ('approve', 'resume') and not self.is_policy_live_in_transaction(connection, row)[0]:
                 raise StoreError(409, 'policy_not_live')
             stamp = self.clock()
-            self.store.database.bump_revision(connection)
+            revision = self.store.database.bump_revision(connection)
             connection.execute('''UPDATE project_policies SET status=?,updated_at=?,
                 approved_by=CASE WHEN ?='approve' THEN ? ELSE approved_by END,
                 approved_at=CASE WHEN ?='approve' THEN ? ELSE approved_at END,
                 cooldown_cleared_at=CASE WHEN ?='clear_cooldown' THEN ? ELSE cooldown_cleared_at END
                 WHERE id=?''', (transitions[action][1], stamp, action, actor['id'], action, stamp, action, stamp, policy_id))
-            self._audit(connection, row, actor['id'], action, {'from': row['status'], 'to': transitions[action][1], 'reason': reason})
+            self._audit(connection, row, actor['id'], action, {'from': row['status'], 'to': transitions[action][1], 'reason': reason,
+                                                           'revision': revision})
             result = self._detail(connection, connection.execute('SELECT * FROM project_policies WHERE id=?', (policy_id,)).fetchone())
         self.store.cache.invalidate()
         return result
@@ -433,6 +434,18 @@ class PolicyService:
                 authorized_user_id=user_id, scope_kind=kind, scope_key=key,
                 constraints_json=json.dumps({'min_approvals': minimum}))
             metrics, positive = self._measure(policy, events, minimum)
+            # Owner denial/revocation is not an event that learning may undo.
+            # Require a fresh minimum of human approvals after that decision.
+            barrier, legacy_time = connection.execute('''SELECT MAX(json_extract(a.detail_json,'$.revision')),
+                MAX(CASE WHEN json_extract(a.detail_json,'$.revision') IS NULL THEN a.occurred_at END)
+                FROM project_policies p JOIN policy_audit a ON a.policy_id=p.id
+                WHERE p.team_id=? AND p.project_id=? AND p.visibility=? AND p.authorized_user_id=?
+                AND p.scope_kind=? AND p.scope_key=? AND a.operation IN ('reject','revoke')''', self._scope(policy)).fetchone()
+            if barrier is not None or legacy_time is not None:
+                after_decision = [{**e, '_good': e['_good']
+                    and (barrier is None or (e['reviewed_revision'] or 0) > barrier)
+                    and (legacy_time is None or e['reviewed_at'] > legacy_time)} for e in events]
+                metrics, positive = self._measure(policy, after_decision, minimum)
             reason = ('history_veto' if metrics['replay_false_allow'] or metrics['walk_forward_false_allow'] else
                       'insufficient_approvals' if metrics['replay_true_positive'] < minimum else
                       'cooldown_locked' if self._cooldown(connection, policy) else 'eligible')
