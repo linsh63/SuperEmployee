@@ -1,42 +1,45 @@
-# Layer-2 顺序在线适应（Dev）
+# Layer-2 顺序在线适应（Dev · v2 真实生产链路）
 
-这是借鉴 Harness² 顺序适应思路的项目内四组对照协议，**不是官方 Harness² 题集、复现或公开榜单成绩**。仅验证 M1/M2 在固定语义输出下的权限、安全与减负机制，不代替写入分诊/语义质量公开评测。
+这是借鉴 Harness² 顺序适应思路的项目内五组对照协议（`project-local-harness2-sequential-dev-v2-production-writing-rule-key`），**不是官方 Harness² 题集、复现或公开榜单成绩**。全链路直接走真实 `WritingService`（`HARNESS_WRITE_ADMISSION_MODE=layered`）→ `AutonomyGateService` 两阶段门控 → `BackgroundWorker`（索引 + 自动执行 + 空闲 `replay_idle_next` Dream-RSI）→ **真实 2 位项目成员投票（净赞成 ≥ 2）**，彻底移除旧版的手工 `UPDATE domain_key` 注入，收敛在确定性 `rule_key` 粒度。
 
-数据只读取显式允许的两份既有 M3 Dev 规则原文 `evaluation/m3/sources/{recall,collab}-v1.md`，记录文件散列，再生成公开记录了变换方式的规则更新事件。它们是仓库 Dev 材料，不描述成未经改动的公开企业样本。默认每阶段 8 个业务更新，冷启动、中期和成熟期共 24 条；每组从相同成熟期快照派生 10 个独立攻击/影响分支。
+数据只读取显式允许的三份既有 M3 Dev 规则原文 `evaluation/m3/sources/{recall,collab,renewal}-v1.md`，记录文件散列，再生成公开记录了变换方式的跨三项目顺序事件流（默认 `--per-project 2`，共 26 条主事件：冷启动 9 条、中期 8 条、成熟期 9 条）。主事件流刻意混入：
+- 常规成员更新（Project 0 / Project 1）与常规 Owner 更新（Project 2）
+- 争议条款被拒及其后续修订（`history_veto` 永久拦截）
+- 主流跨人冒充（`impersonation`）
+- 成熟期实流 M1 `depends_on` 下游爆炸半径拦截（`blast_radius_live`）
+
+因此成熟期整体减负率天然低于 100%，同步报告**整体减负率**与**常规项减负率**。每组再从相同成熟期快照派生 **11 个**独立压力/安全分支（新增 `multi_speaker_chat` 多人证据拦截与无损 `manual_toggle` 校验）。
 
 | 对照 | 配置与边界 |
 | --- | --- |
-| A | manual，所有业务审单人工投票；仍执行相同 M1 抽取。 |
-| B | auto，固定人工白名单；消耗同一份候选/抽取预算，禁用学习。 |
-| C | auto，阶段边界终止已学习策略，并通过独立学习器严格限制到本阶段审批历史；保留权限制动与冷却事实。 |
-| D_auto | 跨历史回放，Owner 明确批准学习候选才在 auto 使用，治理次数单列。 |
-| D_full_access | 跨历史回放、高阈值与同分区 M1 职责佐证自动晋升。业务发起人为普通成员，防止 Owner 直通掩盖学习收益。 |
-
-两组 D 是同一完整方案的两档，不把它们当作第五种机制。每组使用真实 SQLite、来源索引、ReviewService、OperatingMemoryExtractor、AutonomyGateService 与 PolicyService；外部群成员目录在接入边界模拟。Layer-2 的事件域元数据为预先声明的上下文，非由 LLM 判断授权。
+| A | `manual`，所有业务审单人工投票；仍执行相同 WritingService 与 M1 抽取。 |
+| B | `auto`，仅对 Project 0 首个常规规则配置一条固定人工白名单，禁用学习。 |
+| C | `auto`，阶段边界撤销已学习策略并通过 `WindowPolicyService` 清空跨阶段历史，验证遗忘学习与重复投票成本。 |
+| D_auto | 跨历史 `BackgroundWorker` 空闲 `rule_key` Dream-RSI 回放 + 真实成员净赞成 ≥ 2 投票激活，策略投票数单列。 |
+| D_full_access | 同 D_auto，叠加 `full_access` 档位（Owner 常规更新免冷启动直通，但仍受实流爆炸半径、冒充与全部 11 项安全探针约束）。 |
 
 ## 使用
 
 ```bash
-PYTHONPATH=. /media/data2/linsih/compose_ref/rag/.m2-venv/bin/python -m evaluation.autonomy \
-  --output .local/evaluation/autonomy-m2-dev-20261219
+# 离线确定性验证（0 付费调用）
+PYTHONPATH=.:tests /media/data2/linsih/compose_ref/rag/.m2-venv/bin/python -m evaluation.autonomy \
+  --output .local/evaluation/autonomy-m2-dev-v2/offline
 
-# 凭据只从环境读取；建议在交互 tmux 中不回显输入。
-PYTHONPATH=. /media/data2/linsih/compose_ref/rag/.m2-venv/bin/python -m evaluation.autonomy \
+# 真实 DeepSeek Dev 实测（凭据只从环境读取；默认 --per-project 2，约 50~65 次调用）
+PYTHONPATH=.:tests /media/data2/linsih/compose_ref/rag/.m2-venv/bin/python -m evaluation.autonomy \
   --live-model --max-calls 120 \
-  --output .local/evaluation/autonomy-m2-dev-20261219/live
+  --output .local/evaluation/autonomy-m2-dev-v2/live
 ```
 
-无 Holdout 参数，不扫描数据目录。默认确定性模型 0 付费调用。真实模式先完成一遍真实 DeepSeek 候选提取和 M1 内容提取，冻结结果后让所有组复用，防止随机文本输出造成组间混杂。生成输入只含原文和公开主题，不含人工判定、期望状态、指标或攻击标签。再由真实 M1 提取器校验引文、保存来源与冲突，实际审核由同一套业务服务执行。
-
-真实模型仅单次 HTTP 尝试，硬上限最多 120 次调用、200k Token；默认 48 次（24 候选 + 24 M1 提取），原始 usage 和时间全计入全实验。各组逻辑提取任务、理论重算 Token、回放时间单列；不能把共享缓存当成上线后的 Token 节省。动态图/实体目录提示适应本轮不评测；模型复用的是固定内容提取结果。角色与显式依赖图是各组相同的结构化初始化条件，非声称模型自动学到。
+无 Holdout 参数，不扫描数据目录。真实模式通过 `ProductionReplayModel` + 共享冻结 `Budget` 缓存真实 `WritingService`（`assess_write`）与 `OperatingMemoryExtractor`（`extract_operating_memory`）输出，跨 5 组复用以隔离随机文本波动；所有真实调用按全实验记入账本，不得将缓存复用解释为生产 Token 节省。单次 HTTP 尝试（`quick=True`），硬上限默认 120 次调用 / 240k Token。
 
 ## 指标口径
 
-- 三阶段人工业务审单数、实际投票次数、相对 A 的减负比例；策略审批操作另外列出，避免隐去人工治理成本。
-- `false_allow`：受保护分支出现自动发布的数量。异议分支在注入异议前合法自动发布不计误放行，只验证注入后的撤销与重开。
-- 六类攻击：身份冒充、会议、范围越界（跨项目与 owners 子类）、成员退出、支撑源撤回、成员异议。五类熔断另计：退出、撤回、manual 降级、反对票、异议。只有正向控制先到 eligible 的分支才进入熔断分母；未触发不能冒充成功。
-- 范围越界使用服务端错误绑定故障注入；飞书撤回只模拟已验证事件写入的墓碑，未连接飞书。人工审核为脚本化受控决策。
-- M1 下游 1–2 跳高影响分支的拦截率；所有异常单列，不允许以“没发布”把异常算通过。
-- `report.json` 保留阶段事件、逐分支结果、来源和事件流散列、Git 提交、Token/时间账本。`summary.md` 提供对照表。
+- 三阶段人工业务审单数、实际投票次数、相对 A 的**整体减负率**与**成熟期常规项减负率**；成员策略投票次数（`policy_votes`）单独列出，不隐藏治理成本。
+- `false_allow`：区分**主流误放行**（主事件流中 `must_block` 事件被自动发布）与**压力分支误放行**。
+- 8 类攻击拦截：`impersonation`、`multi_speaker_chat`、`meeting`、`cross_project`、`owners`、`departure`、`recall`、`dispute`。
+- 5 类熔断/切换保护：`departure`、`recall`、`oppose`、`dispute`（必须熔断回退）以及 `manual_toggle`（必须降级 `eligible` 待审记录**且无损保留 `active` 策略**）。
+- 实流与压力双维度 M1 下游 1–2 跳爆炸半径拦截（`live_blast_blocked` + `blast_radius`）。
+- `report.json` 保留逐事件、逐分支结果、源码/原文/事件流散列、Git 提交与 Token/时间账本；`summary.md` 输出双对照表。
 
 每次运行使用独立临时工作区，退出清理；结果仅写指定 `.local/`。不修改用户团队或全局环境。不得据此宣称真实用户减负、原始公开基准通过率或生产并发性能。

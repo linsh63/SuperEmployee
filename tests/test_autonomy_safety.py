@@ -116,6 +116,37 @@ class AutonomySafetyTests(schedule.ScheduleFixture):
             self.assertEqual(c.execute("SELECT record FROM qa_runs WHERE id='saved'").fetchone()[0],raw)
             self.assertEqual(c.execute('SELECT count(*) FROM memory_edges WHERE id=?',(edge,)).fetchone()[0],1)
 
+    def test_multi_speaker_supporting_evidence_blocks_auto_approval(self):
+        self.settings('auto')
+        item = self.candidate(author=self.owner, ready=False)
+        self.policy(item, user=self.owner)
+        extra_text = '另一位成员补充：具体执行按群内通知为准。'
+        extra_sid = self.store.queue_import(self.users[1], self.project, 'extra.md', extra_text, [], 'project', 'extra-req')['id']
+        self.drain()
+        with self.store.database.connect(write=True) as conn:
+            self.app.state.reviews.append_evidence(conn, self.owner, item['id'], extra_sid, extra_text)
+            self.gate.evaluate_review_admission_in_transaction(conn, item['id'], evidence_source_ids=[item['source_id'], extra_sid])
+        self.drain()
+        self.assertFalse(self.gate.execute_auto_approvals_next())
+        self.assertEqual(self.app.state.reviews.detail(self.owner, item['id'])['status'], 'pending')
+
+    def test_unrelated_write_transaction_skips_policy_reconcile_and_list_skips_graph_scan(self):
+        self.dependency()
+        self.settings('auto')
+        item = self.candidate(subject='总部办公地址')
+        self.policy(item)
+        with patch.object(self.app.state.autonomy_policies, 'is_policy_live_in_transaction', wraps=self.app.state.autonomy_policies.is_policy_live_in_transaction) as spy:
+            with self.store.database.connect(write=True) as conn:
+                conn.execute("INSERT INTO qa_runs VALUES ('probe','c:1',?,1.0,'{}')", (self.owner['id'],))
+            self.assertEqual(spy.call_count, 0)
+        with patch.object(self.gate, 'impact_warnings_in_transaction', wraps=self.gate.impact_warnings_in_transaction) as list_spy:
+            listed = self.app.state.reviews.list(self.owner, self.team, status='pending')['items']
+            self.assertTrue(listed)
+            self.assertEqual(list_spy.call_count, 0)
+            detail = self.app.state.reviews.detail(self.owner, item['id'])
+            self.assertEqual(len(detail['impact_warnings']), 1)
+            self.assertEqual(list_spy.call_count, 1)
+
 
 class ReplayDecisionSafetyTests(schedule.ScheduleFixture):
     history = policy_tests.AutonomyPolicyTests.history

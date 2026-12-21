@@ -111,7 +111,9 @@ class AutonomyPolicyTests(schedule.ScheduleFixture):
     def test_domain_uses_persisted_domain_only_and_three_distinct_rules(self):
         for n in range(3):
             self.history(subject=f'规则{n}')
-        items = self.replay()['items']
+        # Default replay is rule_key-only; domain generalization is opt-in.
+        self.assertEqual(self.replay()['items'], [])
+        items = self.replay(include_domains=True)['items']
         self.assertEqual(len(items), 1)
         self.assertEqual(items[0]['scope_kind'], 'domain')
         self.assertEqual(items[0]['scope_key'], 'finance')
@@ -412,3 +414,56 @@ class AutonomyPolicyTests(schedule.ScheduleFixture):
                 service.create_manual_policy(self.owner, self.project, authorized_user_id=self.owner['id'],
                     visibility='project', scope_kind='domain', scope_key='rollback', scope_label='x', summary='x')
         self.assertEqual(len(self.policies()), 1)
+
+    def test_member_voting_approves_rejects_withdraws_and_respects_acl_and_liveness(self):
+        for _ in range(2):
+            self.history()
+        policy = self.replay()['items'][0]
+        vote_url = self.base + f"/policies/{policy['id']}/votes"
+        # First member agrees -> still proposed (net +1)
+        first = self.call('POST', vote_url, self.users[1], {'vote': 'agree', 'request_id': 'pv-1'})
+        self.assertEqual((first['status'], first['agree_count'], first['oppose_count'], first['net_votes'], first['my_vote']),
+                         ('proposed', 1, 0, 1, 'agree'))
+        # Idempotent replay returns same result; conflicting reuse returns 409
+        again = self.call('POST', vote_url, self.users[1], {'vote': 'agree', 'request_id': 'pv-1'})
+        self.assertEqual(again['net_votes'], 1)
+        self.call('POST', vote_url, self.users[1], {'vote': 'oppose', 'request_id': 'pv-1'}, status=409)
+        # Withdraw resets count to 0
+        withdrawn = self.call('DELETE', vote_url, self.users[1])
+        self.assertEqual((withdrawn['agree_count'], withdrawn['my_vote']), (0, None))
+        # Two distinct project members agree -> activates policy
+        self.call('POST', vote_url, self.users[1], {'vote': 'agree', 'request_id': 'pv-2'})
+        activated = self.call('POST', vote_url, self.users[2], {'vote': 'agree', 'request_id': 'pv-3'})
+        self.assertEqual((activated['status'], activated['agree_count'], activated['net_votes']), ('active', 2, 2))
+        self.assertEqual(len(activated['votes']), 2)
+        # Locked after activation
+        self.call('POST', vote_url, self.users[3], {'vote': 'oppose', 'request_id': 'pv-4'}, status=409)
+        self.call('DELETE', vote_url, self.users[1], status=409)
+
+        # Opposing net -2 rejects and erects replay barrier
+        for _ in range(2):
+            self.history(subject='另一投票规则')
+        second = [p for p in self.replay()['items'] if p['status'] == 'proposed'][0]
+        url2 = self.base + f"/policies/{second['id']}/votes"
+        self.call('POST', url2, self.users[1], {'vote': 'oppose', 'request_id': 'pv-r1'})
+        rejected = self.call('POST', url2, self.users[2], {'vote': 'oppose', 'request_id': 'pv-r2'})
+        self.assertEqual((rejected['status'], rejected['oppose_count'], rejected['net_votes']), ('rejected', 2, -2))
+        # Replay must not immediately recreate rejected candidate
+        self.assertFalse(any(p['scope_key'] == second['scope_key'] and p['status'] == 'proposed' for p in self.replay()['items']))
+
+        # Owners-only proposed policy rejects normal member votes with 404
+        with self.store.database.connect(write=True) as conn:
+            conn.execute("UPDATE memberships SET role='owner' WHERE project_id=? AND user_id=?", (self.project, self.users[1]['id']))
+        for _ in range(2):
+            self.history(visibility='owners', subject='机密规则')
+        priv = [p for p in self.replay()['items'] if p['visibility'] == 'owners'][0]
+        self.call('POST', self.base + f"/policies/{priv['id']}/votes", self.users[2], {'vote': 'agree', 'request_id': 'pv-priv'}, status=404)
+
+        # Stale evidence blocks member vote activation
+        a, _ = self.history(subject='失效证据规则'), self.history(subject='失效证据规则')
+        stale = [p for p in self.replay()['items'] if p['scope_label'] == '失效证据规则'][0]
+        url3 = self.base + f"/policies/{stale['id']}/votes"
+        self.call('POST', url3, self.users[1], {'vote': 'agree', 'request_id': 'pv-s1'})
+        with self.store.database.connect(write=True) as conn:
+            conn.execute('UPDATE sources SET digest=? WHERE id=?', (self.store.blobs.put(b'tampered'), a['source_id']))
+        self.call('POST', url3, self.users[2], {'vote': 'agree', 'request_id': 'pv-s2'}, status=409)

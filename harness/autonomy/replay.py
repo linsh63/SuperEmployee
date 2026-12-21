@@ -1,4 +1,4 @@
-"""Deterministic, partitioned counterfactual replay; no online approval side effects."""
+"""Deterministic, partitioned counterfactual replay and member-voted policy governance."""
 
 import json
 import math
@@ -6,8 +6,9 @@ import sqlite3
 from time import time
 from unicodedata import normalize
 
+from harness.backend.knowledge import iso_time
 from harness.backend.store import StoreError, identifier
-from harness.backend.teams import team_role
+from harness.backend.teams import directory_profile, team_role
 from harness.schedule.intake import project_team
 from .settings import team_autonomy_level, team_memory_enabled
 
@@ -287,11 +288,87 @@ class PolicyService:
             VALUES (?,?,?,?,?,?)''', (policy['id'], policy['project_id'], actor_id, operation,
                                     json.dumps(detail, ensure_ascii=False, allow_nan=False), self.clock()))
 
-    def _detail(self, connection, row):
+    def _policy_votes(self, connection, row):
+        votes = []
+        for entry in connection.execute(
+            'SELECT * FROM project_policy_votes WHERE policy_id=? ORDER BY updated_at ASC, user_id ASC',
+            (row['id'],),
+        ):
+            try:
+                voter = self.store.actor_by_id(connection, entry['user_id'])
+                team_id, role = self._access(connection, voter, row['project_id'])
+            except StoreError:
+                continue
+            if team_id != row['team_id'] or (row['visibility'] == 'owners' and role != 'owner'):
+                continue
+            votes.append(entry)
+        return votes
+
+    @staticmethod
+    def _serialize_policy_votes(connection, team_id, entries):
+        serialized = []
+        for entry in entries:
+            profile = directory_profile(connection, entry['user_id'], team_id)
+            if profile and profile['display_name']:
+                name = profile['display_name']
+            else:
+                user_row = connection.execute('SELECT email FROM users WHERE id=?', (entry['user_id'],)).fetchone()
+                name = user_row['email'].split('@', 1)[0] if user_row else entry['user_id'][:8]
+            color = (profile['avatar_color'] if profile and profile['avatar_color'] else None) or 'primary'
+            serialized.append({
+                'user_id': entry['user_id'],
+                'user_name': name,
+                'avatar_text': name[:1] or '?',
+                'avatar_color': color,
+                'vote': 'agree' if entry['vote'] == 1 else 'oppose',
+                'voted_at': iso_time(entry['updated_at']),
+            })
+        return serialized
+
+    def _detail(self, connection, row, *, actor=None):
         result = dict(row)
         result['constraints'] = json.loads(result.pop('constraints_json'))
         result['replay_metrics'] = json.loads(result.pop('replay_metrics_json'))
         result['live'], result['live_reason'] = self.is_policy_live_in_transaction(connection, row)
+        if row['status'] in ('active', 'rejected'):
+            op = 'approve' if row['status'] == 'active' else 'reject'
+            audit_row = connection.execute(
+                'SELECT detail_json FROM policy_audit WHERE policy_id=? AND operation=? ORDER BY id DESC LIMIT 1',
+                (row['id'], op),
+            ).fetchone()
+            parsed = json.loads(audit_row['detail_json']) if audit_row else {}
+            if isinstance(parsed.get('votes'), list):
+                vote_records = parsed['votes']
+                agree = int(parsed.get('agree', sum(v.get('vote') == 'agree' for v in vote_records)))
+                oppose = int(parsed.get('oppose', sum(v.get('vote') == 'oppose' for v in vote_records)))
+            else:
+                raw_votes = connection.execute(
+                    'SELECT * FROM project_policy_votes WHERE policy_id=? ORDER BY updated_at ASC, user_id ASC',
+                    (row['id'],),
+                ).fetchall()
+                vote_records = self._serialize_policy_votes(connection, row['team_id'], raw_votes)
+                agree = sum(v['vote'] == 1 for v in raw_votes)
+                oppose = sum(v['vote'] == -1 for v in raw_votes)
+        else:
+            live_votes = self._policy_votes(connection, row)
+            agree = sum(v['vote'] == 1 for v in live_votes)
+            oppose = sum(v['vote'] == -1 for v in live_votes)
+            vote_records = self._serialize_policy_votes(connection, row['team_id'], live_votes)
+        mine = None
+        if actor is not None:
+            mine_row = connection.execute(
+                'SELECT vote FROM project_policy_votes WHERE policy_id=? AND user_id=?',
+                (row['id'], actor['id']),
+            ).fetchone()
+            mine = ('agree' if mine_row['vote'] == 1 else 'oppose') if mine_row else None
+        result.update(
+            agree_count=agree,
+            oppose_count=oppose,
+            net_votes=agree - oppose,
+            required_net_votes=2,
+            votes=vote_records,
+            my_vote=mine,
+        )
         return result
 
     def list_policies(self, actor, project_id, *, status=None):
@@ -302,7 +379,7 @@ class PolicyService:
             rows = connection.execute('''SELECT * FROM project_policies WHERE project_id=? AND team_id=?
                 AND (visibility='project' OR ?='owner') AND (? IS NULL OR status=?) ORDER BY created_at,id''',
                 (project_id, team_id, role, status, status)).fetchall()
-            return {'items': [self._detail(connection, row) for row in rows]}
+            return {'items': [self._detail(connection, row, actor=actor) for row in rows]}
 
     def create_manual_policy(self, actor, project_id, *, authorized_user_id, visibility, scope_kind,
                              scope_key, scope_label, summary, constraints=None):
@@ -330,7 +407,7 @@ class PolicyService:
             policy['created_revision'] = self.store.database.bump_revision(connection)
             self._insert(connection, policy)
             self._audit(connection, policy, actor['id'], 'created', {'origin': 'owner_manual'})
-            result = self._detail(connection, connection.execute('SELECT * FROM project_policies WHERE id=?', (policy['id'],)).fetchone())
+            result = self._detail(connection, connection.execute('SELECT * FROM project_policies WHERE id=?', (policy['id'],)).fetchone(), actor=actor)
         self.store.cache.invalidate()
         return result
 
@@ -342,6 +419,96 @@ class PolicyService:
                                tuple(policy[k] for k in columns))
         except sqlite3.IntegrityError:
             raise StoreError(409, 'policy_conflict') from None
+
+    def vote_policy(self, actor, project_id, policy_id, *, vote, request_id):
+        if vote not in {'agree', 'oppose'} or not request_id or len(request_id) > 160:
+            raise StoreError(422, 'invalid_policy_vote')
+        value = 1 if vote == 'agree' else -1
+        with self.store.database.connect(write=True) as connection:
+            team_id, role = self._access(connection, actor, project_id)
+            row = connection.execute(
+                'SELECT * FROM project_policies WHERE id=? AND project_id=? AND team_id=?',
+                (policy_id, project_id, team_id),
+            ).fetchone()
+            if row is None or (row['visibility'] == 'owners' and role != 'owner'):
+                raise StoreError(404, 'not_found')
+            previous = connection.execute(
+                'SELECT * FROM project_policy_vote_requests WHERE user_id=? AND request_id=?',
+                (actor['id'], request_id),
+            ).fetchone()
+            if previous is not None:
+                if (previous['policy_id'], previous['vote']) != (policy_id, value):
+                    raise StoreError(409, 'request_id_reused')
+                return json.loads(previous['response_json'])
+            if row['status'] != 'proposed':
+                raise StoreError(409, 'policy_locked')
+            stamp = self.clock()
+            connection.execute(
+                """INSERT INTO project_policy_votes VALUES (?,?,?,?)
+                   ON CONFLICT(policy_id,user_id) DO UPDATE SET vote=excluded.vote,updated_at=excluded.updated_at""",
+                (policy_id, actor['id'], value, stamp),
+            )
+            self._audit(connection, row, actor['id'], 'vote', {'vote': vote})
+            votes = self._policy_votes(connection, row)
+            agree = sum(v['vote'] == 1 for v in votes)
+            oppose = sum(v['vote'] == -1 for v in votes)
+            if agree - oppose >= 2:
+                if not self.is_policy_live_in_transaction(connection, row)[0]:
+                    raise StoreError(409, 'policy_not_live')
+                revision = self.store.database.bump_revision(connection)
+                connection.execute(
+                    "UPDATE project_policies SET status='active',approved_by=?,approved_at=?,updated_at=? WHERE id=?",
+                    (actor['id'], stamp, stamp, policy_id),
+                )
+                self._audit(connection, row, actor['id'], 'approve', {
+                    'from': 'proposed', 'to': 'active', 'origin': 'member_vote',
+                    'agree': agree, 'oppose': oppose, 'revision': revision,
+                    'votes': self._serialize_policy_votes(connection, team_id, votes),
+                })
+            elif oppose - agree >= 2:
+                revision = self.store.database.bump_revision(connection)
+                connection.execute(
+                    "UPDATE project_policies SET status='rejected',updated_at=? WHERE id=?",
+                    (stamp, policy_id),
+                )
+                self._audit(connection, row, actor['id'], 'reject', {
+                    'from': 'proposed', 'to': 'rejected', 'origin': 'member_vote',
+                    'agree': agree, 'oppose': oppose, 'revision': revision,
+                    'votes': self._serialize_policy_votes(connection, team_id, votes),
+                })
+            else:
+                self.store.database.bump_revision(connection)
+            refreshed = connection.execute('SELECT * FROM project_policies WHERE id=?', (policy_id,)).fetchone()
+            response = self._detail(connection, refreshed, actor=actor)
+            connection.execute(
+                'INSERT INTO project_policy_vote_requests VALUES (?,?,?,?,?)',
+                (actor['id'], request_id, policy_id, value, json.dumps(response, ensure_ascii=False)),
+            )
+        self.store.cache.invalidate()
+        return response
+
+    def withdraw_policy_vote(self, actor, project_id, policy_id):
+        with self.store.database.connect(write=True) as connection:
+            team_id, role = self._access(connection, actor, project_id)
+            row = connection.execute(
+                'SELECT * FROM project_policies WHERE id=? AND project_id=? AND team_id=?',
+                (policy_id, project_id, team_id),
+            ).fetchone()
+            if row is None or (row['visibility'] == 'owners' and role != 'owner'):
+                raise StoreError(404, 'not_found')
+            if row['status'] != 'proposed':
+                raise StoreError(409, 'policy_locked')
+            deleted = connection.execute(
+                'DELETE FROM project_policy_votes WHERE policy_id=? AND user_id=?',
+                (policy_id, actor['id']),
+            ).rowcount
+            if deleted:
+                self._audit(connection, row, actor['id'], 'vote_withdrawn', {})
+                self.store.database.bump_revision(connection)
+            response = self._detail(connection, row, actor=actor)
+        if deleted:
+            self.store.cache.invalidate()
+        return response
 
     def decide_policy(self, actor, project_id, policy_id, *, action, reason=None):
         transitions = {'approve': ({'proposed'}, 'active'), 'reject': ({'proposed'}, 'rejected'),
@@ -371,7 +538,7 @@ class PolicyService:
                 WHERE id=?''', (transitions[action][1], stamp, action, actor['id'], action, stamp, action, stamp, policy_id))
             self._audit(connection, row, actor['id'], action, {'from': row['status'], 'to': transitions[action][1], 'reason': reason,
                                                            'revision': revision})
-            result = self._detail(connection, connection.execute('SELECT * FROM project_policies WHERE id=?', (policy_id,)).fetchone())
+            result = self._detail(connection, connection.execute('SELECT * FROM project_policies WHERE id=?', (policy_id,)).fetchone(), actor=actor)
         self.store.cache.invalidate()
         return result
 
@@ -401,30 +568,75 @@ class PolicyService:
             raise StoreError(422, 'invalid_replay_thresholds')
 
     def replay_project(self, actor, project_id, *, visibility=None, min_rule_approvals=2,
-                       min_domain_approvals=3, auto_promote_min_approvals=4):
+                       min_domain_approvals=3, auto_promote_min_approvals=4, include_domains=False):
         with self.store.database.connect(write=True) as connection:
             team_id, _ = self._access(connection, actor, project_id, owner=True)
             if visibility is not None and visibility not in ('project', 'owners'):
                 raise StoreError(422, 'invalid_policy_visibility')
             results = [self.replay_partition_in_transaction(connection, team_id, project_id, part,
                 min_rule_approvals=min_rule_approvals, min_domain_approvals=min_domain_approvals,
-                auto_promote_min_approvals=auto_promote_min_approvals, actor_id=actor['id'])
+                auto_promote_min_approvals=auto_promote_min_approvals, include_domains=include_domains,
+                actor_id=actor['id'])
                 for part in ((visibility,) if visibility else ('project', 'owners'))]
             result = {'project_id': project_id, 'items': [p for r in results for p in r['items']],
                       'evaluations': [e for r in results for e in r['evaluations']]}
         self.store.cache.invalidate()
         return result
 
+    def replay_idle_next(self) -> bool:
+        """Idle Dream-RSI pass for BackgroundWorker; pure rule_key with watermark deduplication."""
+        from .gate import bot_automation_enabled
+        if not bot_automation_enabled():
+            return False
+        with self.store.database.connect(write=True) as connection:
+            pending = connection.execute('''SELECT r.team_id, r.project_id, s.visibility,
+                MAX(COALESCE(r.reviewed_revision, 0)) AS max_rev
+                FROM schedule_reviews r
+                JOIN sources s ON s.id = r.source_id
+                JOIN team_bot_settings b ON b.team_id = r.team_id
+                LEFT JOIN autonomy_replay_watermarks w
+                    ON w.team_id = r.team_id AND w.project_id = r.project_id AND w.visibility = s.visibility
+                WHERE b.autonomy_level IN ('auto', 'full_access')
+                  AND r.status IN ('approved', 'rejected')
+                  AND r.initiator_user_id IS NOT NULL
+                  AND COALESCE(r.reviewed_revision, 0) > COALESCE(w.last_reviewed_revision, 0)
+                GROUP BY r.team_id, r.project_id, s.visibility
+                ORDER BY r.team_id, r.project_id, s.visibility
+                LIMIT 1''').fetchone()
+            if pending is None:
+                return False
+            self.replay_partition_in_transaction(
+                connection,
+                pending['team_id'],
+                pending['project_id'],
+                pending['visibility'],
+                include_domains=False,
+                actor_id=None,
+            )
+            connection.execute('''INSERT INTO autonomy_replay_watermarks
+                (team_id, project_id, visibility, last_reviewed_revision, replayed_at)
+                VALUES (?,?,?,?,?)
+                ON CONFLICT(team_id, project_id, visibility) DO UPDATE SET
+                    last_reviewed_revision=MAX(autonomy_replay_watermarks.last_reviewed_revision, excluded.last_reviewed_revision),
+                    replayed_at=excluded.replayed_at''',
+                (pending['team_id'], pending['project_id'], pending['visibility'], pending['max_rev'], self.clock()))
+        self.store.cache.invalidate()
+        return True
+
     def replay_partition_in_transaction(self, connection, team_id, project_id, visibility, *,
-            min_rule_approvals=2, min_domain_approvals=3, auto_promote_min_approvals=4, actor_id=None):
+            min_rule_approvals=2, min_domain_approvals=3, auto_promote_min_approvals=4,
+            include_domains=False, actor_id=None):
         """Trusted internal write-transaction API; never exposed as an unauthenticated route."""
         self._thresholds(min_rule_approvals, min_domain_approvals, auto_promote_min_approvals)
         if visibility not in ('project', 'owners') or project_team(connection, project_id) != team_id:
             raise StoreError(404, 'not_found')
         events = self._events(connection, team_id, project_id, visibility)
+        scopes = (('rule_key', 'rule_key', min_rule_approvals),)
+        if include_domains:
+            scopes = (*scopes, ('domain', 'domain_key', min_domain_approvals))
         candidates = {}
         for event in events:
-            for kind, field, minimum in (('rule_key', 'rule_key', min_rule_approvals), ('domain', 'domain_key', min_domain_approvals)):
+            for kind, field, minimum in scopes:
                 key = _key(event[field])
                 if key:
                     candidates[(event['initiator_user_id'], kind, key)] = (event, minimum)
@@ -434,7 +646,7 @@ class PolicyService:
                 authorized_user_id=user_id, scope_kind=kind, scope_key=key,
                 constraints_json=json.dumps({'min_approvals': minimum}))
             metrics, positive = self._measure(policy, events, minimum)
-            # Owner denial/revocation is not an event that learning may undo.
+            # Owner/member denial or revocation is not an event that learning may undo.
             # Require a fresh minimum of human approvals after that decision.
             barrier, legacy_time = connection.execute('''SELECT MAX(json_extract(a.detail_json,'$.revision')),
                 MAX(CASE WHEN json_extract(a.detail_json,'$.revision') IS NULL THEN a.occurred_at END)

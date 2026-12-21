@@ -133,11 +133,19 @@ class AutonomyGateTests(schedule.ScheduleFixture):
         with self.store.database.connect(write=True) as conn:
             conn.execute('DELETE FROM memberships WHERE project_id=? AND user_id=?', (self.project, self.users[1]['id']))
         self.assertEqual(self.call('GET', f'/projects/{self.project}/autonomy/policies')['items'][0]['status'], 'tripped')
-        second = self.candidate(subject='另一规则')
-        self.policy(second)
+        second = self.candidate(subject='另一规则', ready=False)
+        p2 = self.policy(second)
         self.admit(second)
         self.settings('manual')
-        self.assertTrue(all(p['status'] == 'tripped' for p in self.call('GET', f'/projects/{self.project}/autonomy/policies')['items']))
+        # Switching team to manual downgrades eligible pending reviews WITHOUT destroying active policies.
+        self.assertEqual(self.app.state.reviews.detail(self.owner, second['id'])['auto_approval_state'], 'fallback_manual')
+        by_id = {p['id']: p for p in self.call('GET', f'/projects/{self.project}/autonomy/policies')['items']}
+        self.assertEqual(by_id[policy['id']]['status'], 'tripped')
+        self.assertEqual(by_id[p2['id']]['status'], 'active')
+        # Switching back to auto allows preserved active policy to match new changes.
+        self.settings('auto')
+        third = self.candidate(subject='另一规则')
+        self.assertEqual(third['auto_approval_state'], 'eligible')
 
     def dependency(self, *, visibility='project'):
         text = '快递收货地址依赖总部办公地址。'
@@ -490,6 +498,25 @@ class AutonomyGateTests(schedule.ScheduleFixture):
             with self.store.database.connect() as conn:
                 rule = conn.execute('SELECT rule_key FROM schedule_reviews WHERE id=?', (new,)).fetchone()[0]
             self.assertEqual(self.current(rule)['version_id'], approved['version_id'])
+
+    def test_background_worker_runs_idle_dream_rsi_once_per_watermark(self):
+        from harness.backend.__main__ import BackgroundWorker
+        self.settings('auto')
+        for amount in (600, 700):
+            item = self.candidate(author=self.users[1], amount=amount)
+            self.vote(item, self.users[1])
+            self.vote(item, self.users[2])
+        worker = BackgroundWorker(self.store, self.app.state.qa)
+        ticks = 0
+        while worker.process_next():
+            ticks += 1
+            self.assertLess(ticks, 20)
+        self.assertGreaterEqual(ticks, 1)
+        policies = self.call('GET', f'/projects/{self.project}/autonomy/policies')['items']
+        self.assertEqual(len(policies), 1)
+        self.assertEqual((policies[0]['status'], policies[0]['scope_kind']), ('proposed', 'rule_key'))
+        # Subsequent idle tick with no new reviews must do zero redundant replay work.
+        self.assertFalse(worker.process_next())
 
     def test_global_off_preserves_original_explicit_memory_extraction_switch(self):
         self.settings('manual')

@@ -57,6 +57,8 @@ class BackgroundWorker:
             written = self.writing.process_next()
             extracted = self.operating_memory.process_next() if self.qa.model is not None else False
             work = work or indexed or auto_approved or attributed or linked or written or extracted
+            if not work:
+                work = self.autonomy_gate.policies.replay_idle_next()
             if not work and self.qa.model is not None:
                 work = self.regressions.process_next(self.qa)
         return work

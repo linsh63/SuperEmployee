@@ -34,8 +34,8 @@ class AutonomyGateService:
 
     def attach(self):
         self.store.autonomy_gate = self
-        # Negative authorization is reconciled inside the mutator's existing transaction,
-        # including recall, Space edits, membership and settings changes. No nested writes.
+        # Negative authorization is reconciled inside the mutator's existing transaction
+        # only when SQLite dirty triggers record a security-relevant table change.
         self.store.database.autonomy_before_commit = self.reconcile_in_transaction
 
     def find_blast_radius_in_transaction(self, connection, actor, project_id, visibility, subject, statement):
@@ -136,7 +136,6 @@ class AutonomyGateService:
         source = connection.execute('SELECT * FROM sources WHERE id=?', (row['source_id'],)).fetchone()
         if not source:
             return
-        event = self._event(row, source)
         for policy in connection.execute("SELECT * FROM project_policies WHERE team_id=? AND project_id=? AND visibility=? AND status='active'",
             (row['team_id'], row['project_id'], source['visibility'])).fetchall():
             supporting = connection.execute('SELECT 1 FROM project_policy_evidence WHERE policy_id=? AND review_id=?',
@@ -213,11 +212,13 @@ class AutonomyGateService:
         if row['status'] != 'pending':
             raise StoreError(409, 'review_not_pending')
         actor, role = self._identity(connection, row, source)
-        # Publication executes as the initiator. An Owner's ability to read a
-        # supporting record must never substitute for this actor's current ACL.
+        # Publication executes as the initiator. Every evidence source must be readable
+        # by this actor AND share the same authenticated initiator (closing multi-speaker bypasses).
         self.reviews._read(connection, actor, row['id'])
         for ref in connection.execute('SELECT source_id FROM schedule_review_evidence WHERE review_id=?', (row['id'],)):
-            self.store._source(connection, actor, ref['source_id'])
+            ev_source = self.store._source(connection, actor, ref['source_id'])
+            if self.reviews._source_initiator(connection, ev_source) != actor['id']:
+                raise StoreError(409, 'multi_speaker_evidence')
         if self.policies._read_review(connection, row, source['visibility'], actor) is None:
             raise StoreError(409, 'evidence_invalid')
         if connection.execute('SELECT 1 FROM schedule_votes WHERE review_id=? AND vote=-1', (row['id'],)).fetchone():
@@ -277,24 +278,65 @@ class AutonomyGateService:
                 continue
             connection.execute('INSERT OR IGNORE INTO schedule_notices VALUES (?,?,?)', (row['id'], actor['id'], self.clock()))
 
-    def reconcile_in_transaction(self, connection):
+    def reconcile_in_transaction(self, connection, *, force=False):
         if not bot_automation_enabled():
+            if connection.execute('SELECT 1 FROM autonomy_reconcile_queue LIMIT 1').fetchone():
+                connection.execute('DELETE FROM autonomy_reconcile_queue')
+            return
+        if force:
+            scopes = {'all'}
+        else:
+            rows = connection.execute('SELECT DISTINCT scope_key FROM autonomy_reconcile_queue').fetchall()
+            if not rows:
+                return
+            scopes = {r['scope_key'] for r in rows}
+        connection.execute('DELETE FROM autonomy_reconcile_queue')
+        if 'all' in scopes:
+            active_policies = connection.execute("SELECT * FROM project_policies WHERE status='active'").fetchall()
+            eligible_reviews = connection.execute(
+                "SELECT * FROM schedule_reviews WHERE status='pending' AND auto_approval_state='eligible'"
+            ).fetchall()
+        else:
+            placeholders = ','.join('?' for _ in scopes)
+            scope_args = tuple(sorted(scopes))
+            active_policies = connection.execute(
+                f"SELECT * FROM project_policies WHERE status='active' AND project_id IN ({placeholders})",
+                scope_args,
+            ).fetchall()
+            eligible_reviews = connection.execute(
+                f"SELECT * FROM schedule_reviews WHERE status='pending' AND auto_approval_state='eligible' AND project_id IN ({placeholders})",
+                scope_args,
+            ).fetchall()
+        if not active_policies and not eligible_reviews:
             return
         changed = False
-        for policy in connection.execute("SELECT * FROM project_policies WHERE status='active'").fetchall():
+        for policy in active_policies:
             live, reason = self.policies.is_policy_live_in_transaction(connection, policy)
             if not live:
                 changed |= self._trip(connection, policy, reason)
-        for row in connection.execute("SELECT * FROM schedule_reviews WHERE status='pending' AND auto_approval_state='eligible'").fetchall():
+        for row in eligible_reviews:
             source = connection.execute('SELECT * FROM sources WHERE id=?', (row['source_id'],)).fetchone()
             try:
                 if source is None:
                     raise StoreError(409, 'evidence_invalid')
                 self._checks(connection, row, source, pinned=True)
             except StoreError as error:
-                changed |= self._fallback(connection, row, error.code, trip=error.code not in ('stale_review_base', 'blast_radius_blocked'))
+                changed |= self._fallback(
+                    connection, row, error.code,
+                    trip=error.code not in ('stale_review_base', 'blast_radius_blocked', 'team_manual'),
+                )
         if changed:
             self.store.cache.invalidate()
+
+    def fallback_team_in_transaction(self, connection, team_id, reason):
+        """Downgrade pending eligible reviews when switching a team to manual without destroying active policies."""
+        if not bot_automation_enabled():
+            return
+        for row in connection.execute(
+            "SELECT * FROM schedule_reviews WHERE team_id=? AND status='pending' AND auto_approval_state='eligible'",
+            (team_id,),
+        ).fetchall():
+            self._fallback(connection, row, reason, trip=False)
 
     def trip_team_in_transaction(self, connection, team_id, reason, actor_id=None):
         if not bot_automation_enabled():
@@ -306,8 +348,7 @@ class AutonomyGateService:
         if not bot_automation_enabled():
             return False
         with self.store.database.connect(write=True) as connection:
-            # Reconciliation also handles stale eligibility while indexing is still pending.
-            self.reconcile_in_transaction(connection)
+            self.reconcile_in_transaction(connection, force=True)
             row = connection.execute('''SELECT r.* FROM schedule_reviews r JOIN schedule_review_publications p ON p.review_id=r.id
                 JOIN sources s ON s.id=p.source_id WHERE r.status='pending' AND r.auto_approval_state='eligible'
                 AND s.status='ready' AND EXISTS (SELECT 1 FROM qa_index WHERE source_id=s.id)
@@ -327,7 +368,8 @@ class AutonomyGateService:
                 self._notify(connection, row)
             except Exception as error:
                 connection.execute('ROLLBACK TO auto_publish')
-                self._fallback(connection, row, error.code if isinstance(error, StoreError) else 'auto_publish_failed', trip=True)
+                non_tripping = isinstance(error, StoreError) and error.code in ('stale_review_base', 'blast_radius_blocked', 'team_manual')
+                self._fallback(connection, row, error.code if isinstance(error, StoreError) else 'auto_publish_failed', trip=not non_tripping)
                 if not isinstance(error, StoreError):
                     logging.getLogger(__name__).exception('Automatic approval failed; retained manual review %s', row['id'])
             finally:

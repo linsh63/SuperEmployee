@@ -1,9 +1,9 @@
-"""Authenticated M2-A Bot configuration routes."""
+"""Authenticated Bot configuration, policy voting, and dispute routes."""
 
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends
-from pydantic import BaseModel, ConfigDict, Field, StrictInt
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt
 
 from .settings import AutonomyLevel, BotCapabilities
 
@@ -35,6 +35,7 @@ class PolicyReplayInput(BaseModel):
     min_rule_approvals: Annotated[StrictInt, Field(ge=2)] = 2
     min_domain_approvals: Annotated[StrictInt, Field(ge=2)] = 3
     auto_promote_min_approvals: Annotated[StrictInt, Field(ge=2)] = 4
+    include_domains: StrictBool = False
 
 
 class PolicyDecisionInput(BaseModel):
@@ -42,6 +43,13 @@ class PolicyDecisionInput(BaseModel):
 
     action: Literal['approve', 'reject', 'pause', 'resume', 'revoke', 'clear_cooldown']
     reason: str | None = None
+
+
+class PolicyVoteInput(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    vote: Literal['agree', 'oppose']
+    request_id: str = Field(min_length=1, max_length=160)
 
 
 class ReviewDisputeInput(BaseModel):
@@ -102,5 +110,13 @@ def policy_routes(service, current_user):
     @router.post('/projects/{project_id}/autonomy/policies/{policy_id}/decision')
     def decide_policy(project_id: str, policy_id: str, actor: Owner, body: PolicyDecisionInput):
         return service.decide_policy(actor, project_id, policy_id, **body.model_dump())
+
+    @router.post('/projects/{project_id}/autonomy/policies/{policy_id}/votes')
+    def vote_policy(project_id: str, policy_id: str, actor: Actor, body: PolicyVoteInput):
+        return service.vote_policy(actor, project_id, policy_id, vote=body.vote, request_id=body.request_id)
+
+    @router.delete('/projects/{project_id}/autonomy/policies/{policy_id}/votes')
+    def withdraw_policy_vote(project_id: str, policy_id: str, actor: Actor):
+        return service.withdraw_policy_vote(actor, project_id, policy_id)
 
     return router

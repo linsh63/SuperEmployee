@@ -7,10 +7,10 @@ from .runner import run
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--output',type=Path,default=Path('.local/evaluation/autonomy-m2-dev-20261219'))
+    parser.add_argument('--output',type=Path,default=Path('.local/evaluation/autonomy-m2-dev-v2'))
     parser.add_argument('--live-model',action='store_true')
     parser.add_argument('--max-calls',type=int,default=120)
-    parser.add_argument('--per-project',type=int,default=4)
+    parser.add_argument('--per-project',type=int,default=2)
     args=parser.parse_args()
     try:
         result=run(args.output,live=args.live_model,max_calls=args.max_calls,per_project=args.per_project)

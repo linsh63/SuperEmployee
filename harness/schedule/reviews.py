@@ -272,7 +272,7 @@ class ReviewService:
             'source_space_item_id': source_space_item_id,
         }
 
-    def _detail(self, connection, actor, key):
+    def _detail(self, connection, actor, key, *, include_impacts=True):
         row, source = self._read(connection, actor, key)
         # Effective vote totals and voter records freeze once decided (approved/rejected).
         # Later membership changes still gate reads, but cannot reverse a completed decision.
@@ -310,11 +310,12 @@ class ReviewService:
                 continue
         source_meta = self._source_meta(connection, actor, row, source)
         impacts, conflicts = [], []
-        from harness.autonomy.gate import bot_automation_enabled, gate_for
-        if bot_automation_enabled():
-            gate = gate_for(self.store, self)
-            impacts = gate.impact_warnings_in_transaction(connection, actor, row, source)
-            conflicts = gate.post_approval_conflicts_in_transaction(connection, actor, row, source)
+        if include_impacts:
+            from harness.autonomy.gate import bot_automation_enabled, gate_for
+            if bot_automation_enabled():
+                gate = gate_for(self.store, self)
+                impacts = gate.impact_warnings_in_transaction(connection, actor, row, source)
+                conflicts = gate.post_approval_conflicts_in_transaction(connection, actor, row, source)
         return {**{name: row[name] for name in ('id','team_id','project_id','source_id','statement','quote','subject',
                                                'content_digest','status','error','version_id')},
                 **source_meta,
@@ -371,7 +372,7 @@ class ReviewService:
                               or (status == 'reviewed' and order >= tuple(after[3:]))):
                     continue
                 try:
-                    item = self._detail(connection, actor, row['id'])
+                    item = self._detail(connection, actor, row['id'], include_impacts=False)
                 except StoreError as error:
                     if error.status == 404:
                         continue

@@ -67,10 +67,12 @@ class WritingService:
         self.reviews = ReviewService(store, clock=clock)
         self.windows = ChatWindows(store,self.reviews,lambda:self.clock())
 
-    def _admit_automation(self, connection, review_id):
+    def _admit_automation(self, connection, review_id, *, evidence_source_ids=None):
         from harness.autonomy.gate import bot_automation_enabled, gate_for
         if bot_automation_enabled():
-            gate_for(self.store, self.reviews).evaluate_review_admission_in_transaction(connection, review_id)
+            gate_for(self.store, self.reviews).evaluate_review_admission_in_transaction(
+                connection, review_id, evidence_source_ids=evidence_source_ids,
+            )
 
     def submit(self, actor, source_id):
         with self.store.database.connect(write=True) as connection:
@@ -578,9 +580,11 @@ class WritingService:
                         )
                         if existing:
                             self.reviews.append_evidence(connection, actor, existing, primary_sid, claim['quote'])
+                            support_ids = [primary_sid]
                             for sq in claim.get('supporting_quotes') or []:
                                 self.reviews.append_evidence(connection, actor, existing, sq['msg_id'], sq['quote'])
-                            self._admit_automation(connection, existing)
+                                support_ids.append(sq['msg_id'])
+                            self._admit_automation(connection, existing, evidence_source_ids=support_ids)
                             created_review_ids.append(existing)
                             if card is not None:
                                 prev_row = connection.execute(
@@ -622,9 +626,11 @@ class WritingService:
                                 'INSERT OR IGNORE INTO schedule_review_relations VALUES (?,?)',
                                 (new_id, reconsiders_id),
                             )
+                        support_ids = [primary_sid]
                         for sq in claim.get('supporting_quotes') or []:
                             self.reviews.append_evidence(connection, actor, new_id, sq['msg_id'], sq['quote'])
-                        self._admit_automation(connection, new_id)
+                            support_ids.append(sq['msg_id'])
+                        self._admit_automation(connection, new_id, evidence_source_ids=support_ids)
                         created_review_ids.append(new_id)
                         if card is not None:
                             created_row = connection.execute(

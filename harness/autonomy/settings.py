@@ -107,7 +107,7 @@ class BotSettingsService:
                 from .gate import bot_automation_enabled, gate_for
                 if bot_automation_enabled():
                     from harness.schedule.reviews import ReviewService
-                    gate_for(self.store, ReviewService(self.store)).trip_team_in_transaction(
-                        connection, team_id, 'team_manual', actor['id'])
+                    gate_for(self.store, ReviewService(self.store)).fallback_team_in_transaction(
+                        connection, team_id, 'team_manual')
         self.store.cache.invalidate()
         return updated
