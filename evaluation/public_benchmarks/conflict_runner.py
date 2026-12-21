@@ -17,8 +17,9 @@ from .common import RunStore, atomic_json, digest, environment, freeze
 from .conflict_baselines import MAB_REFERENCE, STALE_REFERENCE
 from .conflict_data import runtime_view
 from .conflict_hybrid import HybridIndex, chunk_context
+from .conflict_runtime import failure_metadata
 from .memoryagentbench_cr import substring_exact_match
-from .stale import DIMENSIONS, READER_PROMPT, parse_judgment
+from .stale import DIMENSIONS, READER_PROMPT, judge_payload, parse_judgment
 
 
 PROTOCOL = 'conflict-hybrid-v1'
@@ -87,7 +88,8 @@ def make_plan(benchmark, scenes, manifest, *, subset=None, limit=None, max_quest
 
 def _model_key(model):
     return {'name': model.name, 'endpoint_sha256': digest(getattr(model, 'endpoint', 'local')),
-            'requested_device': getattr(model, 'requested_device', None)}
+            'requested_device': getattr(model, 'requested_device', None),
+            'require_cuda': getattr(model, 'require_cuda', False)}
 
 
 def _resume_guard(folder, resume, retry_failed):
@@ -335,7 +337,7 @@ def run_predictions(scenes, plan, output, embedder, reranker, model, *, resume=F
                         raise ValueError('Empty/invalid Reader answer')
                     row = {'status': 'completed', 'hypothesis': answer}
                 except Exception as error:
-                    row = {'status': 'failed', 'error_type': type(error).__name__}
+                    row = {'status': 'failed', 'error_type': type(error).__name__, **failure_metadata(error)}
                     if model_began is not None:
                         model_seconds = perf_counter() - model_began
                 run.save(q.key, {**row, 'llm_called': called, 'usage': usage, 'seconds': perf_counter() - began,
@@ -368,15 +370,14 @@ def score_predictions(scenes, plan, output, judge=None, *, judge_prompt=None, re
                 raise ValueError('Official STALE joint judge needs three complete probes')
             if max_calls is not None and calls >= max_calls:
                 break
-            data = {'ground_truth_context': scene.gold,
-                    'responses': [{'dimension': q.dimension, 'question': q.text, 'response': preds[q.key]['hypothesis']} for q in scene.questions]}
+            data = judge_payload(scene, preds)
             began, usage = perf_counter(), None
             try:
                 calls += 1
                 result, usage = judge.complete_json('conflict_judge', judge_prompt, data, max_tokens=2000)
                 row = {'status': 'completed', 'verdicts': parse_judgment(result), 'raw': result}
             except Exception as error:
-                row = {'status': 'failed', 'error_type': type(error).__name__}
+                row = {'status': 'failed', 'error_type': type(error).__name__, **failure_metadata(error)}
             run.save(scene.key, {**row, 'usage': usage, 'llm_called': True, 'seconds': perf_counter() - began})
             print(f"stale score {scene.key} {row['status']}; invocation calls={calls}", flush=True)
     return summarize(scenes, plan, output, stage='score')

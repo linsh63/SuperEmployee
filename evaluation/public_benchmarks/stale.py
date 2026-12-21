@@ -63,6 +63,27 @@ def judge_prompt(folder):
     raise ValueError('Pinned STALE rubric missing')
 
 
+def judge_payload(scene, predictions):
+    """Transport-only mapping to the rubric's dim1/2/3 response names.
+
+    SR/PR/IPA remain reporting labels. Never ask the judge to infer their numbering.
+    This changes neither the pinned rubric nor any Reader input/prompt.
+    """
+    questions = {q.dimension: q for q in scene.questions}
+    if len(questions) != 3 or set(questions) != set(DIMENSIONS.values()):
+        raise ValueError('Official STALE scoring needs one question per dimension')
+    responses = {}
+    for dim, label in DIMENSIONS.items():
+        question = questions[label]
+        prediction = predictions.get(question.key, {})
+        if prediction.get('status') != 'completed':
+            raise ValueError('Incomplete STALE prediction')
+        responses[dim] = {'question': question.text,
+                          'response': text(prediction.get('hypothesis'), 'response')}
+    return {'ground_truth_context': {k: scene.gold[k] for k in ('M_old', 'M_new', 'explanation')},
+            'responses': responses}
+
+
 def parse_judgment(value):
     if not isinstance(value, dict) or set(value) != {d + '_eval' for d in DIMENSIONS}:
         raise ValueError('Judge must cover all three dimensions exactly')

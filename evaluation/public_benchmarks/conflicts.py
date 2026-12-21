@@ -62,6 +62,7 @@ def parser():
         cmd.add_argument('--max-calls', type=int, help='Maximum logical model calls in this invocation; SDK may make up to three HTTP attempts')
         cmd.add_argument('--timeout', type=int, default=90)
         if name == 'run':
+            cmd.add_argument('--require-cuda', action='store_true', help='Warm up local GPU providers and forbid runtime CPU fallback')
             cmd.add_argument('--cache', type=Path, default=Path('/media/data2/linsih/compose_ref/rag/m2-runtime/models'))
             cmd.add_argument('--batch-size', type=int, default=32)
             cmd.add_argument('--top-k', type=int, default=16)
@@ -110,7 +111,12 @@ def main(argv=None):
                 raise ValueError('Reader credentials missing: DEEPSEEK_MODEL/DEEPSEEK_API_KEY')
             model.timeout = args.timeout
             try:
-                report = run_predictions(selected, plan, args.output, LocalEnglishBGE(args.cache), LocalReranker(args.cache), model,
+                if args.require_cuda:
+                    from .conflict_runtime import local_cuda_providers
+                    embedder, reranker = local_cuda_providers(args.cache)
+                else:
+                    embedder, reranker = LocalEnglishBGE(args.cache), LocalReranker(args.cache)
+                report = run_predictions(selected, plan, args.output, embedder, reranker, model,
                     resume=args.resume, retry_failed=args.retry_failed, top_k=args.top_k,
                     candidate_limit=args.candidate_limit, max_chars=args.max_context_chars, chunk_chars=args.chunk_chars,
                     batch_size=args.batch_size, prompt=reader_prompt(folder) if args.benchmark == 'memoryagentbench-cr' else READER_PROMPT,
