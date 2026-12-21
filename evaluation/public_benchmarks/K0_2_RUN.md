@@ -66,6 +66,14 @@ cd /media/data2/linsih/compose
 - 冒烟后逐个核对 `indexes/*/index.json` 的 embedding_device、预测里的 rerank_device、完整的 ID 数及裁判覆盖。任何失败均阻止核心档。预测失败发生在 Reader 之前时，也阻止后续付费阶段。
 - 不改变任何排序、Top-K、预算、分块、编号规则或 Reader 指令。
 
+### STALE 输出截断修复
+
+2026-12-21 的原 512-token 冒烟中，STALE Reader 有 2/12 输出格式失败，尚未调用 Judge。对原失败题以相同输入和 512-token 配置复查，已实际观察到 `finish_reason=length`、`completion_tokens=512`，确认为输出截断；另一个题目此次重试成功，因此不把所有旧失败一概认定为截断。
+
+经明确授权，STALE 的冒烟和核心 run 均显式采用 `--max-output-tokens 1536`，使用新输出目录；CR 保持原 512 配置。Reader Prompt、检索/重排、分块、数据锁及评分口径均不变。评测专用客户端继承生产客户端，只增加脱敏诊断，不放宽 JSON 解析。失败 checkpoint 的 `diagnostic` 记录 finish_reason、completion_tokens 与 `truncated/non_json/empty_or_nontext_output/invalid_http_json` 分类；已知 token 用量计入成本，不保存响应全文、异常原文或凭据。
+
+若有先前有效的冒烟结果，可分别通过 `--cr-smoke-output`、`--stale-smoke-output` 指定 `.local/evaluation/` 下的已有目录；启动器逐条重新核验，不覆盖原记录。复用的 STALE 冒烟必须为 1536-token 配置。真实 Reader/Judge 冒烟通过后才能启动核心评测，不以离线单测代替该闸门。
+
 ## 输出与查看
 
 所有结果均在 `.local/evaluation/`；目录后缀使用当次 Git 短 SHA：

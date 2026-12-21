@@ -146,6 +146,8 @@ def _stage(name, benchmark, command, budget, selectors, *, env, output, work, st
     arguments = [command, benchmark, '--output', str(output), '--max-calls', str(budget), '--timeout', '90']
     if command == 'run':
         arguments += ['--require-cuda', *selectors]
+        if benchmark == 'stale':
+            arguments += ['--max-output-tokens', '1536']
     folder = output/('predictions' if command == 'run' else 'judgments')
     if (folder/'run.json').exists() and resume:
         arguments += ['--resume']
@@ -157,7 +159,9 @@ def _stage(name, benchmark, command, budget, selectors, *, env, output, work, st
             reserve_retry(state, name, work/'state.json')
             retry = [command, benchmark, '--output', str(output), '--retry-failed',
                      '--max-calls', str(remaining), '--timeout', '90']
-            if command == 'run': retry += ['--require-cuda', *selectors]
+            if command == 'run':
+                retry += ['--require-cuda', *selectors]
+                if benchmark == 'stale': retry += ['--max-output-tokens', '1536']
             print('Retrying ' + name + ' once; remaining records=' + str(remaining), flush=True)
             code = _invoke(retry, env, work/(name+'.log'))
     stages = state.setdefault('stages', {})
@@ -178,6 +182,8 @@ def main(argv=None):
     parser.add_argument('--resume', action='store_true')
     parser.add_argument('--no-proxy', action='store_true')
     parser.add_argument('--output-root', type=Path, default=ROOT/'.local/evaluation')
+    parser.add_argument('--cr-smoke-output', type=Path, help='Reuse a completed unchanged CR smoke run, validated read-only')
+    parser.add_argument('--stale-smoke-output', type=Path, help='Reuse the completed 1536-token STALE smoke run')
     args = parser.parse_args(argv)
     try:
         if args.stage == 'gpu-check':
@@ -215,18 +221,31 @@ def main(argv=None):
                 'budgets': {'cr-quick': 32, 'stale-quick': 12, 'stale-quick-score': 4,
                             'cr-262k': 200, 'stale-40': 120, 'stale-40-score': 40}})
             state = json.loads((work/'state.json').read_text()) if (work/'state.json').exists() else {}
-            path = lambda name: base/('k0-2-'+name+'-'+sha)
+            def path(name):
+                existing = {'cr-quick': args.cr_smoke_output, 'stale-quick': args.stale_smoke_output}.get(name)
+                target = existing.resolve() if existing else base/('k0-2-'+name+'-'+sha)
+                if not target.is_relative_to(ROOT/'.local/evaluation'):
+                    raise ValueError('Reused smoke outputs must be in .local/evaluation')
+                return target
             if args.stage in ('smoke', 'all'):
                 stages = [('cr-quick', 'memoryagentbench-cr', 'run', 32, ['--max-questions', '32']),
                           ('stale-quick', 'stale', 'run', 12, ['--limit', '4']),
                           ('stale-quick-score', 'stale', 'score', 4, [])]
                 for name, benchmark, command, cap, selection in stages:
+                    if benchmark == 'memoryagentbench-cr' and args.cr_smoke_output:
+                        continue
+                    if benchmark == 'stale' and args.stale_smoke_output:
+                        continue
                     directory = path('stale-quick' if command == 'score' else name)
                     if _stage(name, benchmark, command, cap, selection, env=env, output=directory, work=work,
                               state=state, resume=args.resume):
                         raise ValueError('Smoke failed: core remains blocked; inspect logs')
             gate = {'cr': validate_run(path('cr-quick'), 'memoryagentbench-cr', 32),
                     'stale': validate_run(path('stale-quick'), 'stale', 12)}
+            stale_config = json.loads((path('stale-quick')/'predictions/run.json').read_text())
+            if stale_config['reader_max_tokens'] != 1536:
+                raise ValueError('STALE smoke must use the authorized 1536-token configuration')
+            gate['reused_smoke_outputs'] = {'cr': str(path('cr-quick')), 'stale': str(path('stale-quick'))}
             atomic_json(work/'smoke-gate.json', gate)
             print('Smoke gate PASS: all checkpoints CUDA, zero Reader/Judge errors.', flush=True)
             if args.stage == 'smoke': return 0

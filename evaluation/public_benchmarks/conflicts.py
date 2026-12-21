@@ -103,10 +103,11 @@ def main(argv=None):
             report = dry_run(selected, plan, args.output, chunk_chars=args.chunk_chars)
         elif args.command == 'run':
             from harness.backend import create_app  # noqa: F401
-            from harness.qa.providers import LocalEnglishBGE, LocalReranker, configured_model
+            from harness.qa.providers import LocalEnglishBGE, LocalReranker
+            from .conflict_transport import configured_reader
             from .memoryagentbench_cr import reader_prompt
             from .stale import READER_PROMPT
-            model = configured_model()
+            model = configured_reader()
             if model is None:
                 raise ValueError('Reader credentials missing: DEEPSEEK_MODEL/DEEPSEEK_API_KEY')
             model.timeout = args.timeout
@@ -127,12 +128,12 @@ def main(argv=None):
             report = score_predictions(selected, plan, args.output)
         else:
             from harness.backend import create_app  # noqa: F401
-            from harness.qa.providers import ChatModel
+            from .conflict_transport import DiagnosticChatModel
             from .stale import judge_prompt
             settings = [os.environ.get('JUDGE_' + name) for name in ('BASE_URL', 'API_KEY', 'MODEL')]
             if not all(settings):
                 raise ValueError('Judge credentials missing: JUDGE_BASE_URL/JUDGE_API_KEY/JUDGE_MODEL')
-            judge = ChatModel(*settings, timeout=args.timeout)
+            judge = DiagnosticChatModel(*settings, timeout=args.timeout)
             try:
                 report = score_predictions(selected, plan, args.output, judge, judge_prompt=judge_prompt(folder),
                     resume=args.resume, retry_failed=args.retry_failed, max_calls=args.max_calls)

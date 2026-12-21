@@ -338,6 +338,7 @@ def run_predictions(scenes, plan, output, embedder, reranker, model, *, resume=F
                     row = {'status': 'completed', 'hypothesis': answer}
                 except Exception as error:
                     row = {'status': 'failed', 'error_type': type(error).__name__, **failure_metadata(error)}
+                    usage = usage or row.get('usage')
                     if model_began is not None:
                         model_seconds = perf_counter() - model_began
                 run.save(q.key, {**row, 'llm_called': called, 'usage': usage, 'seconds': perf_counter() - began,
@@ -378,6 +379,7 @@ def score_predictions(scenes, plan, output, judge=None, *, judge_prompt=None, re
                 row = {'status': 'completed', 'verdicts': parse_judgment(result), 'raw': result}
             except Exception as error:
                 row = {'status': 'failed', 'error_type': type(error).__name__, **failure_metadata(error)}
+                usage = usage or row.get('usage')
             run.save(scene.key, {**row, 'usage': usage, 'llm_called': True, 'seconds': perf_counter() - began})
             print(f"stale score {scene.key} {row['status']}; invocation calls={calls}", flush=True)
     return summarize(scenes, plan, output, stage='score')

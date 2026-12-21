@@ -4,16 +4,17 @@
 def failure_metadata(error):
     """Persist only a safe status/retry classification, never exception text or URLs."""
     import httpx
+    metadata = getattr(error, 'benchmark_failure_metadata', {})
     current = error
     for _ in range(4):
         if isinstance(current, httpx.HTTPStatusError):
             status = current.response.status_code
-            return {'http_status': status, 'transient': status in {408, 429, 500, 502, 503, 504}}
+            return {**metadata, 'http_status': status, 'transient': status in {408, 429, 500, 502, 503, 504}}
         if isinstance(current, (TimeoutError, httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError)):
-            return {'transient': True}
+            return {**metadata, 'transient': True}
         current = getattr(current, '__cause__', None)
         if current is None: break
-    return {'transient': False}
+    return {**metadata, 'transient': False}
 
 
 class RequireCuda:
