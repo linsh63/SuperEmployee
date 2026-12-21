@@ -103,7 +103,11 @@ class OperatingMemoryProvider:
                 if pair is None:
                     continue
                 trigger_edge, _ = pair
-                if trigger_edge['valid_at']>snap_at or (trigger_edge['invalid_at'] is not None and snap_at>=trigger_edge['invalid_at']):
+                if (
+                    trigger_edge['valid_at'] > snap_at
+                    or (trigger_edge['invalid_at'] is not None and snap_at >= trigger_edge['invalid_at'])
+                    or (trigger_edge['valid_until'] is not None and snap_at >= trigger_edge['valid_until'])
+                ):
                     continue
                 trig_sources = self.service._edge_sources_visible(
                     connection, actor["id"], trigger_edge, snapshot_revision=snap_revision
@@ -152,6 +156,8 @@ class OperatingMemoryProvider:
                     continue
                 if erow["invalid_at"] is not None and snap_at >= erow["invalid_at"]:
                     continue
+                if erow["valid_until"] is not None and snap_at >= erow["valid_until"]:
+                    continue
                 sources = self.service._edge_sources_visible(
                     connection, actor["id"], erow, snapshot_revision=snap_revision
                 )
@@ -165,6 +171,10 @@ class OperatingMemoryProvider:
                     continue
                 seen_ids.add(item_id)
                 used_chars += len(summary)
+                effective_end = min(
+                    (ts for ts in (erow["invalid_at"], erow["valid_until"]) if ts is not None),
+                    default=None,
+                )
                 items.append(
                     MemoryItem(
                         id=item_id,
@@ -174,7 +184,7 @@ class OperatingMemoryProvider:
                         summary=summary,
                         source_ids=[s["source_id"] for s in sources],
                         valid_from=iso_time(erow["valid_at"]),
-                        valid_to=iso_time(erow["invalid_at"]) if erow["invalid_at"] is not None else None,
+                        valid_to=iso_time(effective_end) if effective_end is not None else None,
                         confidence=erow["confidence"],
                     )
                 )

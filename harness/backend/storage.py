@@ -19,7 +19,11 @@ from .team_schema import INACTIVE_MESSAGE_PROJECTS_VIEW, MEETING_ARCHIVES_VIEW, 
 from .group_archives import register_archives
 from .meeting_schema import SCHEMA as MEETING_SCHEMA
 from harness.memory.schema import SCHEMA as MEMORY_SCHEMA
-from harness.operating_memory.schema import SCHEMA as OPERATING_MEMORY_SCHEMA
+from harness.operating_memory.schema import (
+    ADDITIVE_COLUMNS as OPERATING_MEMORY_ADDITIONS,
+    POST_MIGRATION_INDEXES as OPERATING_MEMORY_POST_INDEXES,
+    SCHEMA as OPERATING_MEMORY_SCHEMA,
+)
 from harness.autonomy.schema import SCHEMA as AUTONOMY_SCHEMA
 from harness.schedule.schema import SCHEMA as SCHEDULE_SCHEMA
 
@@ -273,12 +277,16 @@ class Database:
                         "disputed_at":"REAL", "disputed_by":"TEXT REFERENCES users(id)",
                         "dispute_reason":"TEXT",
                     },
+                    **OPERATING_MEMORY_ADDITIONS,
                 }
                 for table, required in additions.items():
                     columns = {row[1] for row in connection.execute(f"PRAGMA table_info({table})")}
                     for column, type_ in required.items():
                         if column not in columns:
                             connection.execute(f"ALTER TABLE {table} ADD COLUMN {column} {type_}")
+                for index_sql in OPERATING_MEMORY_POST_INDEXES:
+                    connection.execute(index_sql)
+                self._backfill_operating_memory(connection, root)
                 if connection.execute('SELECT 1 FROM schedule_reviews WHERE created_revision=0 LIMIT 1').fetchone():
                     revision = connection.execute('UPDATE runtime SET revision=revision+1 WHERE singleton=1 RETURNING revision').fetchone()[0]
                     connection.execute('UPDATE schedule_reviews SET created_revision=? WHERE created_revision=0',(revision,))
@@ -302,6 +310,16 @@ class Database:
                         SELECT 1 FROM membership_history AS h WHERE h.user_id = u.id AND h.project_id = 'shared'
                     )
                 """)
+
+    @staticmethod
+    def _backfill_operating_memory(connection, root):
+        """Idempotently backfill K1-1 alias index, entity FTS, condition_key, and predicate_kind for legacy DBs."""
+        has_entities = connection.execute("SELECT 1 FROM memory_entities LIMIT 1").fetchone() is not None
+        has_edges = connection.execute("SELECT 1 FROM memory_edges LIMIT 1").fetchone() is not None
+        if not has_entities and not has_edges:
+            return
+        from harness.operating_memory.catalog import backfill_legacy_catalog
+        backfill_legacy_catalog(connection, cache_dir=root)
 
     @staticmethod
     def _ensure_outbox(connection):

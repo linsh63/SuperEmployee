@@ -14,12 +14,47 @@ CREATE TABLE IF NOT EXISTS memory_entities (
         'deliverable', 'person', 'organization', 'other'
     )),
     aliases_json TEXT NOT NULL DEFAULT '[]',
+    description TEXT NOT NULL DEFAULT '',
+    canonical_rule_key TEXT,
+    lifecycle_status TEXT NOT NULL DEFAULT 'active' CHECK (lifecycle_status IN ('active', 'verified', 'deprecated')),
     created_at REAL NOT NULL,
     updated_at REAL NOT NULL,
     UNIQUE (team_id, project_id, visibility, canonical_key)
 );
 CREATE INDEX IF NOT EXISTS memory_entities_scope
     ON memory_entities(team_id, project_id, visibility, canonical_key);
+
+CREATE TABLE IF NOT EXISTS memory_entity_aliases (
+    team_id TEXT NOT NULL DEFAULT '',
+    project_id TEXT NOT NULL REFERENCES projects(id),
+    visibility TEXT NOT NULL CHECK (visibility IN ('project', 'owners')),
+    alias_key TEXT NOT NULL,
+    entity_id TEXT NOT NULL REFERENCES memory_entities(id) ON DELETE CASCADE,
+    alias_text TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    PRIMARY KEY (team_id, project_id, visibility, alias_key, entity_id)
+);
+CREATE INDEX IF NOT EXISTS memory_entity_aliases_lookup
+    ON memory_entity_aliases(team_id, project_id, visibility, alias_key);
+CREATE INDEX IF NOT EXISTS memory_entity_aliases_entity
+    ON memory_entity_aliases(entity_id);
+
+CREATE TABLE IF NOT EXISTS memory_entity_vectors (
+    entity_id TEXT NOT NULL REFERENCES memory_entities(id) ON DELETE CASCADE,
+    embedding_model TEXT NOT NULL,
+    vector BLOB NOT NULL,
+    content_digest TEXT NOT NULL,
+    updated_at REAL NOT NULL,
+    PRIMARY KEY (entity_id, embedding_model)
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS memory_entity_fts USING fts5(
+    entity_id UNINDEXED,
+    team_id UNINDEXED,
+    project_id UNINDEXED,
+    visibility UNINDEXED,
+    tokens
+);
 
 CREATE TABLE IF NOT EXISTS memory_edges (
     id TEXT PRIMARY KEY,
@@ -30,9 +65,13 @@ CREATE TABLE IF NOT EXISTS memory_edges (
     subject_entity_id TEXT NOT NULL REFERENCES memory_entities(id),
     object_entity_id TEXT REFERENCES memory_entities(id),
     relation TEXT NOT NULL,
+    predicate_kind TEXT NOT NULL DEFAULT 'state_value' CHECK (predicate_kind IN (
+        'state_value', 'depends_on', 'owned_by', 'membership_or_location', 'effective_window', 'other'
+    )),
     fact_text TEXT NOT NULL,
     value_text TEXT NOT NULL,
     condition_text TEXT NOT NULL DEFAULT '',
+    condition_key TEXT NOT NULL DEFAULT '',
     authority_status TEXT NOT NULL CHECK (authority_status IN ('proposed', 'approved', 'superseded', 'retracted')),
     supersedes_edge_id TEXT REFERENCES memory_edges(id),
     rule_key TEXT,
@@ -40,12 +79,16 @@ CREATE TABLE IF NOT EXISTS memory_edges (
     version_id TEXT REFERENCES knowledge_publications(version_id),
     created_at REAL NOT NULL,
     valid_at REAL NOT NULL,
+    valid_until REAL,
     invalid_at REAL,
     expired_at REAL,
     created_revision INTEGER NOT NULL DEFAULT 0,
     expired_revision INTEGER,
     confidence REAL NOT NULL DEFAULT 0.8 CHECK (confidence >= 0.0 AND confidence <= 1.0),
-    content_digest TEXT NOT NULL
+    content_digest TEXT NOT NULL,
+    dependency_state TEXT NOT NULL DEFAULT 'clean' CHECK (dependency_state IN ('clean', 'stale_recheck')),
+    stale_reason TEXT,
+    stale_by_edge_id TEXT REFERENCES memory_edges(id)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS memory_edges_active_dedup
     ON memory_edges(team_id, project_id, visibility, subject_entity_id, relation, authority_status, content_digest)
@@ -65,6 +108,9 @@ CREATE TABLE IF NOT EXISTS memory_edge_sources (
     source_digest TEXT NOT NULL,
     quote TEXT NOT NULL,
     recorded_at REAL NOT NULL,
+    chunk_ids_json TEXT NOT NULL DEFAULT '[]',
+    char_start INTEGER,
+    char_end INTEGER,
     PRIMARY KEY (edge_id, source_id)
 );
 CREATE INDEX IF NOT EXISTS memory_edge_sources_source
@@ -165,3 +211,32 @@ CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
     tokens
 );
 """
+
+# Indexes on additive K1-1 columns must be created AFTER storage.py runs ALTER TABLE migrations
+# so legacy pre-K1 databases upgrade cleanly without "no such column" errors.
+POST_MIGRATION_INDEXES = (
+    "CREATE INDEX IF NOT EXISTS memory_entities_rule_key ON memory_entities(team_id, project_id, visibility, canonical_rule_key)",
+    "CREATE INDEX IF NOT EXISTS memory_edges_stale_by ON memory_edges(stale_by_edge_id) WHERE stale_by_edge_id IS NOT NULL",
+    "CREATE INDEX IF NOT EXISTS memory_edges_valid_until ON memory_edges(project_id, valid_until) WHERE valid_until IS NOT NULL",
+)
+
+ADDITIVE_COLUMNS = {
+    "memory_entities": {
+        "description": "TEXT NOT NULL DEFAULT ''",
+        "canonical_rule_key": "TEXT",
+        "lifecycle_status": "TEXT NOT NULL DEFAULT 'active'",
+    },
+    "memory_edges": {
+        "predicate_kind": "TEXT NOT NULL DEFAULT 'state_value'",
+        "condition_key": "TEXT NOT NULL DEFAULT ''",
+        "valid_until": "REAL",
+        "dependency_state": "TEXT NOT NULL DEFAULT 'clean'",
+        "stale_reason": "TEXT",
+        "stale_by_edge_id": "TEXT REFERENCES memory_edges(id)",
+    },
+    "memory_edge_sources": {
+        "chunk_ids_json": "TEXT NOT NULL DEFAULT '[]'",
+        "char_start": "INTEGER",
+        "char_end": "INTEGER",
+    },
+}

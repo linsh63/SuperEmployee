@@ -262,6 +262,8 @@ class SQLiteRetriever:
                 ON CONFLICT(source_id) DO UPDATE SET
                     embedding_model = excluded.embedding_model, dense_ready = excluded.dense_ready
             """, (source["id"], self.embedder.name, int(vectors is not None or not parts)))
+            from harness.operating_memory.catalog import rebind_source_chunks_in_transaction
+            rebind_source_chunks_in_transaction(connection, source["id"], source_text=source["body"])
             revision = self.store.database.bump_revision(connection)
             connection.execute("INSERT OR IGNORE INTO qa_index_availability VALUES (?, ?)", (source["id"], revision))
         return True

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from hashlib import sha256
 import json
+import math
 import re
 from threading import Lock
 from time import time
@@ -13,6 +15,17 @@ from harness.backend.knowledge import iso_time
 from harness.backend.store import SHARED_PROJECT, StoreError, identifier
 from harness.ingestion.schema import PROJECTION_ACCESS
 from harness.schedule.intake import project_team
+from .catalog import (
+    DEPENDENCY_RELATIONS,
+    ENTITY_LIFECYCLE_STATUSES,
+    MEMBERSHIP_LOCATION_RELATIONS,
+    PREDICATE_KINDS,
+    chunk_ids_for_span,
+    infer_predicate_kind,
+    locate_quote_span,
+    sync_entity_aliases,
+    sync_entity_fts,
+)
 
 
 ENTITY_TYPES = frozenset({
@@ -21,9 +34,6 @@ ENTITY_TYPES = frozenset({
 })
 ROLE_FACETS = frozenset({"role", "tasks", "workflow", "knowhow"})
 CONFLICT_RESOLUTIONS = frozenset({"acknowledged", "resolved", "dismissed"})
-DEPENDENCY_RELATIONS = frozenset({
-    "depends_on", "references", "derived_from", "inherits_from", "uses", "follows", "依赖", "引用",
-})
 
 _STOP_WORDS = frozenset("""
     请问 咱们 这边 一下 多少 怎么 什么 哪个 哪些 是否 可以 需要 目前 现在 根据 按照 关于 相关
@@ -70,6 +80,15 @@ class OperatingMemoryService:
         self.clock = clock
         self._tokenizer = None
         self._tokenizer_lock = Lock()
+        self._catalog = None
+
+    @property
+    def catalog(self):
+        if self._catalog is None:
+            from .catalog import CanonicalCatalog
+
+            self._catalog = CanonicalCatalog(self.store, self, clock=self.clock)
+        return self._catalog
 
     def _terms(self, text: str) -> list[str]:
         raw = normalize("NFKC", text or "").casefold()
@@ -227,7 +246,10 @@ class OperatingMemoryService:
         if snapshot_revision is not None and edge_row["created_revision"] > snapshot_revision:
             return None
         rows = connection.execute(
-            "SELECT source_id, source_digest, quote, recorded_at FROM memory_edge_sources WHERE edge_id = ? ORDER BY recorded_at ASC, source_id ASC",
+            """
+            SELECT source_id, source_digest, quote, recorded_at, chunk_ids_json, char_start, char_end
+            FROM memory_edge_sources WHERE edge_id = ? ORDER BY recorded_at ASC, source_id ASC
+            """,
             (edge_row["id"],),
         ).fetchall()
         if not rows:
@@ -248,7 +270,10 @@ class OperatingMemoryService:
 
     def _edge_live_system(self, connection, edge_row) -> list[dict]:
         rows = connection.execute(
-            "SELECT source_id, source_digest, quote, recorded_at FROM memory_edge_sources WHERE edge_id = ? ORDER BY recorded_at ASC, source_id ASC",
+            """
+            SELECT source_id, source_digest, quote, recorded_at, chunk_ids_json, char_start, char_end
+            FROM memory_edge_sources WHERE edge_id = ? ORDER BY recorded_at ASC, source_id ASC
+            """,
             (edge_row["id"],),
         ).fetchall()
         if not rows:
@@ -347,6 +372,120 @@ class OperatingMemoryService:
                     items.append((dep["source_id"], dep["source_digest"], ev_row["quote"] if ev_row else ""))
         return items
 
+    @staticmethod
+    def _parse_valid_until(value, effective_valid_at: float) -> float | None:
+        if value is None or value == "":
+            return None
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            parsed = float(value)
+        elif isinstance(value, str):
+            try:
+                dt = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+                if dt.utcoffset() is None:
+                    raise ValueError("timezone_required")
+                parsed = dt.timestamp()
+            except ValueError as exc:
+                raise StoreError(422, "invalid_memory_validity_window") from exc
+        else:
+            raise StoreError(422, "invalid_memory_validity_window")
+        if not math.isfinite(parsed) or parsed <= effective_valid_at:
+            raise StoreError(422, "invalid_memory_validity_window")
+        return parsed
+
+    def _source_text_for_chunks(self, connection, source_id: str, source_digest: str, primary_source_id: str, primary_raw_text: str) -> str:
+        fts_row = connection.execute("SELECT body FROM source_fts WHERE source_id = ?", (source_id,)).fetchone()
+        if fts_row is not None and fts_row["body"]:
+            return fts_row["body"]
+        if source_id == primary_source_id:
+            return primary_raw_text
+        try:
+            return self.store.blobs.path(source_digest).read_text(encoding="utf-8")
+        except OSError:
+            return ""
+
+    def _insert_edge_source(
+        self,
+        connection,
+        edge_id: str,
+        sid: str,
+        sdig: str,
+        quote: str,
+        now: float,
+        *,
+        primary_source_id: str,
+        primary_raw_text: str,
+    ) -> None:
+        text = self._source_text_for_chunks(connection, sid, sdig, primary_source_id, primary_raw_text) if quote else ""
+        span = locate_quote_span(text, quote) if text and quote else None
+        chunk_ids = chunk_ids_for_span(connection, sid, span)
+        connection.execute(
+            """
+            INSERT OR IGNORE INTO memory_edge_sources (
+                edge_id, source_id, source_digest, quote, recorded_at,
+                chunk_ids_json, char_start, char_end
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                edge_id,
+                sid,
+                sdig,
+                quote,
+                now,
+                json.dumps(chunk_ids, ensure_ascii=False),
+                span[0] if span else None,
+                span[1] if span else None,
+            ),
+        )
+
+    def _refresh_dependency_state(self, connection, affected_edge_id: str, now: float) -> None:
+        """Recompute dependency_state from remaining open live dependency_impact conflicts."""
+        edge = connection.execute(
+            "SELECT id, expired_at FROM memory_edges WHERE id = ?",
+            (affected_edge_id,),
+        ).fetchone()
+        if edge is None or edge["expired_at"] is not None:
+            return
+        remaining = connection.execute(
+            """
+            SELECT c.trigger_edge_id, c.summary, trig.expired_at AS trig_expired_at,
+                   trig.valid_until AS trig_valid_until
+            FROM memory_conflicts AS c
+            JOIN memory_edges AS trig ON trig.id = c.trigger_edge_id
+            WHERE c.affected_edge_id = ? AND c.conflict_kind = 'dependency_impact'
+              AND c.status = 'open'
+            ORDER BY c.created_at DESC, c.id DESC
+            """,
+            (affected_edge_id,),
+        ).fetchall()
+        active_trigger = None
+        for cand in remaining:
+            if cand["trig_expired_at"] is not None:
+                continue
+            if cand["trig_valid_until"] is not None and cand["trig_valid_until"] <= now:
+                continue
+            trig_row = connection.execute("SELECT * FROM memory_edges WHERE id = ?", (cand["trigger_edge_id"],)).fetchone()
+            if trig_row is not None and self._edge_live_system(connection, trig_row):
+                active_trigger = cand
+                break
+        if active_trigger is not None:
+            connection.execute(
+                """
+                UPDATE memory_edges
+                SET dependency_state = 'stale_recheck', stale_reason = ?, stale_by_edge_id = ?
+                WHERE id = ?
+                """,
+                (active_trigger["summary"], active_trigger["trigger_edge_id"], affected_edge_id),
+            )
+        else:
+            connection.execute(
+                """
+                UPDATE memory_edges
+                SET dependency_state = 'clean', stale_reason = NULL, stale_by_edge_id = NULL
+                WHERE id = ?
+                """,
+                (affected_edge_id,),
+            )
+
     def _upsert_entity(
         self,
         connection,
@@ -358,63 +497,143 @@ class OperatingMemoryService:
         name: str,
         entity_type: str = "other",
         aliases: list[str] | None = None,
+        description: str | None = None,
+        canonical_rule_key: str | None = None,
+        entity_id: str | None = None,
         now: float,
     ) -> dict:
         clean_name = _collapse_ws(name)
         if not clean_name or len(clean_name) > 120:
             raise StoreError(422, "invalid_memory_entity")
         etype = entity_type if entity_type in ENTITY_TYPES else "other"
+        clean_desc = _collapse_ws(description or "")[:300]
+        clean_rule_key = (canonical_rule_key or "").strip()[:120] or None
         key = normalize_key(clean_name)
-        existing = connection.execute(
-            """
-            SELECT * FROM memory_entities
-            WHERE team_id = ? AND project_id = ? AND visibility = ? AND canonical_key = ?
-            """,
-            (team_id, project_id, visibility, key),
-        ).fetchone()
-        incoming_aliases = [_collapse_ws(a) for a in (aliases or []) if _collapse_ws(a) and _collapse_ws(a) != clean_name]
-        if existing is None:
-            # Fallback: unique unambiguous alias match strictly within the exact same partition.
-            incoming_keys = {key, *(normalize_key(a) for a in incoming_aliases)}
-            candidates = connection.execute(
+        existing = None
+        if entity_id:
+            # Explicit canonical reuse strictly fenced inside the exact (team_id, project_id, visibility) partition.
+            existing = connection.execute(
                 """
                 SELECT * FROM memory_entities
-                WHERE team_id = ? AND project_id = ? AND visibility = ?
+                WHERE id = ? AND team_id = ? AND project_id = ? AND visibility = ?
                 """,
-                (team_id, project_id, visibility),
-            ).fetchall()
-            matches = []
-            for row in candidates:
-                row_keys = {row["canonical_key"], *(normalize_key(a) for a in json.loads(row["aliases_json"]))}
-                if incoming_keys & row_keys:
-                    matches.append(row)
-            if len(matches) == 1:
-                existing = matches[0]
+                (entity_id, team_id, project_id, visibility),
+            ).fetchone()
+        if existing is None:
+            existing = connection.execute(
+                """
+                SELECT * FROM memory_entities
+                WHERE team_id = ? AND project_id = ? AND visibility = ? AND canonical_key = ?
+                """,
+                (team_id, project_id, visibility, key),
+            ).fetchone()
+        incoming_aliases = [_collapse_ws(a) for a in (aliases or []) if _collapse_ws(a) and _collapse_ws(a) != clean_name]
+        if existing is None:
+            # O(log N) indexed alias lookup strictly within the exact same (team_id, project_id, visibility) partition.
+            incoming_keys = sorted({k for k in (key, *(normalize_key(a) for a in incoming_aliases)) if k})
+            if incoming_keys:
+                ph = ", ".join("?" for _ in incoming_keys)
+                match_ids = [
+                    r["entity_id"]
+                    for r in connection.execute(
+                        f"""
+                        SELECT DISTINCT entity_id FROM memory_entity_aliases
+                        WHERE team_id = ? AND project_id = ? AND visibility = ?
+                          AND alias_key IN ({ph})
+                        """,
+                        (team_id, project_id, visibility, *incoming_keys),
+                    ).fetchall()
+                ]
+                if len(match_ids) == 1:
+                    existing = connection.execute(
+                        "SELECT * FROM memory_entities WHERE id = ?",
+                        (match_ids[0],),
+                    ).fetchone()
         if existing is not None:
             extra_aliases = [clean_name, *incoming_aliases] if clean_name != existing["name"] else incoming_aliases
             current_aliases = json.loads(existing["aliases_json"])
             merged = list(dict.fromkeys([*current_aliases, *(a for a in extra_aliases if a != existing["name"])]))[:20]
-            if merged != current_aliases:
+            next_desc = clean_desc or (existing["description"] or "")
+            next_rule_key = clean_rule_key or existing["canonical_rule_key"]
+            if (
+                merged != current_aliases
+                or next_desc != (existing["description"] or "")
+                or next_rule_key != existing["canonical_rule_key"]
+            ):
                 connection.execute(
-                    "UPDATE memory_entities SET aliases_json = ?, updated_at = ? WHERE id = ?",
-                    (json.dumps(merged, ensure_ascii=False), now, existing["id"]),
+                    """
+                    UPDATE memory_entities
+                    SET aliases_json = ?, description = ?, canonical_rule_key = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (json.dumps(merged, ensure_ascii=False), next_desc, next_rule_key, now, existing["id"]),
                 )
                 existing = connection.execute("SELECT * FROM memory_entities WHERE id = ?", (existing["id"],)).fetchone()
+            sync_entity_aliases(connection, existing, now=now)
+            sync_entity_fts(connection, existing["id"], terms_fn=self._terms)
             return dict(existing)
         eid = identifier()
         connection.execute(
             """
             INSERT INTO memory_entities (
                 id, team_id, project_id, visibility, scope_kind,
-                canonical_key, name, entity_type, aliases_json, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                canonical_key, name, entity_type, aliases_json,
+                description, canonical_rule_key, lifecycle_status,
+                created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)
             """,
             (
                 eid, team_id, project_id, visibility, scope_kind,
-                key, clean_name, etype, json.dumps(incoming_aliases[:20], ensure_ascii=False), now, now,
+                key, clean_name, etype, json.dumps(incoming_aliases[:20], ensure_ascii=False),
+                clean_desc, clean_rule_key, now, now,
             ),
         )
-        return dict(connection.execute("SELECT * FROM memory_entities WHERE id = ?", (eid,)).fetchone())
+        created = connection.execute("SELECT * FROM memory_entities WHERE id = ?", (eid,)).fetchone()
+        sync_entity_aliases(connection, created, now=now)
+        sync_entity_fts(connection, eid, terms_fn=self._terms)
+        return dict(created)
+
+    def set_entity_lifecycle(
+        self,
+        actor: dict,
+        project_id: str,
+        entity_id: str,
+        *,
+        lifecycle_status: str,
+        description: str | None = None,
+    ) -> dict:
+        if lifecycle_status not in ENTITY_LIFECYCLE_STATUSES:
+            raise StoreError(422, "invalid_memory_lifecycle_status")
+        with self.store.database.connect(write=True) as connection:
+            row = connection.execute(
+                "SELECT * FROM memory_entities WHERE id = ? AND project_id = ?",
+                (entity_id, project_id),
+            ).fetchone()
+            if row is None:
+                raise StoreError(404, "not_found")
+            self._require_project_access(connection, actor, project_id, visibility=row["visibility"], owner_required=True)
+            now = self.clock()
+            next_desc = _collapse_ws(description)[:300] if description is not None else (row["description"] or "")
+            connection.execute(
+                """
+                UPDATE memory_entities
+                SET lifecycle_status = ?, description = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (lifecycle_status, next_desc, now, entity_id),
+            )
+            self.store.database.bump_revision(connection)
+            updated = connection.execute("SELECT * FROM memory_entities WHERE id = ?", (entity_id,)).fetchone()
+            sync_entity_fts(connection, entity_id, terms_fn=self._terms)
+            return {
+                "id": updated["id"],
+                "project_id": updated["project_id"],
+                "visibility": updated["visibility"],
+                "name": updated["name"],
+                "description": updated["description"],
+                "lifecycle_status": updated["lifecycle_status"],
+                "canonical_rule_key": updated["canonical_rule_key"],
+            }
 
     def record_assertions_in_transaction(
         self,
@@ -472,14 +691,18 @@ class OperatingMemoryService:
                 continue
             subject_name = _collapse_ws(raw.get("subject") or "")
             relation = normalize_key(raw.get("relation") or "")
+            predicate_kind = infer_predicate_kind(relation, raw.get("predicate_kind"))
             value_text = _collapse_ws(raw.get("value") or "")
             condition_text = _collapse_ws(raw.get("condition") or "")
+            condition_key = normalize_key(condition_text)
             fact_text = _collapse_ws(raw.get("fact") or "")
             quote = (raw.get("quote") or "").strip()
             object_name = _collapse_ws(raw.get("object") or "") or None
             entity_type = str(raw.get("subject_type") or "other")
             object_type = str(raw.get("object_type") or "other")
+            subject_description = raw.get("subject_description")
             rule_key = raw.get("rule_key")
+            edge_valid_until = self._parse_valid_until(raw.get("valid_until"), effective_valid_at)
             confidence = float(raw.get("confidence", 0.8))
             if not (0.0 <= confidence <= 1.0):
                 raise StoreError(422, "invalid_memory_confidence")
@@ -512,6 +735,9 @@ class OperatingMemoryService:
                 name=subject_name,
                 entity_type=entity_type,
                 aliases=raw.get("subject_aliases"),
+                description=subject_description,
+                canonical_rule_key=rule_key,
+                entity_id=raw.get("subject_entity_id"),
                 now=now,
             )
             object_ent = None
@@ -527,12 +753,15 @@ class OperatingMemoryService:
                     now=now,
                 )
 
-            digest = canonical_digest([
+            digest_parts = [
                 relation,
                 normalize_key(value_text),
-                normalize_key(condition_text),
+                condition_key,
                 object_ent["canonical_key"] if object_ent else None,
-            ])
+            ]
+            if edge_valid_until is not None:
+                digest_parts.append(round(edge_valid_until, 3))
+            digest = canonical_digest(digest_parts)
 
             provenance = self._collect_provenance(connection, source, quote)
 
@@ -547,24 +776,59 @@ class OperatingMemoryService:
             ).fetchone()
             if existing_same is not None:
                 for sid, sdig, q in provenance:
-                    connection.execute(
-                        "INSERT OR IGNORE INTO memory_edge_sources VALUES (?, ?, ?, ?, ?)",
-                        (existing_same["id"], sid, sdig, q, now),
+                    self._insert_edge_source(
+                        connection, existing_same["id"], sid, sdig, q, now,
+                        primary_source_id=source_id, primary_raw_text=raw_text,
                     )
                 deduped_edges.append(existing_same["id"])
                 continue
 
-            # Find live active edges on the same (subject, relation) within the exact same partition.
-            prior_rows = connection.execute(
-                """
-                SELECT * FROM memory_edges
-                WHERE team_id = ? AND project_id = ? AND visibility = ?
-                  AND subject_entity_id = ? AND relation = ?
-                  AND authority_status IN ('approved', 'proposed') AND expired_at IS NULL
-                ORDER BY valid_at DESC, created_at DESC, id DESC
-                """,
-                (team_id, project_id, target_visibility, subject_ent["id"], relation),
-            ).fetchall()
+            # Find live active edges on the same semantic slot within the exact same partition.
+            if predicate_kind == "depends_on" and object_ent is not None:
+                prior_rows = connection.execute(
+                    """
+                    SELECT * FROM memory_edges
+                    WHERE team_id = ? AND project_id = ? AND visibility = ?
+                      AND subject_entity_id = ? AND predicate_kind = 'depends_on'
+                      AND object_entity_id = ?
+                      AND authority_status IN ('approved', 'proposed') AND expired_at IS NULL
+                      AND (valid_until IS NULL OR valid_until > ?)
+                    ORDER BY valid_at DESC, created_at DESC, id DESC
+                    """,
+                    (team_id, project_id, target_visibility, subject_ent["id"], object_ent["id"], effective_valid_at),
+                ).fetchall()
+            elif predicate_kind == "membership_or_location":
+                prior_rows = connection.execute(
+                    """
+                    SELECT * FROM memory_edges
+                    WHERE team_id = ? AND project_id = ? AND visibility = ?
+                      AND subject_entity_id = ? AND relation = ?
+                      AND COALESCE(object_entity_id, '') = COALESCE(?, '')
+                      AND authority_status IN ('approved', 'proposed') AND expired_at IS NULL
+                      AND (valid_until IS NULL OR valid_until > ?)
+                    ORDER BY valid_at DESC, created_at DESC, id DESC
+                    """,
+                    (
+                        team_id, project_id, target_visibility, subject_ent["id"], relation,
+                        object_ent["id"] if object_ent else None, effective_valid_at,
+                    ),
+                ).fetchall()
+            else:
+                prior_rows = connection.execute(
+                    """
+                    SELECT * FROM memory_edges
+                    WHERE team_id = ? AND project_id = ? AND visibility = ?
+                      AND subject_entity_id = ? AND predicate_kind = ?
+                      AND (relation = ? OR (? IS NOT NULL AND rule_key = ?))
+                      AND authority_status IN ('approved', 'proposed') AND expired_at IS NULL
+                      AND (valid_until IS NULL OR valid_until > ?)
+                    ORDER BY valid_at DESC, created_at DESC, id DESC
+                    """,
+                    (
+                        team_id, project_id, target_visibility, subject_ent["id"], predicate_kind,
+                        relation, rule_key, rule_key, effective_valid_at,
+                    ),
+                ).fetchall()
 
             live_priors: list[tuple[dict, list[dict]]] = []
             for prow in prior_rows:
@@ -578,8 +842,13 @@ class OperatingMemoryService:
 
             if authority == "approved":
                 for old_edge, old_sources in live_priors:
+                    old_cond_key = old_edge["condition_key"] or normalize_key(old_edge["condition_text"])
                     same_val = normalize_key(old_edge["value_text"]) == normalize_key(value_text)
-                    diff_cond = normalize_key(old_edge["condition_text"]) != normalize_key(condition_text)
+                    diff_cond = old_cond_key != condition_key
+                    # Condition-scope isolation: parallel scoped clauses with distinct non-empty
+                    # conditions and distinct values coexist without collateral invalidation.
+                    if old_cond_key and condition_key and diff_cond and not same_val:
+                        continue
                     ckind = "condition_conflict" if (same_val and diff_cond) else "direct_override"
                     edges_to_supersede.append((old_edge, old_sources, ckind))
                     if supersedes_id is None and old_edge["authority_status"] == "approved":
@@ -587,6 +856,11 @@ class OperatingMemoryService:
             else:
                 # Proposed edge MUST NEVER invalidate an approved edge.
                 for old_edge, old_sources in live_priors:
+                    old_cond_key = old_edge["condition_key"] or normalize_key(old_edge["condition_text"])
+                    same_val = normalize_key(old_edge["value_text"]) == normalize_key(value_text)
+                    diff_cond = old_cond_key != condition_key
+                    if old_cond_key and condition_key and diff_cond and not same_val:
+                        continue
                     if old_edge["authority_status"] == "approved":
                         pending_contradictions.append((old_edge, old_sources))
 
@@ -595,25 +869,26 @@ class OperatingMemoryService:
                 """
                 INSERT INTO memory_edges (
                     id, team_id, project_id, visibility, scope_kind,
-                    subject_entity_id, object_entity_id, relation,
-                    fact_text, value_text, condition_text,
+                    subject_entity_id, object_entity_id, relation, predicate_kind,
+                    fact_text, value_text, condition_text, condition_key,
                     authority_status, supersedes_edge_id, rule_key, review_id, version_id,
-                    created_at, valid_at, invalid_at, expired_at,
-                    created_revision, expired_revision, confidence, content_digest
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, NULL, ?, ?)
+                    created_at, valid_at, valid_until, invalid_at, expired_at,
+                    created_revision, expired_revision, confidence, content_digest,
+                    dependency_state, stale_reason, stale_by_edge_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, NULL, ?, ?, 'clean', NULL, NULL)
                 """,
                 (
                     edge_id, team_id, project_id, target_visibility, scope_kind,
-                    subject_ent["id"], object_ent["id"] if object_ent else None, relation,
-                    fact_text, value_text, condition_text,
+                    subject_ent["id"], object_ent["id"] if object_ent else None, relation, predicate_kind,
+                    fact_text, value_text, condition_text, condition_key,
                     authority, supersedes_id, rule_key, trigger_review_id, trigger_version_id,
-                    now, effective_valid_at, revision, confidence, digest,
+                    now, effective_valid_at, edge_valid_until, revision, confidence, digest,
                 ),
             )
             for sid, sdig, q in provenance:
-                connection.execute(
-                    "INSERT OR IGNORE INTO memory_edge_sources VALUES (?, ?, ?, ?, ?)",
-                    (edge_id, sid, sdig, q, now),
+                self._insert_edge_source(
+                    connection, edge_id, sid, sdig, q, now,
+                    primary_source_id=source_id, primary_raw_text=raw_text,
                 )
             self._fts_upsert(
                 connection,
@@ -631,6 +906,7 @@ class OperatingMemoryService:
             created_edges.append(edge_id)
 
             # Apply soft invalidation & direct/condition conflicts (without mutating raw Space sources!).
+            affected_to_refresh: set[str] = set()
             for old_edge, old_sources, ckind in edges_to_supersede:
                 # 'superseded' is reserved strictly for formerly approved edges so bi-temporal
                 # snapshot queries never confuse a retired proposal with historical approved truth.
@@ -650,7 +926,7 @@ class OperatingMemoryService:
                     self._fts_delete(connection, old_edge["id"], "edge")
                 # Dismiss stale open conflicts triggered by the now-superseded edge.
                 stale_conflicts = connection.execute(
-                    "SELECT id FROM memory_conflicts WHERE trigger_edge_id = ? AND status = 'open'",
+                    "SELECT id, conflict_kind, affected_edge_id FROM memory_conflicts WHERE trigger_edge_id = ? AND status = 'open'",
                     (old_edge["id"],),
                 ).fetchall()
                 for sc in stale_conflicts:
@@ -663,6 +939,8 @@ class OperatingMemoryService:
                         (now, sc["id"]),
                     )
                     self._fts_delete(connection, sc["id"], "conflict")
+                    if sc["conflict_kind"] == "dependency_impact":
+                        affected_to_refresh.add(sc["affected_edge_id"])
                 superseded_edges.append(old_edge["id"])
                 old_primary = old_sources[0]
                 if old_primary["source_id"] != source_id and old_edge["authority_status"] == "approved":
@@ -687,6 +965,9 @@ class OperatingMemoryService:
                     )
                     if cid:
                         created_conflicts.append(cid)
+
+            for aff_id in affected_to_refresh:
+                self._refresh_dependency_state(connection, aff_id, now)
 
             # Record pending contradictions without invalidating approved rules.
             for old_edge, old_sources in pending_contradictions:
@@ -724,6 +1005,8 @@ class OperatingMemoryService:
                     revision=revision,
                 )
                 created_conflicts.extend(impacts)
+
+            sync_entity_fts(connection, subject_ent["id"], terms_fn=self._terms)
 
         return {
             "project_id": project_id,
@@ -827,11 +1110,12 @@ class OperatingMemoryService:
             JOIN memory_entities AS subj ON subj.id = e.subject_entity_id
             WHERE e.team_id = ? AND e.project_id = ? AND e.visibility = ?
               AND e.object_entity_id = ? AND e.id != ?
-              AND e.relation IN ({dep_placeholders})
+              AND (e.predicate_kind = 'depends_on' OR e.relation IN ({dep_placeholders}))
               AND e.authority_status = 'approved' AND e.expired_at IS NULL
+              AND (e.valid_until IS NULL OR e.valid_until > ?)
             ORDER BY e.valid_at DESC, e.id ASC
             """,
-            (team_id, project_id, visibility, subject_entity["id"], trigger_edge_id, *dep_rels),
+            (team_id, project_id, visibility, subject_entity["id"], trigger_edge_id, *dep_rels, now),
         ).fetchall()
 
         hop1_subjects: list[tuple[str, str]] = []
@@ -863,6 +1147,14 @@ class OperatingMemoryService:
             )
             if cid:
                 created.append(cid)
+            connection.execute(
+                """
+                UPDATE memory_edges
+                SET dependency_state = 'stale_recheck', stale_reason = ?, stale_by_edge_id = ?
+                WHERE id = ? AND expired_at IS NULL
+                """,
+                (_collapse_ws(summary)[:240], trigger_edge_id, dep["id"]),
+            )
             if dep["subject_entity_id"] not in visited_entities:
                 visited_entities.add(dep["subject_entity_id"])
                 hop1_subjects.append((dep["subject_entity_id"], dep["subject_name"]))
@@ -875,11 +1167,12 @@ class OperatingMemoryService:
                 JOIN memory_entities AS subj ON subj.id = e.subject_entity_id
                 WHERE e.team_id = ? AND e.project_id = ? AND e.visibility = ?
                   AND e.object_entity_id = ? AND e.id != ?
-                  AND e.relation IN ({dep_placeholders})
+                  AND (e.predicate_kind = 'depends_on' OR e.relation IN ({dep_placeholders}))
                   AND e.authority_status = 'approved' AND e.expired_at IS NULL
+                  AND (e.valid_until IS NULL OR e.valid_until > ?)
                 ORDER BY e.valid_at DESC, e.id ASC
                 """,
-                (team_id, project_id, visibility, hop1_entity_id, trigger_edge_id, *dep_rels),
+                (team_id, project_id, visibility, hop1_entity_id, trigger_edge_id, *dep_rels, now),
             ).fetchall()
             for dep2 in hop2_rows:
                 if dep2["subject_entity_id"] in visited_entities:
@@ -909,6 +1202,14 @@ class OperatingMemoryService:
                 )
                 if cid2:
                     created.append(cid2)
+                connection.execute(
+                    """
+                    UPDATE memory_edges
+                    SET dependency_state = 'stale_recheck', stale_reason = ?, stale_by_edge_id = ?
+                    WHERE id = ? AND expired_at IS NULL
+                    """,
+                    (_collapse_ws(summary2)[:240], trigger_edge_id, dep2["id"]),
+                )
                 visited_entities.add(dep2["subject_entity_id"])
         return created
 
@@ -1165,11 +1466,12 @@ class OperatingMemoryService:
                 # Dismiss open conflicts referencing this retracted edge.
                 open_conflicts = connection.execute(
                     """
-                    SELECT id, trigger_edge_id FROM memory_conflicts
+                    SELECT id, trigger_edge_id, affected_edge_id, conflict_kind FROM memory_conflicts
                     WHERE (trigger_edge_id = ? OR affected_edge_id = ?) AND status = 'open'
                     """,
                     (edge_id, edge_id),
                 ).fetchall()
+                affected_to_refresh: set[str] = set()
                 for c in open_conflicts:
                     note = "trigger_retracted" if c["trigger_edge_id"] == edge_id else "affected_retracted"
                     connection.execute(
@@ -1181,6 +1483,11 @@ class OperatingMemoryService:
                         (now, actor["id"], note, c["id"]),
                     )
                     self._fts_delete(connection, c["id"], "conflict")
+                    if c["conflict_kind"] == "dependency_impact" and c["affected_edge_id"] != edge_id:
+                        affected_to_refresh.add(c["affected_edge_id"])
+                for aff_id in affected_to_refresh:
+                    self._refresh_dependency_state(connection, aff_id, now)
+                sync_entity_fts(connection, row["subject_entity_id"], terms_fn=self._terms)
             return {"id": edge_id, "project_id": project_id, "authority_status": "retracted", "revision": revision}
 
     def resolve_conflict(
@@ -1216,6 +1523,8 @@ class OperatingMemoryService:
             )
             if status != "open":
                 self._fts_delete(connection, conflict_id, "conflict")
+            if row["conflict_kind"] == "dependency_impact" and status in ("resolved", "dismissed"):
+                self._refresh_dependency_state(connection, row["affected_edge_id"], now)
             updated = connection.execute("SELECT * FROM memory_conflicts WHERE id = ?", (conflict_id,)).fetchone()
             return self._serialize_conflict(updated)
 
@@ -1228,13 +1537,17 @@ class OperatingMemoryService:
             "visibility": edge_row["visibility"],
             "subject": subject_name,
             "object": object_name,
+            "predicate_kind": edge_row["predicate_kind"],
             "relation": edge_row["relation"],
             "fact": edge_row["fact_text"],
             "value": edge_row["value_text"],
             "condition": edge_row["condition_text"],
             "authority_status": edge_row["authority_status"],
+            "dependency_state": edge_row["dependency_state"],
+            "stale_reason": edge_row["stale_reason"],
             "supersedes_edge_id": edge_row["supersedes_edge_id"],
             "valid_from": iso_time(edge_row["valid_at"]),
+            "valid_until": iso_time(edge_row["valid_until"]) if edge_row["valid_until"] is not None else None,
             "valid_to": iso_time(edge_row["invalid_at"]) if edge_row["invalid_at"] is not None else None,
             "confidence": edge_row["confidence"],
             "source_ids": [s["source_id"] for s in sources],
@@ -1325,7 +1638,11 @@ class OperatingMemoryService:
             """
             edge_args: list = [project_id, *allowed_vis]
             if not include_history:
-                edge_sql += " AND e.expired_at IS NULL AND e.authority_status IN ('approved', 'proposed')"
+                edge_sql += (
+                    " AND e.expired_at IS NULL AND e.authority_status IN ('approved', 'proposed')"
+                    " AND (e.valid_until IS NULL OR e.valid_until > ?)"
+                )
+                edge_args.append(self.clock())
             if matched_ids is not None:
                 if not matched_ids["edge"]:
                     edge_rows = []
@@ -1447,6 +1764,9 @@ class OperatingMemoryService:
                         "source_digest": s["source_digest"],
                         "quote": s["quote"],
                         "recorded_at": iso_time(s["recorded_at"]),
+                        "chunk_ids": json.loads(s.get("chunk_ids_json") or "[]"),
+                        "char_start": s.get("char_start"),
+                        "char_end": s.get("char_end"),
                     }
                     for s in sources
                 ],
