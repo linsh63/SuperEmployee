@@ -475,7 +475,10 @@ class ReviewService:
             self.store.database.bump_revision(connection)
             from harness.autonomy.gate import bot_automation_enabled, gate_for
             if bot_automation_enabled():
-                gate_for(self.store, self).reconcile_in_transaction(connection)
+                gate = gate_for(self.store, self)
+                if value == -1:
+                    gate.trip_related_in_transaction(connection, row, 'member_opposed', actor['id'])
+                gate.reconcile_in_transaction(connection)
             response = self._detail(connection,actor,key)
             connection.execute('INSERT INTO schedule_vote_requests VALUES (?,?,?,?,?,?)',
                 (actor['id'],request_id,key,content_hash,value,json.dumps(response,ensure_ascii=False)))
@@ -536,7 +539,9 @@ class ReviewService:
             if source['project_id'] != previous['project_id']:
                 raise StoreError(422,'review_project_mismatch')
             claim = {**claim,'rule_key':previous['rule_key']}
-            new = self.create_in_transaction(connection,actor,previous['team_id'],source_id,claim)
+            new = self.create_in_transaction(
+                connection, actor, previous['team_id'], source_id, claim, reconsideration_of=key,
+            )
             if new == key:
                 raise StoreError(409,'reconsideration_requires_new_content')
             connection.execute('INSERT OR IGNORE INTO schedule_review_relations VALUES (?,?)',(new,key))

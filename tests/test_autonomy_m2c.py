@@ -529,3 +529,101 @@ class AutonomyGateTests(schedule.ScheduleFixture):
                                               (item['id'],)).fetchone()[0], 1)
                 self.assertEqual(conn.execute("SELECT count(*) FROM memory_extract_jobs WHERE trigger_kind='document_ready' AND source_id=?",
                                               (item['source_id'],)).fetchone()[0], 1)
+
+    def test_opposition_during_manual_trips_policy_and_blocks_resume(self):
+        self.settings('auto')
+        old = self.candidate(amount=800, ready=False)
+        policy = self.policy(old)
+        self.admit(old)
+        self.settings('manual')
+        # Normal switch to manual preserves active policy while downgrading eligible review.
+        with self.store.database.connect() as conn:
+            self.assertEqual(conn.execute('SELECT status FROM project_policies WHERE id=?', (policy['id'],)).fetchone()[0], 'active')
+            self.assertEqual(conn.execute('SELECT auto_approval_state FROM schedule_reviews WHERE id=?', (old['id'],)).fetchone()[0], 'fallback_manual')
+        # Member opposition during manual MUST trip matching active policy in the same transaction.
+        self.vote(old, self.users[1], -1)
+        with self.store.database.connect() as conn:
+            row = conn.execute('SELECT status,trip_reason FROM project_policies WHERE id=?', (policy['id'],)).fetchone()
+            self.assertEqual(tuple(row), ('tripped', 'member_opposed'))
+        self.settings('auto')
+        fresh = self.candidate(amount=900)
+        self.assertIsNone(fresh['auto_approval_state'])
+        self.assertFalse(self.gate.execute_auto_approvals_next())
+        self.assertEqual(self.app.state.reviews.detail(self.owner, fresh['id'])['status'], 'pending')
+
+    def test_new_memory_dependency_and_group_audience_shrink_downgrade_in_same_transaction(self):
+        self.settings('auto')
+        # Case A: live M1 depends_on inserted after review became eligible must downgrade immediately without force.
+        item = self.candidate(subject='总部办公地址', amount=800, ready=False)
+        self.policy(item)
+        self.admit(item)
+        self.assertEqual(self.app.state.reviews.detail(self.owner, item['id'])['auto_approval_state'], 'eligible')
+        dep_text = '快递收货地址依赖总部办公地址。'
+        dep_src = self.store.queue_import(self.owner, self.project, uuid4().hex+'.md', dep_text, [], 'project', uuid4().hex)['id']
+        self.drain()
+        self.app.state.operating_memory.record_assertions(self.owner, self.project, dep_src, [{
+            'subject': '快递收货地址', 'relation': 'depends_on', 'object': '总部办公地址',
+            'value': '沿用总部办公地址', 'quote': dep_text,
+        }])
+        with self.store.database.connect() as conn:
+            self.assertEqual(conn.execute('SELECT auto_approval_state FROM schedule_reviews WHERE id=?', (item['id'],)).fetchone()[0], 'fallback_manual')
+
+        # Case B: shrinking group_audiences on a room-backed review source must downgrade immediately in same commit.
+        import test_autonomy_m2a as m2a
+        src = m2a.ReviewInitiatorTests.native_chat(self)
+        with self.store.database.connect(write=True) as conn:
+            room_id = conn.execute(
+                '''SELECT m.room_id FROM source_projections p JOIN segments g ON g.id=p.segment_id
+                   JOIN room_messages m ON m.container_id=g.container_id WHERE p.source_id=?''',
+                (src['id'],),
+            ).fetchone()[0]
+            rid = self.app.state.reviews.create_in_transaction(conn, self.owner, self.team, src['id'], {
+                'statement': '预算执行率考核权重调整为20%。', 'quote': '预算执行率考核权重调整为20%。', 'subject': '预算执行率考核权重',
+            })
+        review = self.app.state.reviews.detail(self.owner, rid)
+        self.policy(review, user=self.users[1])
+        self.admit(review)
+        self.assertEqual(self.app.state.reviews.detail(self.owner, rid)['auto_approval_state'], 'eligible')
+        with self.store.database.connect(write=True) as conn:
+            conn.execute('UPDATE users SET is_admin=1 WHERE id=?', (self.owner['id'],))
+        admin = {**self.owner, 'is_admin': True}
+        self.app.state.group_answers.set_audience(admin, room_id, [self.owner['id'], self.users[2]['id']], complete=True)
+        with self.store.database.connect() as conn:
+            self.assertEqual(conn.execute('SELECT auto_approval_state FROM schedule_reviews WHERE id=?', (rid,)).fetchone()[0], 'fallback_manual')
+
+    def test_reconsider_after_disputing_first_version_succeeds(self):
+        self.settings('full_access')
+        item = self.candidate(amount=800)
+        self.assertTrue(self.gate.execute_auto_approvals_next())
+        self.call('POST', f"/schedule/reviews/{item['id']}/dispute", self.users[1], {'reason': '首版存在争议'})
+        with self.store.database.connect() as conn:
+            rule = conn.execute('SELECT rule_key FROM schedule_reviews WHERE id=?', (item['id'],)).fetchone()[0]
+        self.assertIsNone(self.current(rule))
+        new_text = '修订后采购预算改为 750 元。'
+        new_src = self.store.queue_import(self.users[1], self.project, uuid4().hex+'.md', new_text, [], 'project', uuid4().hex)['id']
+        self.drain()
+        reconsidered = self.app.state.reviews.reconsider(self.users[1], item['id'], new_src, {
+            'statement': new_text, 'quote': new_text, 'subject': '采购规则',
+        })
+        self.assertEqual(reconsidered['status'], 'pending')
+
+    def test_idle_replay_watermark_invalidates_when_team_memory_enabled(self):
+        from harness.backend.__main__ import BackgroundWorker
+        self.settings('manual')
+        for amount in (600, 650, 700, 750):
+            item = self.candidate(author=self.owner, amount=amount)
+            self.vote(item, self.users[1])
+            self.vote(item, self.users[2])
+        self.settings('full_access', memory=False)
+        worker = BackgroundWorker(self.store, self.app.state.qa)
+        while worker.process_next():
+            pass
+        policies = self.call('GET', f'/projects/{self.project}/autonomy/policies')['items']
+        self.assertEqual(policies[0]['status'], 'proposed')
+        self.assertFalse(worker.process_next())
+        # Enabling teamMemory must clear team watermark so idle worker promotes on next idle tick.
+        self.settings('full_access', memory=True)
+        self.assertTrue(self.gate.policies.replay_idle_next())
+        policies = self.call('GET', f'/projects/{self.project}/autonomy/policies')['items']
+        self.assertEqual(policies[0]['status'], 'active')
+        self.assertFalse(self.gate.policies.replay_idle_next())

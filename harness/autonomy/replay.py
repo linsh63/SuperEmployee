@@ -538,6 +538,11 @@ class PolicyService:
                 WHERE id=?''', (transitions[action][1], stamp, action, actor['id'], action, stamp, action, stamp, policy_id))
             self._audit(connection, row, actor['id'], action, {'from': row['status'], 'to': transitions[action][1], 'reason': reason,
                                                            'revision': revision})
+            if action == 'clear_cooldown':
+                connection.execute(
+                    'DELETE FROM autonomy_replay_watermarks WHERE team_id=? AND project_id=? AND visibility=?',
+                    (team_id, project_id, row['visibility']),
+                )
             result = self._detail(connection, connection.execute('SELECT * FROM project_policies WHERE id=?', (policy_id,)).fetchone(), actor=actor)
         self.store.cache.invalidate()
         return result

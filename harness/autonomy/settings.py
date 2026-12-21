@@ -103,9 +103,12 @@ class BotSettingsService:
                 (team_id, updated['autonomy_level'], json.dumps(updated['capabilities'], sort_keys=True),
                  updated['revision'], updated['updated_by'], updated['updated_at']))
             Database.bump_team_revision(connection)
-            if current['autonomy_level'] != 'manual' and updated['autonomy_level'] == 'manual':
-                from .gate import bot_automation_enabled, gate_for
-                if bot_automation_enabled():
+            from .gate import bot_automation_enabled, gate_for
+            if bot_automation_enabled():
+                if (updated['autonomy_level'] != current['autonomy_level']
+                        or updated['capabilities']['teamMemory'] != current['capabilities']['teamMemory']):
+                    connection.execute('DELETE FROM autonomy_replay_watermarks WHERE team_id=?', (team_id,))
+                if current['autonomy_level'] != 'manual' and updated['autonomy_level'] == 'manual':
                     from harness.schedule.reviews import ReviewService
                     gate_for(self.store, ReviewService(self.store)).fallback_team_in_transaction(
                         connection, team_id, 'team_manual')

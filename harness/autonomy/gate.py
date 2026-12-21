@@ -135,7 +135,8 @@ class AutonomyGateService:
     def trip_related_in_transaction(self, connection, row, reason, actor_id=None):
         source = connection.execute('SELECT * FROM sources WHERE id=?', (row['source_id'],)).fetchone()
         if not source:
-            return
+            return False
+        changed = False
         for policy in connection.execute("SELECT * FROM project_policies WHERE team_id=? AND project_id=? AND visibility=? AND status='active'",
             (row['team_id'], row['project_id'], source['visibility'])).fetchall():
             supporting = connection.execute('SELECT 1 FROM project_policy_evidence WHERE policy_id=? AND review_id=?',
@@ -144,7 +145,8 @@ class AutonomyGateService:
                          ((policy['scope_kind'] == 'rule_key' and normalize_key(policy['scope_key']) == normalize_key(row['rule_key']))
                           or (policy['scope_kind'] == 'domain' and normalize_key(policy['scope_key']) == normalize_key(row['domain_key']))))
             if supporting or policy['id'] == row['policy_id'] or same_rule:
-                self._trip(connection, policy, reason, actor_id)
+                changed |= self._trip(connection, policy, reason, actor_id)
+        return changed
 
     def _fallback(self, connection, row, reason, *, trip=False):
         if trip:
@@ -296,6 +298,11 @@ class AutonomyGateService:
             eligible_reviews = connection.execute(
                 "SELECT * FROM schedule_reviews WHERE status='pending' AND auto_approval_state='eligible'"
             ).fetchall()
+            opposed_pending = connection.execute(
+                """SELECT r.*, MAX(v.updated_at) AS opposed_at
+                FROM schedule_reviews r JOIN schedule_votes v ON v.review_id=r.id
+                WHERE r.status='pending' AND v.vote=-1 GROUP BY r.id"""
+            ).fetchall()
         else:
             placeholders = ','.join('?' for _ in scopes)
             scope_args = tuple(sorted(scopes))
@@ -307,6 +314,12 @@ class AutonomyGateService:
                 f"SELECT * FROM schedule_reviews WHERE status='pending' AND auto_approval_state='eligible' AND project_id IN ({placeholders})",
                 scope_args,
             ).fetchall()
+            opposed_pending = connection.execute(
+                f"""SELECT r.*, MAX(v.updated_at) AS opposed_at
+                FROM schedule_reviews r JOIN schedule_votes v ON v.review_id=r.id
+                WHERE r.status='pending' AND v.vote=-1 AND r.project_id IN ({placeholders}) GROUP BY r.id""",
+                scope_args,
+            ).fetchall()
         if not active_policies and not eligible_reviews:
             return
         changed = False
@@ -314,6 +327,26 @@ class AutonomyGateService:
             live, reason = self.policies.is_policy_live_in_transaction(connection, policy)
             if not live:
                 changed |= self._trip(connection, policy, reason)
+        if active_policies and opposed_pending:
+            for opposed in opposed_pending:
+                source = connection.execute('SELECT * FROM sources WHERE id=?', (opposed['source_id'],)).fetchone()
+                if source is None:
+                    continue
+                for policy in connection.execute(
+                    "SELECT * FROM project_policies WHERE team_id=? AND project_id=? AND visibility=? AND status='active'",
+                    (opposed['team_id'], opposed['project_id'], source['visibility']),
+                ).fetchall():
+                    if opposed['opposed_at'] < (policy['approved_at'] or policy['created_at']):
+                        continue
+                    same_rule = (
+                        policy['authorized_user_id'] == opposed['initiator_user_id']
+                        and (
+                            (policy['scope_kind'] == 'rule_key' and normalize_key(policy['scope_key']) == normalize_key(opposed['rule_key']))
+                            or (policy['scope_kind'] == 'domain' and normalize_key(policy['scope_key']) == normalize_key(opposed['domain_key']))
+                        )
+                    )
+                    if policy['id'] == opposed['policy_id'] or same_rule:
+                        changed |= self._trip(connection, policy, 'member_opposed')
         for row in eligible_reviews:
             source = connection.execute('SELECT * FROM sources WHERE id=?', (row['source_id'],)).fetchone()
             try:

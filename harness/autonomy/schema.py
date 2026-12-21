@@ -96,10 +96,12 @@ CREATE TABLE IF NOT EXISTS autonomy_reconcile_queue (
     id INTEGER PRIMARY KEY,
     scope_key TEXT NOT NULL
 );
+DROP TRIGGER IF EXISTS autonomy_dirty_membership_upd;
 CREATE TRIGGER IF NOT EXISTS autonomy_dirty_membership_upd AFTER UPDATE ON memberships
 BEGIN
     INSERT INTO autonomy_reconcile_queue(scope_key) VALUES (OLD.project_id);
     INSERT INTO autonomy_reconcile_queue(scope_key) VALUES (NEW.project_id);
+    DELETE FROM autonomy_replay_watermarks WHERE project_id IN (OLD.project_id, NEW.project_id);
 END;
 CREATE TRIGGER IF NOT EXISTS autonomy_dirty_membership_del AFTER DELETE ON memberships
 BEGIN
@@ -122,7 +124,8 @@ CREATE TRIGGER IF NOT EXISTS autonomy_dirty_team_member_del AFTER DELETE ON team
 BEGIN
     INSERT INTO autonomy_reconcile_queue(scope_key) VALUES ('all');
 END;
-CREATE TRIGGER IF NOT EXISTS autonomy_dirty_team_project_upd AFTER UPDATE OF archived_at, data_sources ON team_projects
+DROP TRIGGER IF EXISTS autonomy_dirty_team_project_upd;
+CREATE TRIGGER IF NOT EXISTS autonomy_dirty_team_project_upd AFTER UPDATE OF archived_at, data_sources, main_group_id, team_id ON team_projects
 BEGIN
     INSERT INTO autonomy_reconcile_queue(scope_key) VALUES (OLD.project_id);
 END;
@@ -135,7 +138,114 @@ CREATE TRIGGER IF NOT EXISTS autonomy_dirty_source_del AFTER DELETE ON sources
 BEGIN
     INSERT INTO autonomy_reconcile_queue(scope_key) VALUES (OLD.project_id);
 END;
-CREATE TRIGGER IF NOT EXISTS autonomy_dirty_projection_upd AFTER UPDATE OF retired ON source_projections
+CREATE TRIGGER IF NOT EXISTS autonomy_dirty_projection_ins AFTER INSERT ON source_projections
+BEGIN
+    INSERT INTO autonomy_reconcile_queue(scope_key) VALUES ('all');
+END;
+DROP TRIGGER IF EXISTS autonomy_dirty_projection_upd;
+CREATE TRIGGER IF NOT EXISTS autonomy_dirty_projection_upd AFTER UPDATE OF retired, segment_id ON source_projections
+BEGIN
+    INSERT INTO autonomy_reconcile_queue(scope_key) VALUES ('all');
+END;
+CREATE TRIGGER IF NOT EXISTS autonomy_dirty_projection_del AFTER DELETE ON source_projections
+BEGIN
+    INSERT INTO autonomy_reconcile_queue(scope_key) VALUES ('all');
+END;
+CREATE TRIGGER IF NOT EXISTS autonomy_dirty_segment_upd AFTER UPDATE ON segments
+BEGIN
+    INSERT INTO autonomy_reconcile_queue(scope_key) VALUES ('all');
+END;
+CREATE TRIGGER IF NOT EXISTS autonomy_dirty_segment_del AFTER DELETE ON segments
+BEGIN
+    INSERT INTO autonomy_reconcile_queue(scope_key) VALUES ('all');
+END;
+CREATE TRIGGER IF NOT EXISTS autonomy_dirty_container_reader_del AFTER DELETE ON container_readers
+BEGIN
+    INSERT INTO autonomy_reconcile_queue(scope_key) VALUES ('all');
+END;
+CREATE TRIGGER IF NOT EXISTS autonomy_dirty_group_audience_ins AFTER INSERT ON group_audiences
+BEGIN
+    INSERT INTO autonomy_reconcile_queue(scope_key) VALUES ('all');
+END;
+CREATE TRIGGER IF NOT EXISTS autonomy_dirty_group_audience_upd AFTER UPDATE ON group_audiences
+BEGIN
+    INSERT INTO autonomy_reconcile_queue(scope_key) VALUES ('all');
+END;
+CREATE TRIGGER IF NOT EXISTS autonomy_dirty_group_audience_del AFTER DELETE ON group_audiences
+BEGIN
+    INSERT INTO autonomy_reconcile_queue(scope_key) VALUES ('all');
+END;
+CREATE TRIGGER IF NOT EXISTS autonomy_dirty_room_source_grant_ins AFTER INSERT ON room_source_grants
+BEGIN
+    INSERT INTO autonomy_reconcile_queue(scope_key) VALUES ('all');
+END;
+CREATE TRIGGER IF NOT EXISTS autonomy_dirty_room_source_grant_upd AFTER UPDATE ON room_source_grants
+BEGIN
+    INSERT INTO autonomy_reconcile_queue(scope_key) VALUES ('all');
+END;
+CREATE TRIGGER IF NOT EXISTS autonomy_dirty_room_source_grant_del AFTER DELETE ON room_source_grants
+BEGIN
+    INSERT INTO autonomy_reconcile_queue(scope_key) VALUES ('all');
+END;
+CREATE TRIGGER IF NOT EXISTS autonomy_dirty_feishu_minutes_ins AFTER INSERT ON feishu_minutes_checks
+BEGIN
+    INSERT INTO autonomy_reconcile_queue(scope_key) VALUES ('all');
+END;
+CREATE TRIGGER IF NOT EXISTS autonomy_dirty_feishu_minutes_upd AFTER UPDATE ON feishu_minutes_checks
+BEGIN
+    INSERT INTO autonomy_reconcile_queue(scope_key) VALUES ('all');
+END;
+CREATE TRIGGER IF NOT EXISTS autonomy_dirty_feishu_minutes_del AFTER DELETE ON feishu_minutes_checks
+BEGIN
+    INSERT INTO autonomy_reconcile_queue(scope_key) VALUES ('all');
+END;
+CREATE TRIGGER IF NOT EXISTS autonomy_dirty_feishu_meeting_import_upd AFTER UPDATE OF active, status, container_id ON feishu_meeting_imports
+BEGIN
+    INSERT INTO autonomy_reconcile_queue(scope_key) VALUES ('all');
+END;
+CREATE TRIGGER IF NOT EXISTS autonomy_dirty_feishu_live_meeting_upd AFTER UPDATE ON feishu_live_meetings
+BEGIN
+    INSERT INTO autonomy_reconcile_queue(scope_key) VALUES ('all');
+END;
+CREATE TRIGGER IF NOT EXISTS autonomy_dirty_feishu_live_meeting_del AFTER DELETE ON feishu_live_meetings
+BEGIN
+    INSERT INTO autonomy_reconcile_queue(scope_key) VALUES ('all');
+END;
+CREATE TRIGGER IF NOT EXISTS autonomy_dirty_feishu_live_meeting_proj_del AFTER DELETE ON feishu_live_meeting_projects
+BEGIN
+    INSERT INTO autonomy_reconcile_queue(scope_key) VALUES ('all');
+END;
+CREATE TRIGGER IF NOT EXISTS autonomy_dirty_memory_edge_ins AFTER INSERT ON memory_edges
+BEGIN
+    INSERT INTO autonomy_reconcile_queue(scope_key) VALUES (NEW.project_id);
+END;
+CREATE TRIGGER IF NOT EXISTS autonomy_dirty_memory_edge_upd AFTER UPDATE OF authority_status, expired_at, valid_at, invalid_at, relation, object_entity_id, subject_entity_id, visibility, project_id ON memory_edges
+BEGIN
+    INSERT INTO autonomy_reconcile_queue(scope_key) VALUES (OLD.project_id);
+    INSERT INTO autonomy_reconcile_queue(scope_key) VALUES (NEW.project_id);
+END;
+CREATE TRIGGER IF NOT EXISTS autonomy_dirty_memory_edge_del AFTER DELETE ON memory_edges
+BEGIN
+    INSERT INTO autonomy_reconcile_queue(scope_key) VALUES (OLD.project_id);
+END;
+CREATE TRIGGER IF NOT EXISTS autonomy_dirty_memory_entity_upd AFTER UPDATE OF name, aliases_json, visibility, project_id ON memory_entities
+BEGIN
+    INSERT INTO autonomy_reconcile_queue(scope_key) VALUES (OLD.project_id);
+    INSERT INTO autonomy_reconcile_queue(scope_key) VALUES (NEW.project_id);
+END;
+CREATE TRIGGER IF NOT EXISTS autonomy_dirty_memory_entity_del AFTER DELETE ON memory_entities
+BEGIN
+    INSERT INTO autonomy_reconcile_queue(scope_key) VALUES (OLD.project_id);
+END;
+CREATE TRIGGER IF NOT EXISTS autonomy_dirty_memory_edge_source_ins AFTER INSERT ON memory_edge_sources
+BEGIN
+    INSERT INTO autonomy_reconcile_queue(scope_key) VALUES ('all');
+END;
+CREATE TRIGGER IF NOT EXISTS autonomy_dirty_memory_edge_source_upd AFTER UPDATE OF source_digest ON memory_edge_sources
+BEGIN
+    INSERT INTO autonomy_reconcile_queue(scope_key) VALUES ('all');
+END;
+CREATE TRIGGER IF NOT EXISTS autonomy_dirty_memory_edge_source_del AFTER DELETE ON memory_edge_sources
 BEGIN
     INSERT INTO autonomy_reconcile_queue(scope_key) VALUES ('all');
 END;
@@ -148,6 +258,10 @@ BEGIN
     INSERT INTO autonomy_reconcile_queue(scope_key) VALUES ('all');
 END;
 CREATE TRIGGER IF NOT EXISTS autonomy_dirty_feishu_recall_ins AFTER INSERT ON feishu_message_recalls
+BEGIN
+    INSERT INTO autonomy_reconcile_queue(scope_key) VALUES ('all');
+END;
+CREATE TRIGGER IF NOT EXISTS autonomy_dirty_feishu_group_ins AFTER INSERT ON feishu_group_states WHEN NEW.status != 'active'
 BEGIN
     INSERT INTO autonomy_reconcile_queue(scope_key) VALUES ('all');
 END;
@@ -175,13 +289,24 @@ CREATE TRIGGER IF NOT EXISTS autonomy_dirty_review_rej_upd AFTER UPDATE OF statu
 BEGIN
     INSERT INTO autonomy_reconcile_queue(scope_key) VALUES (NEW.project_id);
 END;
-CREATE TRIGGER IF NOT EXISTS autonomy_dirty_role_mem_upd AFTER UPDATE OF status, expired_at ON project_role_memories
+CREATE TRIGGER IF NOT EXISTS autonomy_dirty_role_mem_ins AFTER INSERT ON project_role_memories
+BEGIN
+    INSERT INTO autonomy_reconcile_queue(scope_key) VALUES (NEW.project_id);
+    DELETE FROM autonomy_replay_watermarks WHERE team_id=NEW.team_id AND project_id=NEW.project_id AND visibility=NEW.visibility;
+END;
+DROP TRIGGER IF EXISTS autonomy_dirty_role_mem_upd;
+CREATE TRIGGER IF NOT EXISTS autonomy_dirty_role_mem_upd AFTER UPDATE OF status, expired_at, domain_key, visibility, user_id ON project_role_memories
 BEGIN
     INSERT INTO autonomy_reconcile_queue(scope_key) VALUES (OLD.project_id);
+    INSERT INTO autonomy_reconcile_queue(scope_key) VALUES (NEW.project_id);
+    DELETE FROM autonomy_replay_watermarks WHERE team_id=OLD.team_id AND project_id=OLD.project_id AND visibility=OLD.visibility;
+    DELETE FROM autonomy_replay_watermarks WHERE team_id=NEW.team_id AND project_id=NEW.project_id AND visibility=NEW.visibility;
 END;
+DROP TRIGGER IF EXISTS autonomy_dirty_role_mem_del;
 CREATE TRIGGER IF NOT EXISTS autonomy_dirty_role_mem_del AFTER DELETE ON project_role_memories
 BEGIN
     INSERT INTO autonomy_reconcile_queue(scope_key) VALUES (OLD.project_id);
+    DELETE FROM autonomy_replay_watermarks WHERE team_id=OLD.team_id AND project_id=OLD.project_id AND visibility=OLD.visibility;
 END;
 CREATE TRIGGER IF NOT EXISTS autonomy_dirty_bot_settings_upd AFTER UPDATE OF autonomy_level, capabilities_json ON team_bot_settings
 BEGIN
