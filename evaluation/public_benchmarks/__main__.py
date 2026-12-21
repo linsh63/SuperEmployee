@@ -12,9 +12,12 @@ from .common import PROTOCOL, RunStore, atomic_json, digest, environment, file_h
 from .datasets import SOURCES, fetch, verify
 
 
-def prepare(benchmark, data, output, *, count=10, partition='dev'):
+def prepare(benchmark, data, output, *, count=10, partition='dev', plan_file=None):
     folder, manifest = verify(benchmark, data)
+    plan_file_meta = {}
     if benchmark == 'duretrieval':
+        if plan_file is not None:
+            raise ValueError('--plan-file is only supported for LongMemEval benchmarks')
         from .retrieval import load_data
         corpus, queries, qrels = load_data(folder)
         ids = select_ids(queries, count=count, partition=partition)
@@ -23,14 +26,36 @@ def prepare(benchmark, data, output, *, count=10, partition='dev'):
     else:
         from .longmemeval import load_data
         rows = load_data(folder / 'longmemeval.json')
-        ids = select_ids([r['question_id'] for r in rows], count=count, partition=partition)
+        all_ids = [r['question_id'] for r in rows]
+        if plan_file is not None:
+            plan_path = Path(plan_file)
+            spec = json.loads(plan_path.read_text(encoding='utf-8'))
+            expected_data_sha = next(
+                f['sha256'] for f in manifest['files'] if f['file'] == 'longmemeval.json'
+            )
+            if spec.get('dataset_sha256') and spec['dataset_sha256'] != expected_data_sha:
+                raise ValueError('Stratified plan dataset_sha256 does not match verified dataset')
+            ids = [c['id'] for c in spec.get('cases') or []]
+            if not ids or len(ids) != len(set(ids)):
+                raise ValueError('Stratified plan contains empty or duplicate task IDs')
+            allowed_ids = set(select_ids(all_ids, count=None, partition=partition))
+            if not set(ids) <= allowed_ids:
+                raise ValueError(f'Stratified plan contains IDs outside the {partition} partition')
+            plan_file_meta = {
+                'plan_file': str(plan_path),
+                'plan_file_sha256': file_hash(plan_path),
+                'plan_protocol': spec.get('protocol'),
+            }
+        else:
+            ids = select_ids(all_ids, count=count, partition=partition)
         population = len(rows)
         extra = {'categories': dict(Counter(r['question_type'] for r in rows if r['question_id'] in ids))}
     plan = {'protocol': PROTOCOL, 'benchmark': benchmark, 'sources': manifest,
             'ids': ids, 'partition': partition, 'sample_count': len(ids),
             'sample_note': ('Full original task population' if len(ids) == population and partition == 'all'
+                            else 'Preselected stratified subset of the Dev partition; not a new official split' if plan_file is not None
                             else 'Deterministic subset of the original public task population; not a new official split'),
-            **extra}
+            **plan_file_meta, **extra}
     freeze(Path(output) / 'plan.json', plan)
     return plan
 
@@ -43,7 +68,9 @@ def read_plan(output, data):
     if manifest != plan['sources']:
         raise ValueError('Prepared data changed')
     # Recompute sampling from the original population; fail before any model call.
-    expected = prepare(plan['benchmark'], data, output, count=plan['sample_count'], partition=plan['partition'])
+    plan_file = plan.get('plan_file')
+    expected = prepare(plan['benchmark'], data, output, count=plan['sample_count'],
+                       partition=plan['partition'], plan_file=plan_file)
     if expected != plan:
         raise ValueError('Plan changed')
     return plan, folder
@@ -226,6 +253,7 @@ def main(argv=None):
     prep.add_argument('--output', type=Path, required=True)
     prep.add_argument('--count', type=int)
     prep.add_argument('--partition', choices=('all', 'dev', 'holdout'), default='dev')
+    prep.add_argument('--plan-file', type=Path, help='Optional preselected stratified Dev plan JSON (e.g. next-memory-dev-plan.json)')
     for name in ('run-retrieval', 'run-memory', 'score-memory'):
         p = commands.add_parser(name)
         p.add_argument('--data', type=Path, required=True)
@@ -256,7 +284,8 @@ def main(argv=None):
         elif args.command == 'fetch':
             fetch(args.benchmark, args.data)
         elif args.command == 'prepare':
-            plan = prepare(args.benchmark, args.data, args.output, count=args.count, partition=args.partition)
+            plan = prepare(args.benchmark, args.data, args.output, count=args.count,
+                           partition=args.partition, plan_file=args.plan_file)
             print(json.dumps({k: v for k, v in plan.items() if k != 'ids' and k != 'sources'}, ensure_ascii=False))
         elif args.command == 'compare':
             from .comparison import compare
