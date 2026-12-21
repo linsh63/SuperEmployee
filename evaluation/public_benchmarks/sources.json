@@ -25,5 +25,155 @@
       {"url": "https://raw.githubusercontent.com/xiaowu0162/LongMemEval/9e0b455f4ef0e2ab8f2e582289761153549043fc/src/evaluation/evaluate_qa.py", "file": "evaluate_qa.py", "bytes": 7436, "sha256": "ecce9c4c79dc89d99534ac17b383a5cbb5b9f0c69ee98adaf0684742e3d95251"},
       {"url": "https://raw.githubusercontent.com/xiaowu0162/LongMemEval/9e0b455f4ef0e2ab8f2e582289761153549043fc/LICENSE", "file": "LICENSE", "bytes": 1062, "sha256": "d3c4b9aa54759df6ded337978a6f3b55b75615e5e4525c3b82d7e2627d4b9732"}
     ]
+  },
+  "memoryagentbench-cr": {
+    "scope": "Original Conflict_Resolution split; 8 complete contexts, 800 original questions",
+    "license": "MIT; dataset and evaluation code attribution in cached upstream LICENSE",
+    "files": [
+      {
+        "repo": "ai-hyz/MemoryAgentBench",
+        "revision": "7ea066982b140a19337e17e60d45d4076e042faf",
+        "remote": "data/Conflict_Resolution-00000-of-00001.parquet",
+        "file": "Conflict_Resolution-00000-of-00001.parquet",
+        "bytes": 1491588,
+        "sha256": "24d5c3f09ce0ce15625cb9f8a98f44f0d864ca6c94d7b4ad04eb697ca3a5ff45"
+      },
+      {
+        "repo": "ai-hyz/MemoryAgentBench",
+        "revision": "7ea066982b140a19337e17e60d45d4076e042faf",
+        "remote": "README.md",
+        "file": "README.md",
+        "bytes": 9883,
+        "sha256": "5a9fd0dc2fbab5beb081eae40f24964ad1e47da75b9a7a01f0007791845b1580"
+      },
+      {
+        "repo": "HUST-AI-HYZ/MemoryAgentBench",
+        "revision": "538026089d1a8a8eff05121d0db89b388f360eba",
+        "remote": "LICENSE",
+        "url": "https://raw.githubusercontent.com/HUST-AI-HYZ/MemoryAgentBench/538026089d1a8a8eff05121d0db89b388f360eba/LICENSE",
+        "file": "upstream-LICENSE",
+        "bytes": 1067,
+        "sha256": "94d735aad92355b4880c969fa309e824eb12fdeeb271ae51cf6143866cf78cf7"
+      },
+      {
+        "repo": "HUST-AI-HYZ/MemoryAgentBench",
+        "revision": "538026089d1a8a8eff05121d0db89b388f360eba",
+        "remote": "README.md",
+        "url": "https://raw.githubusercontent.com/HUST-AI-HYZ/MemoryAgentBench/538026089d1a8a8eff05121d0db89b388f360eba/README.md",
+        "file": "upstream-README.md",
+        "bytes": 6905,
+        "sha256": "a71d5730d1ada9e0471cbb3e2cd2d36e343d751298a69e3d368af878753eab7f"
+      },
+      {
+        "repo": "HUST-AI-HYZ/MemoryAgentBench",
+        "revision": "538026089d1a8a8eff05121d0db89b388f360eba",
+        "remote": "utils/eval_data_utils.py",
+        "url": "https://raw.githubusercontent.com/HUST-AI-HYZ/MemoryAgentBench/538026089d1a8a8eff05121d0db89b388f360eba/utils/eval_data_utils.py",
+        "file": "upstream-utils--eval_data_utils.py",
+        "bytes": 13034,
+        "sha256": "f5d564996d63a07454999e94ab01087d4d07939f69936045c700fd57d338cb68"
+      },
+      {
+        "repo": "HUST-AI-HYZ/MemoryAgentBench",
+        "revision": "538026089d1a8a8eff05121d0db89b388f360eba",
+        "remote": "utils/eval_other_utils.py",
+        "url": "https://raw.githubusercontent.com/HUST-AI-HYZ/MemoryAgentBench/538026089d1a8a8eff05121d0db89b388f360eba/utils/eval_other_utils.py",
+        "file": "upstream-utils--eval_other_utils.py",
+        "bytes": 23895,
+        "sha256": "d77976be409298970614d477a9d8003850caddb0510e56a7e821a037d98493a2"
+      },
+      {
+        "repo": "HUST-AI-HYZ/MemoryAgentBench",
+        "revision": "538026089d1a8a8eff05121d0db89b388f360eba",
+        "remote": "utils/templates.py",
+        "url": "https://raw.githubusercontent.com/HUST-AI-HYZ/MemoryAgentBench/538026089d1a8a8eff05121d0db89b388f360eba/utils/templates.py",
+        "file": "upstream-utils--templates.py",
+        "bytes": 11961,
+        "sha256": "148c40d48d19f155ae845482c4417ba59cfa7ae4e194019509e023bd3a8755dd"
+      }
+    ]
+  },
+  "stale": {
+    "scope": "Original full 400 scenarios, 1200 SR/PR/IPA queries; no evidence-only filtering",
+    "license": "CC-BY-4.0 dataset; LongMemEval-derived portions MIT; evaluation code MIT",
+    "files": [
+      {
+        "repo": "STALEproj/STALE",
+        "revision": "617c51dc200b5ab09970834144c7e51c77959af0",
+        "remote": "T1_T2_400_FULL.json",
+        "file": "T1_T2_400_FULL.json",
+        "bytes": 305908212,
+        "sha256": "5f3ec375179e20e2e94469e018189188f34e2e7e5f21cbecbd99fcfa648c1876"
+      },
+      {
+        "repo": "STALEproj/STALE",
+        "revision": "617c51dc200b5ab09970834144c7e51c77959af0",
+        "remote": "README.md",
+        "file": "README.md",
+        "bytes": 1140,
+        "sha256": "475c84cc2b745746895691ae95d9386bd30b1be584e9ba7562236a9c0f7b0a38"
+      },
+      {
+        "repo": "STALEproj/STALE",
+        "revision": "617c51dc200b5ab09970834144c7e51c77959af0",
+        "remote": "LICENSE",
+        "file": "LICENSE",
+        "bytes": 18658,
+        "sha256": "f5b745ef98087f531e719ee8ca6a96809444573ecc7173c6fa68eaad39b3cc3f"
+      },
+      {
+        "repo": "STALEproj/STALE",
+        "revision": "617c51dc200b5ab09970834144c7e51c77959af0",
+        "remote": "LongMemEval_LICENSE",
+        "file": "LongMemEval_LICENSE",
+        "bytes": 1061,
+        "sha256": "0ec577719a69e112e75157b0dc5acfa68dd6c98bca6c5c830a036348c8a5987e"
+      },
+      {
+        "repo": "icedreamc/STALE",
+        "revision": "ea7d391103a151927cd29d2f01d87597a782bdcb",
+        "remote": "LICENSE",
+        "url": "https://raw.githubusercontent.com/icedreamc/STALE/ea7d391103a151927cd29d2f01d87597a782bdcb/LICENSE",
+        "file": "upstream-LICENSE",
+        "bytes": 1069,
+        "sha256": "0adcc27078a1b9a5f9905b7bba7b9b1a280d56828c2c00b6db17c872ee549bb6"
+      },
+      {
+        "repo": "icedreamc/STALE",
+        "revision": "ea7d391103a151927cd29d2f01d87597a782bdcb",
+        "remote": "README.md",
+        "url": "https://raw.githubusercontent.com/icedreamc/STALE/ea7d391103a151927cd29d2f01d87597a782bdcb/README.md",
+        "file": "upstream-README.md",
+        "bytes": 3131,
+        "sha256": "b8d519251030dca410b262eb9ba969ad92a2a029a1984df2470fa2bd984bbcce"
+      },
+      {
+        "repo": "icedreamc/STALE",
+        "revision": "ea7d391103a151927cd29d2f01d87597a782bdcb",
+        "remote": "STALE/Evaluation/full_eval_performance.py",
+        "url": "https://raw.githubusercontent.com/icedreamc/STALE/ea7d391103a151927cd29d2f01d87597a782bdcb/STALE/Evaluation/full_eval_performance.py",
+        "file": "upstream-STALE--Evaluation--full_eval_performance.py",
+        "bytes": 14422,
+        "sha256": "976ab2ca3b975c58ce5765ab2c0f11a3cc6135f56f72f3807353fe57c72aee82"
+      },
+      {
+        "repo": "icedreamc/STALE",
+        "revision": "ea7d391103a151927cd29d2f01d87597a782bdcb",
+        "remote": "STALE/Evaluation/judge_prompts.py",
+        "url": "https://raw.githubusercontent.com/icedreamc/STALE/ea7d391103a151927cd29d2f01d87597a782bdcb/STALE/Evaluation/judge_prompts.py",
+        "file": "upstream-STALE--Evaluation--judge_prompts.py",
+        "bytes": 1922,
+        "sha256": "123696c2ee24f4159485e700ef29afbb4dc7da956fe0beedd1327b7ad016dcf9"
+      },
+      {
+        "repo": "icedreamc/STALE",
+        "revision": "ea7d391103a151927cd29d2f01d87597a782bdcb",
+        "remote": "STALE/Evaluation/run_target_model.py",
+        "url": "https://raw.githubusercontent.com/icedreamc/STALE/ea7d391103a151927cd29d2f01d87597a782bdcb/STALE/Evaluation/run_target_model.py",
+        "file": "upstream-STALE--Evaluation--run_target_model.py",
+        "bytes": 17020,
+        "sha256": "95e5e67d0bbb68300a95e00bee04cd08ab1ea1c2b1bce67b14909c1760a197e1"
+      }
+    ]
   }
 }
