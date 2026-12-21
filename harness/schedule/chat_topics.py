@@ -8,7 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from .admission import identity
 
-PROMPT_VERSION = "chat-topic-sm-v3-reply-context"
+PROMPT_VERSION = "chat-topic-sm-v4-catalog"
 MAX_ACTIVE_TOPICS = 5
 MAX_EVIDENCE_SNIPPETS = 8
 DEFAULT_TOPIC_TTL_SECONDS = 72 * 3600.0
@@ -20,6 +20,7 @@ STATE_MACHINE_PROMPT = """你是企业项目群的静默知识维护 Agent，维
 你将收到：
 - `project_name`：当前项目名称
 - `existing_rules`：当前项目已生效规则摘要
+- `rule_catalog`（可选）：当前项目相关现行规则目录（每条含 `rule_key`, `subject`, `statement`）；若本窗收敛的变更明确修订 `rule_catalog` 中的某条现行规则，请在 `emit_claim.rule_key` 精确复制其 `rule_key`（不同事项严禁因关键词相似而合并），无确切匹配时省略或填 `null`
 - `active_topics`：上一窗口遗留的活跃议题看板（每条含 `topic_id`, `subject`, `status`, `latest_proposal`, `open_blockers`, `raised_statement`, `evidence_snippets`）
 - `new_messages`：本次新到的一批按时间排序的群聊消息（每条含 `id`, `at`, `speaker`, `text`）
 - `reply_context_messages`：沿消息明确回复关系读取的历史原文；`new_messages[].reply_to_ids`指向所回复的来源ID，`thread_id`用于区分交错的话题串。优先沿明确回复关系理解“这个/同意”，不能凭相近位置或同一人发言替换所回复的内容。话题串ID不代表权限或业务授权。
@@ -62,6 +63,7 @@ STATE_MACHINE_PROMPT = """你是企业项目群的静默知识维护 Agent，维
         "quote_msg_id": "单条消息id",
         "quote": "该单条消息中的连续逐字原文",
         "subject": "议题名",
+        "rule_key": "可选：若明确修订 rule_catalog 中某条现行规则则精确复制其 rule_key，否则 null",
         "supporting_quotes": [{"msg_id": "另一条消息id", "quote": "该消息内连续逐字原文"}]
       },
       "state_request": {
@@ -88,6 +90,7 @@ class TopicClaim(BaseModel):
     quote_msg_id: str = Field(min_length=1, max_length=160)
     quote: str = Field(min_length=1, max_length=4000)
     subject: str = Field(min_length=1, max_length=160)
+    rule_key: str | None = Field(default=None, max_length=160)
     supporting_quotes: list[SupportingQuote] = Field(default_factory=list, max_length=6)
 
 
@@ -287,6 +290,7 @@ def apply_topic_step(
                             "quote_msg_id": claim.quote_msg_id,
                             "quote": primary_quote,
                             "subject": claim.subject.strip(),
+                            "rule_key": (claim.rule_key.strip() if claim.rule_key and claim.rule_key.strip() else None),
                             "supporting_quotes": supp_out,
                             "evidence_msg_ids": sorted(involved_ids),
                             "is_revision": True,
@@ -304,6 +308,7 @@ def apply_topic_step(
                         "quote_msg_id": claim.quote_msg_id,
                         "quote": primary_quote,
                         "subject": claim.subject.strip(),
+                        "rule_key": (claim.rule_key.strip() if claim.rule_key and claim.rule_key.strip() else None),
                         "supporting_quotes": supp_out,
                         "evidence_msg_ids": sorted(involved_ids),
                         "is_revision": False,

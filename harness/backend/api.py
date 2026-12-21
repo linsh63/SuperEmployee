@@ -234,7 +234,9 @@ def create_app(data_dir: Path, *, rate_limit=60, qa_model=None, embedder=None, k
     from harness.autonomy.gate import AutonomyGateService
     autonomy_gate = AutonomyGateService(store, reviews, operating_memory, autonomy_policies)
     autonomy_gate.attach()
-    operating_memory_extractor = OperatingMemoryExtractor(store, qa.model, operating_memory)
+    operating_memory_extractor = OperatingMemoryExtractor(
+        store, qa.model, operating_memory, embedder=qa.retriever.embedder
+    )
     qa.memory_provider = OperatingMemoryProvider(store, operating_memory)
     from harness.schedule.personal import PersonalSchedules
     personal_schedules = PersonalSchedules(store,qa)

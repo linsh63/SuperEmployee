@@ -324,6 +324,101 @@ class WritingService:
                 continue
         return None
 
+    def _collect_rule_catalog(
+        self,
+        connection,
+        actor,
+        project_id: str,
+        visibility: str,
+        query_text: str,
+        *,
+        now: float,
+        limit: int = 12,
+        query_limit: int = 12,
+        supplement_recent: int = 0,
+        exclude_source_id: str | None = None,
+        existing_deps: dict[str, str] | None = None,
+        max_deps: int = 24,
+    ) -> tuple[list[dict], dict[str, str]]:
+        """Retrieve relevant active published rules with full provenance closure in exact (project_id, visibility)."""
+        from harness.operating_memory.catalog import CanonicalCatalog
+
+        catalog = CanonicalCatalog(self.store, clock=self.clock)
+        snap = (self.store.database.revision(connection), now)
+        candidates: list[dict] = []
+        seen_keys: set[str] = set()
+        if (query_text or "").strip():
+            for row in catalog.search_rules(
+                connection, actor, project_id, visibility, query_text, limit=query_limit, snapshot=snap
+            ):
+                if row['rule_key'] not in seen_keys:
+                    seen_keys.add(row['rule_key'])
+                    candidates.append(row)
+        if supplement_recent > 0 and len(candidates) < limit:
+            recent = catalog.search_rules(
+                connection, actor, project_id, visibility, '', limit=max(limit, supplement_recent), snapshot=snap
+            )
+            added_recent = 0
+            for row in recent:
+                if row['rule_key'] in seen_keys:
+                    continue
+                seen_keys.add(row['rule_key'])
+                candidates.append(row)
+                added_recent += 1
+                if len(candidates) >= limit or added_recent >= supplement_recent:
+                    break
+
+        supplied: list[dict] = []
+        used_deps: dict[str, str] = {}
+        base_deps = dict(existing_deps or {})
+        for row in candidates:
+            if exclude_source_id and row['source_id'] == exclude_source_id:
+                continue
+            try:
+                entry = self.store._source(connection, actor, row['source_id'])
+            except StoreError:
+                continue
+            if (
+                entry['status'] != 'ready'
+                or entry['project_id'] != project_id
+                or entry['visibility'] != visibility
+            ):
+                continue
+            try:
+                expanded = expand_source_dependencies(
+                    self.store,
+                    connection,
+                    actor,
+                    project_id,
+                    visibility,
+                    {entry['id']: entry['digest']},
+                    limit=max_deps,
+                )
+            except StoreError as error:
+                if error.status == 404 or error.code == 'write_context_scope_too_large':
+                    continue
+                raise
+            if exclude_source_id:
+                expanded.pop(exclude_source_id, None)
+            combined = {**base_deps, **used_deps}
+            if any(sid in combined and combined[sid] != digest for sid, digest in expanded.items()):
+                raise StoreError(409, 'write_context_changed')
+            if len(combined | expanded) > max_deps:
+                continue
+            statement = (row.get('statement') or '').strip()
+            if not statement:
+                continue
+            supplied.append({
+                'id': row['version_id'],
+                'rule_key': row['rule_key'],
+                'subject': row['subject'],
+                'statement': statement[:300],
+            })
+            used_deps.update(expanded)
+            if len(supplied) >= limit:
+                break
+        return supplied, used_deps
+
     def _load_chat_window_context(self, connection, window):
         now = self.clock()
         project_id = window['project_id']
@@ -367,30 +462,6 @@ class WritingService:
                 raise StoreError(404, 'not_found')
             return row
 
-        existing_rules = []
-        rule_deps = {}
-        rule_snapshots = []
-        active_sql, active_args = active_version('p', (self.store.database.revision(connection), now))
-        for row in connection.execute(
-            f"""SELECT p.rule_key, p.source_id, p.version_id FROM knowledge_publications p
-                WHERE p.project_id=? AND {active_sql} ORDER BY p.revision DESC LIMIT 16""",
-            (project_id, *active_args),
-        ):
-            try:
-                entry = readable(row['source_id'])
-            except StoreError:
-                continue
-            try:
-                expanded=expand_source_dependencies(self.store,connection,actor,project_id,visibility,{entry['id']:entry['digest']})
-            except StoreError as error:
-                if error.status!=404:raise
-                continue
-            body = self.store.blobs.path(entry['digest']).read_text(encoding='utf-8').strip()
-            if body:
-                existing_rules.append(body[:300])
-                rule_deps.update(expanded)
-                rule_snapshots.append({'id': row['version_id'], 'rule_key': row['rule_key']})
-
         board_row = connection.execute(
             'SELECT topics_json FROM chat_topic_boards WHERE scope_key=?', (window['scope_key'],)
         ).fetchone()
@@ -431,10 +502,36 @@ class WritingService:
                 if sid and sid in verified_sources:
                     seen_by_id[sid] = {**sn, 'digest': verified_sources[sid]}
 
+        rule_query = '\n'.join(
+            [
+                *(m['text'] for m in new_messages if m['reply_context_state'] != 'unavailable'),
+                *(card.get('subject') or '' for card in active_topics),
+            ]
+        )[:4000]
+        supplied_rules, rule_deps = self._collect_rule_catalog(
+            connection,
+            actor,
+            project_id,
+            visibility,
+            rule_query,
+            now=now,
+            limit=16,
+            query_limit=12,
+            supplement_recent=16,
+            max_deps=24,
+        )
+        existing_rules = [r['statement'] for r in supplied_rules]
+        rule_catalog = [
+            {'rule_key': r['rule_key'], 'subject': r['subject'], 'statement': r['statement']}
+            for r in supplied_rules
+        ]
+        rule_snapshots = [{'id': r['id'], 'rule_key': r['rule_key']} for r in supplied_rules]
+
         return {
             'actor': actor,
             'project_name': project_name,
             'existing_rules': existing_rules,
+            'rule_catalog': rule_catalog,
             'rule_deps': rule_deps,
             'rule_snapshots': rule_snapshots,
             'active_topics': active_topics,
@@ -466,6 +563,7 @@ class WritingService:
             payload = {
                 'project_name': ctx['project_name'],
                 'existing_rules': ctx['existing_rules'],
+                'rule_catalog': ctx['rule_catalog'],
                 'active_topics': chat_topics.board_for_prompt(ctx['active_topics']),
                 'new_messages': [
                     {k: m[k] for k in ('id', 'at', 'speaker', 'text','thread_id','reply_to_ids')}
@@ -595,7 +693,12 @@ class WritingService:
                                     card['rule_key'] = prev_row['rule_key']
                             continue
 
-                        claim_rule_key = None
+                        supplied_rule_keys = {snap['rule_key'] for snap in ctx['rule_snapshots']}
+                        claim_rule_key = (
+                            claim.get('rule_key')
+                            if claim.get('rule_key') in supplied_rule_keys
+                            else None
+                        )
                         claim_subject = claim['subject']
                         reconsiders_id = None
                         if claim.get('is_revision') and claim.get('supersedes_review_id'):
@@ -784,6 +887,22 @@ class WritingService:
                     actor, source, _ = self._read(connection, job)
                     if known_fact:
                         payload, used = {'text': target}, {}
+                    elif mode == 'layered':
+                        supplied_rules, used = self._collect_rule_catalog(
+                            connection,
+                            actor,
+                            source['project_id'],
+                            source['visibility'],
+                            target,
+                            now=self.clock(),
+                            limit=12,
+                            query_limit=12,
+                            supplement_recent=0,
+                            exclude_source_id=source['id'],
+                            existing_deps=dependencies,
+                            max_deps=24,
+                        )
+                        payload = layered.payload(target, supplied_rules=supplied_rules)
                     elif policy:
                         payload, used = policy.payload(target), {}
                     else:

@@ -38,7 +38,9 @@ class BackgroundWorker:
             from harness.schedule.writing import WritingService
             from harness.operating_memory.extractor import OperatingMemoryExtractor
             self.writing = WritingService(store,qa.model)
-            self.operating_memory = OperatingMemoryExtractor(store, qa.model)
+            self.operating_memory = OperatingMemoryExtractor(
+                store, qa.model, embedder=qa.retriever.embedder
+            )
             from harness.autonomy.gate import gate_for
             self.autonomy_gate = gate_for(store, self.writing.reviews)
 

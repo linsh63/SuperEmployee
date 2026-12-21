@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+from array import array
+from collections import Counter
+from hashlib import sha256
 import json
+import math
 import os
 from time import perf_counter, time
 from typing import Literal
@@ -11,10 +15,11 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 
 from harness.backend.store import StoreError, identifier
 from harness.backend.teams import directory_profile
-from .service import OperatingMemoryService, _quote_in_text
+from .catalog import _entity_index_document, infer_predicate_kind
+from .service import OperatingMemoryService, _quote_in_text, normalize_key
 
 
-EXTRACT_PROMPT_VERSION = "operating-memory-m1-v4"
+EXTRACT_PROMPT_VERSION = "operating-memory-k1-v1"
 EXTRACT_MAX_TOKENS = 2800
 LEASE_SECONDS = 300
 
@@ -23,12 +28,14 @@ EXTRACTION_PROMPT = """你是企业项目运行记忆提取器。仅从给定的
 硬性规则：
 1. 只能输出资料原文中明确出现的事实，严禁脑补或推断原文未写的细节。
 2. 每条 assertion 和 role_memory 必须携带 `quote`，且必须是原文中的逐字连续片段。
-3. 参考 `existing_entities` 中已有实体名称及其当前活跃的 `relations` / `active_states`：如语义一致，复用完全相同的规范名称与 `relation`（避免同类属性换词导致断链）；若原文同时出现该主体的常见简称或别称，填入 `subject_aliases`。
-4. 严格区分【因果/引用依赖】与【普通归属关系】：
-   - 当某项规则、配置或文档**依赖或引用**另一实体的值（例如“快递收货地址默认使用总部办公地址”“供应商模板引用快递收货地址”，一旦后者变更前者需同步核对）时，`relation` **必须统一填 `"depends_on"`**，并在 `object` 填写被依赖的规范实体名、`object_type` 填其类型。
-   - 若仅为**普通归属、成员隶属或静态位置**（例如“老王属于研发部”“A项目位于北京”，对方变更并不直接导致本条失效），`relation` 使用 `belongs_to` / `member_of` / `located_in`，**禁止使用 `depends_on`**。
-   - 若无指向实体，`object` 与 `object_type` 均填 `null`。
-5. 完整保留适用范围与例外条件到 `condition`（例如“外包采购不适用”），禁止丢弃限定条件。
+3. 严格执行规范实体对齐（EDC）：先核对 `existing_entities`（含 `id`、`name`、`aliases`、`description`、`relations`、`active_states`）。
+   - 若原文主体与 `existing_entities` 中某条目语义一致（包括同义词、简称或别称），**必须将 `reuse_entity_id` 填为该条目的精确 `id`**，并尽量复用其规范 `name` 与 `relation`（把原文新出现的简称或别称填入 `subject_aliases`）。
+   - 若确属新实体，`reuse_entity_id` 填 `null`，并可在 `subject_description` 用一句简短定义说明该实体的业务含义。严禁编造不在 `existing_entities` 中的 `reuse_entity_id`。
+4. 严格区分【因果/引用依赖】与【普通归属关系】，并用受控 `predicate_kind` 标注语义类别：
+   - 当某项规则、配置或文档**依赖或引用**另一实体的值（例如“快递收货地址默认使用总部办公地址”“供应商模板引用快递收货地址”，一旦后者变更前者需同步核对）时，`relation` **必须统一填 `"depends_on"`**，`predicate_kind` 填 `"depends_on"`，并在 `object` 填写被依赖的规范实体名、`object_type` 填其类型。
+   - 若仅为**普通归属、成员隶属或静态位置**（例如“老王属于研发部”“A项目位于北京”，对方变更并不直接导致本条失效），`relation` 使用 `belongs_to` / `member_of` / `located_in`，`predicate_kind` 填 `"membership_or_location"`，**禁止使用 `depends_on`**。
+   - 常规业务状态/数值/规则口径填 `predicate_kind: "state_value"`；负责人归属填 `"owned_by"`；阶段生效窗口填 `"effective_window"`；无指向实体时 `object` 与 `object_type` 均填 `null`。
+5. 完整保留适用范围与例外条件到 `condition`（例如“外包采购不适用”），禁止丢弃限定条件；若原文明确给出临时规则或阶段口径的失效/截止日期时间，在 `valid_until` 填带时区的 ISO-8601 时间（如 `"2026-12-31T23:59:59+08:00"`），否则填 `null`（严禁臆造过期时间）。
 6. `role_memories` 仅当原文明确指明某成员的职责/任务/流程分工，且能对应到 `project_members` 中的真实 `user_id` 时才输出；无法匹配真实 `user_id` 时不得编造。
 7. 用 `operation` 严格区分具体状态写入与“维持不变”声明：
    - `"upsert"`（默认）：原文明确给出具体的业务状态值、修订后新值、条件变化、依赖关系或废止结论，`value` 必须填写具体内容。
@@ -40,14 +47,18 @@ EXTRACTION_PROMPT = """你是企业项目运行记忆提取器。仅从给定的
   "assertions": [
     {
       "operation": "upsert|keep_unchanged（默认 upsert；仅声明维持原状时填 keep_unchanged）",
+      "reuse_entity_id": "可选：若与 existing_entities 中条目为同一实体，精确复制其 id，否则 null",
       "subject": "规范主体名",
       "subject_type": "policy|resource|location|schedule|metric|deliverable|person|organization|other",
+      "subject_description": "可选：新实体的一句话业务定义，无则空字符串",
       "subject_aliases": ["可选：原文中出现的简称或别称"],
+      "predicate_kind": "state_value|depends_on|owned_by|membership_or_location|effective_window|other",
       "relation": "简短规范属性或关系，依赖必须填 depends_on；属性如 current_address / threshold / deadline / rule_value；普通归属如 belongs_to / located_in",
       "object": "可选：被依赖或指向的规范实体名，无则 null",
       "object_type": "当 object 非空时必填（policy|resource|location|schedule|metric|deliverable|person|organization|other），无 object 时填 null",
       "value": "当 operation=upsert 时必填核心值或结论摘要；operation=keep_unchanged 时可为空字符串或 null",
       "condition": "适用范围或例外条件，无则空字符串",
+      "valid_until": "可选：仅当原文明确给出临时规则到期时间时填带时区 ISO-8601 字符串，否则 null",
       "fact": "不超过200字的完整客观陈述（含条件）",
       "quote": "原文逐字片段",
       "confidence": 0.9
@@ -76,12 +87,18 @@ class ExtractedAssertion(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     operation: Literal["upsert", "keep_unchanged"] | None = "upsert"
+    reuse_entity_id: str | None = Field(default=None, max_length=128)
     subject: str = Field(min_length=1, max_length=120)
     subject_type: Literal[
         "policy", "resource", "location", "schedule", "metric",
         "deliverable", "person", "organization", "other",
     ] = "other"
+    subject_description: str = Field(default="", max_length=240)
     subject_aliases: list[str] = Field(default_factory=list, max_length=8)
+    predicate_kind: Literal[
+        "state_value", "depends_on", "owned_by",
+        "membership_or_location", "effective_window", "other",
+    ] | None = None
     relation: str = Field(min_length=1, max_length=80)
     object: str | None = Field(default=None, max_length=120)
     object_type: Literal[
@@ -90,6 +107,7 @@ class ExtractedAssertion(BaseModel):
     ] | None = None
     value: str | None = Field(default=None, max_length=240)
     condition: str = Field(default="", max_length=240)
+    valid_until: str | None = Field(default=None, max_length=64)
     fact: str = Field(default="", max_length=240)
     quote: str = Field(min_length=1, max_length=4000)
     confidence: float = Field(default=0.8, ge=0.0, le=1.0)
@@ -98,6 +116,9 @@ class ExtractedAssertion(BaseModel):
     def _validate_fields(self):
         if self.operation is None:
             self.operation = "upsert"
+        self.reuse_entity_id = (self.reuse_entity_id or "").strip() or None
+        self.subject_description = (self.subject_description or "").strip()
+        self.valid_until = (self.valid_until or "").strip() or None
         if self.object is None or not self.object.strip():
             self.object = None
             self.object_type = "other"
@@ -165,13 +186,150 @@ def _normalize_usage(usage: dict | None, seconds: float) -> dict:
 
 
 class OperatingMemoryExtractor:
-    """Selective background worker that extracts M1 operating memory for approved changes and key docs."""
+    """Selective background worker that extracts M1/K1 operating memory for approved changes and key docs."""
 
-    def __init__(self, store, model, service: OperatingMemoryService | None = None, *, clock=time):
+    def __init__(
+        self,
+        store,
+        model,
+        service: OperatingMemoryService | None = None,
+        *,
+        clock=time,
+        embedder=None,
+    ):
         self.store = store
         self.model = model
         self.service = service if service is not None else OperatingMemoryService(store, clock=clock)
         self.clock = clock
+        self.embedder = embedder
+
+    def _sync_partition_vectors_nonblocking(
+        self,
+        *,
+        team_id: str,
+        project_id: str,
+        visibility: str,
+        entity_ids: list[str] | None = None,
+    ) -> int:
+        """Compute entity embeddings outside SQLite write locks, then upsert in a short transaction."""
+        if self.embedder is None:
+            return 0
+        with self.store.database.connect() as connection:
+            if entity_ids is not None:
+                unique_ids = list(dict.fromkeys(eid for eid in entity_ids if eid))
+                if not unique_ids:
+                    return 0
+                ph = ", ".join("?" for _ in unique_ids)
+                rows = connection.execute(
+                    f"""
+                    SELECT * FROM memory_entities
+                    WHERE id IN ({ph}) AND team_id = ? AND project_id = ? AND visibility = ?
+                    """,
+                    (*unique_ids, team_id, project_id, visibility),
+                ).fetchall()
+                existing_digests = {
+                    r["entity_id"]: r["content_digest"]
+                    for r in connection.execute(
+                        f"""
+                        SELECT entity_id, content_digest FROM memory_entity_vectors
+                        WHERE embedding_model = ? AND entity_id IN ({ph})
+                        """,
+                        (self.embedder.name, *unique_ids),
+                    ).fetchall()
+                }
+            else:
+                rows = connection.execute(
+                    """
+                    SELECT * FROM memory_entities
+                    WHERE team_id = ? AND project_id = ? AND visibility = ?
+                    """,
+                    (team_id, project_id, visibility),
+                ).fetchall()
+                existing_digests = {
+                    r["entity_id"]: r["content_digest"]
+                    for r in connection.execute(
+                        """
+                        SELECT v.entity_id, v.content_digest FROM memory_entity_vectors AS v
+                        JOIN memory_entities AS e ON e.id = v.entity_id
+                        WHERE v.embedding_model = ? AND e.team_id = ? AND e.project_id = ? AND e.visibility = ?
+                        """,
+                        (self.embedder.name, team_id, project_id, visibility),
+                    ).fetchall()
+                }
+            to_embed: list[tuple[str, str, str]] = []
+            for row in rows:
+                doc = _entity_index_document(connection, row)
+                if not doc:
+                    continue
+                digest = sha256(doc.encode("utf-8")).hexdigest()
+                if existing_digests.get(row["id"]) != digest:
+                    to_embed.append((row["id"], doc, digest))
+        if not to_embed:
+            return 0
+        encoded: list[tuple[str, bytes, str]] = []
+        for start in range(0, len(to_embed), 32):
+            batch = to_embed[start:start + 32]
+            try:
+                vectors = self.embedder.embed([item[1] for item in batch])
+            except Exception:
+                break
+            if not vectors or len(vectors) != len(batch):
+                break
+            for (eid, _doc, digest), raw_vec in zip(batch, vectors):
+                vec = array("f", raw_vec)
+                if vec and any(vec) and all(map(math.isfinite, vec)):
+                    encoded.append((eid, vec.tobytes(), digest))
+        if not encoded:
+            return 0
+        now = self.clock()
+        written = 0
+        with self.store.database.connect(write=True) as connection:
+            for eid, blob, digest in encoded:
+                if connection.execute("SELECT 1 FROM memory_entities WHERE id = ?", (eid,)).fetchone() is None:
+                    continue
+                connection.execute(
+                    """
+                    INSERT INTO memory_entity_vectors(entity_id, embedding_model, vector, content_digest, updated_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(entity_id, embedding_model) DO UPDATE SET
+                        vector = excluded.vector,
+                        content_digest = excluded.content_digest,
+                        updated_at = excluded.updated_at
+                    """,
+                    (eid, self.embedder.name, blob, digest, now),
+                )
+                written += 1
+        return written
+
+    @staticmethod
+    def _format_catalog_entity(ent: dict) -> dict:
+        active_relations = list(dict.fromkeys(st["relation"] for st in ent.get("active_states") or []))[:6]
+        formatted_states = []
+        for st in ent.get("active_states") or []:
+            entry = {
+                "relation": st["relation"],
+                "value": st["value"][:120],
+            }
+            if st.get("condition"):
+                entry["condition"] = st["condition"][:100]
+            if st.get("authority_status") and st["authority_status"] != "approved":
+                entry["status"] = st["authority_status"]
+            if st.get("valid_until"):
+                entry["valid_until"] = st["valid_until"]
+            formatted_states.append(entry)
+        item = {
+            "id": ent["id"],
+            "name": ent["name"],
+            "type": ent["entity_type"],
+            "aliases": ent["aliases"],
+            "relations": active_relations,
+            "active_states": formatted_states,
+        }
+        if ent.get("description"):
+            item["description"] = ent["description"][:200]
+        if ent.get("canonical_rule_key"):
+            item["canonical_rule_key"] = ent["canonical_rule_key"]
+        return item
 
     def enqueue_in_transaction(
         self,
@@ -308,65 +466,8 @@ class OperatingMemoryExtractor:
                 )
                 return True
 
-            source_row = connection.execute("SELECT * FROM sources WHERE id = ?", (job["source_id"],)).fetchone()
+            source_row = dict(connection.execute("SELECT * FROM sources WHERE id = ?", (job["source_id"],)).fetchone())
             raw_text = self.store.blobs.path(job["source_digest"]).read_text(encoding="utf-8")
-            # Entity catalog strictly scoped to the SAME (team_id, project_id, visibility) partition!
-            entities = []
-            for r in connection.execute(
-                """
-                SELECT id, name, entity_type, aliases_json FROM memory_entities
-                WHERE team_id = ? AND project_id = ? AND visibility = ?
-                ORDER BY updated_at DESC LIMIT 40
-                """,
-                (job["team_id"], job["project_id"], job["visibility"]),
-            ).fetchall():
-                live_edges = [
-                    edge
-                    for edge in connection.execute(
-                        """
-                        SELECT * FROM memory_edges
-                        WHERE team_id = ? AND project_id = ? AND visibility = ?
-                          AND expired_at IS NULL
-                          AND (subject_entity_id = ? OR object_entity_id = ?)
-                        ORDER BY CASE WHEN authority_status = 'approved' THEN 0 ELSE 1 END,
-                                 valid_at DESC, created_at DESC, id DESC
-                        """,
-                        (job["team_id"], job["project_id"], job["visibility"], r["id"], r["id"]),
-                    ).fetchall()
-                    if self.service._edge_sources_visible(connection, actor["id"], edge) is not None
-                ]
-                if not live_edges:
-                    continue
-                subj_edges = [
-                    edge for edge in live_edges
-                    if edge["subject_entity_id"] == r["id"] and edge["authority_status"] in ("approved", "proposed")
-                ]
-                active_relations = list(dict.fromkeys(edge["relation"] for edge in subj_edges))[:6]
-                active_states = []
-                seen_states = set()
-                for edge in subj_edges:
-                    state_key = (edge["relation"], edge["value_text"], edge["condition_text"])
-                    if state_key in seen_states:
-                        continue
-                    seen_states.add(state_key)
-                    state_entry = {
-                        "relation": edge["relation"],
-                        "value": edge["value_text"][:120],
-                    }
-                    if edge["condition_text"]:
-                        state_entry["condition"] = edge["condition_text"][:100]
-                    if edge["authority_status"] != "approved":
-                        state_entry["status"] = edge["authority_status"]
-                    active_states.append(state_entry)
-                    if len(active_states) >= 6:
-                        break
-                entities.append({
-                    "name": r["name"],
-                    "type": r["entity_type"],
-                    "aliases": json.loads(r["aliases_json"]),
-                    "relations": active_relations,
-                    "active_states": active_states,
-                })
             members = []
             for m in connection.execute(
                 "SELECT m.user_id, m.role, u.email FROM memberships m JOIN users u ON u.id = m.user_id WHERE m.project_id = ?",
@@ -375,6 +476,64 @@ class OperatingMemoryExtractor:
                 profile = directory_profile(connection, m["user_id"], job["team_id"] or None)
                 display = (profile["display_name"] if profile and profile.get("display_name") else m["email"].split("@", 1)[0])
                 members.append({"user_id": m["user_id"], "name": display, "role": m["role"]})
+
+        # Sync missing partition entity vectors & query Top-K CanonicalCatalog strictly outside write locks.
+        self._sync_partition_vectors_nonblocking(
+            team_id=job["team_id"],
+            project_id=job["project_id"],
+            visibility=job["visibility"],
+        )
+        entities = []
+        seen_entity_ids: set[str] = set()
+        try:
+            with self.store.database.connect() as connection:
+                actor = self.store.actor_by_id(connection, job["actor_id"])
+                catalog = self.service.catalog
+                snap_at = self.clock()
+                matched = catalog.search_entities(
+                    connection,
+                    actor,
+                    job["project_id"],
+                    job["visibility"],
+                    raw_text[:4000],
+                    embedder=self.embedder,
+                    limit=20,
+                    snapshot_at=snap_at,
+                )
+                for ent in matched:
+                    if ent["id"] not in seen_entity_ids:
+                        seen_entity_ids.add(ent["id"])
+                        entities.append(self._format_catalog_entity(ent))
+                if len(entities) < 24:
+                    recent = catalog.search_entities(
+                        connection,
+                        actor,
+                        job["project_id"],
+                        job["visibility"],
+                        "",
+                        embedder=None,
+                        limit=10,
+                        snapshot_at=snap_at,
+                    )
+                    for ent in recent:
+                        if ent["id"] not in seen_entity_ids:
+                            seen_entity_ids.add(ent["id"])
+                            entities.append(self._format_catalog_entity(ent))
+                            if len(entities) >= 24:
+                                break
+        except StoreError:
+            with self.store.database.connect(write=True) as connection:
+                connection.execute(
+                    """
+                    UPDATE memory_extract_jobs
+                    SET status = 'skipped', completed_at = ?, error = 'source_unavailable',
+                        lease_token = NULL, lease_until = NULL
+                    WHERE id = ? AND lease_token = ?
+                    """,
+                    (self.clock(), job["id"], lease_token),
+                )
+            return True
+        supplied_entity_ids = set(seen_entity_ids)
 
         # Model call strictly outside write lock.
         started = perf_counter()
@@ -448,16 +607,43 @@ class OperatingMemoryExtractor:
                 return True
 
             # Filter items with invalid quotes or non-member user_ids gracefully instead of discarding valid items.
+            review_rule_key = None
+            if job["review_id"]:
+                rev_row = connection.execute(
+                    "SELECT rule_key FROM schedule_reviews WHERE id = ? AND project_id = ?",
+                    (job["review_id"], job["project_id"]),
+                ).fetchone()
+                if rev_row is not None:
+                    review_rule_key = rev_row["rule_key"]
+
+            commit_now = self.clock()
+            kept_items = [
+                item for item in parsed.assertions
+                if item.operation != "keep_unchanged" and _quote_in_text(item.quote, raw_text)
+            ]
+            slot_counts = Counter(
+                (normalize_key(item.subject), infer_predicate_kind(item.relation, item.predicate_kind))
+                for item in kept_items
+            )
             valid_member_ids = {m["user_id"] for m in members}
             valid_assertions = []
-            for item in parsed.assertions:
-                if item.operation == "keep_unchanged" or not _quote_in_text(item.quote, raw_text):
-                    continue
-                valid_assertions.append({
+            for item in kept_items:
+                pkind = infer_predicate_kind(item.relation, item.predicate_kind)
+                safe_valid_until = None
+                if item.valid_until:
+                    try:
+                        parsed_until = self.service._parse_valid_until(item.valid_until, commit_now)
+                        if parsed_until is not None:
+                            safe_valid_until = item.valid_until
+                    except StoreError:
+                        safe_valid_until = None
+                entry = {
                     "operation": item.operation,
                     "subject": item.subject,
                     "subject_type": item.subject_type,
+                    "subject_description": item.subject_description,
                     "subject_aliases": item.subject_aliases,
+                    "predicate_kind": pkind,
                     "relation": item.relation,
                     "object": item.object,
                     "object_type": item.object_type or "other",
@@ -467,7 +653,14 @@ class OperatingMemoryExtractor:
                     "quote": item.quote,
                     "confidence": item.confidence,
                     "authority_status": "approved",
-                })
+                }
+                if item.reuse_entity_id and item.reuse_entity_id in supplied_entity_ids:
+                    entry["subject_entity_id"] = item.reuse_entity_id
+                if safe_valid_until is not None:
+                    entry["valid_until"] = safe_valid_until
+                if review_rule_key and slot_counts[(normalize_key(item.subject), pkind)] == 1:
+                    entry["rule_key"] = review_rule_key
+                valid_assertions.append(entry)
             valid_roles = []
             for ritem in parsed.role_memories:
                 if ritem.user_id not in valid_member_ids or not _quote_in_text(ritem.quote, raw_text):
@@ -482,8 +675,9 @@ class OperatingMemoryExtractor:
                     "origin": "extracted",
                 })
 
+            touched_entity_ids: list[str] = []
             if valid_assertions:
-                self.service.record_assertions_in_transaction(
+                rec = self.service.record_assertions_in_transaction(
                     connection,
                     actor,
                     job["project_id"],
@@ -493,6 +687,20 @@ class OperatingMemoryExtractor:
                     trigger_review_id=job["review_id"],
                     trigger_version_id=job["version_id"],
                 )
+                edge_ids = list(dict.fromkeys([
+                    *(rec.get("created_edge_ids") or []),
+                    *(rec.get("deduped_edge_ids") or []),
+                    *(rec.get("superseded_edge_ids") or []),
+                ]))
+                if edge_ids:
+                    ph = ", ".join("?" for _ in edge_ids)
+                    for erow in connection.execute(
+                        f"SELECT subject_entity_id, object_entity_id FROM memory_edges WHERE id IN ({ph})",
+                        tuple(edge_ids),
+                    ).fetchall():
+                        touched_entity_ids.append(erow["subject_entity_id"])
+                        if erow["object_entity_id"]:
+                            touched_entity_ids.append(erow["object_entity_id"])
             if valid_roles:
                 self.service.record_role_memories_in_transaction(
                     connection,
@@ -517,4 +725,12 @@ class OperatingMemoryExtractor:
                 """,
                 (json.dumps(usage_dict, ensure_ascii=False), self.clock(), job["id"], lease_token),
             )
-            return True
+
+        if touched_entity_ids:
+            self._sync_partition_vectors_nonblocking(
+                team_id=job["team_id"],
+                project_id=job["project_id"],
+                visibility=job["visibility"],
+                entity_ids=touched_entity_ids,
+            )
+        return True
