@@ -36,6 +36,12 @@ _stores=WeakKeyDictionary();_lock=RLock()
 
 
 def resources_for(store):
+    if store is None:
+        return Resources()
     with _lock:
-        if store not in _stores:_stores[store]=Resources()
-        return _stores[store]
+        try:
+            if store not in _stores:
+                _stores[store] = Resources()
+            return _stores[store]
+        except TypeError:
+            return Resources()

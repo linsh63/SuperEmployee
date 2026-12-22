@@ -56,8 +56,14 @@ def percentiles(samples):
 
 
 def rss():
-    return {'current_mib':int(next(l.split()[1] for l in Path('/proc/self/status').read_text().splitlines() if l.startswith('VmRSS:')))/1024,
-            'peak_mib':resource.getrusage(resource.RUSAGE_SELF).ru_maxrss/1024}
+    peak_raw = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    peak_mib = peak_raw / (1024 * 1024) if sys.platform == 'darwin' else peak_raw / 1024
+    proc_status = Path('/proc/self/status')
+    if proc_status.is_file():
+        current_mib = int(next(l.split()[1] for l in proc_status.read_text().splitlines() if l.startswith('VmRSS:'))) / 1024
+    else:
+        current_mib = peak_mib
+    return {'current_mib': current_mib, 'peak_mib': peak_mib}
 
 
 def _baseline(repo,ref):

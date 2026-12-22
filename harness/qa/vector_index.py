@@ -174,6 +174,12 @@ _stores_lock=RLock()
 
 
 def vector_index_for(store):
+    if store is None:
+        return NumpyVectorIndex()
     with _stores_lock:
-        if store not in _stores:_stores[store]=NumpyVectorIndex()
-        return _stores[store]
+        try:
+            if store not in _stores:
+                _stores[store] = NumpyVectorIndex()
+            return _stores[store]
+        except TypeError:
+            return NumpyVectorIndex()

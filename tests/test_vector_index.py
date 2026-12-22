@@ -94,5 +94,17 @@ class VectorIndexTests(unittest.TestCase):
         with self.db.connect() as c:
             self.assertEqual(idx.search(c,'fixture','p',[1.,0.],{'entity'},4,kind='entities',visibility='owners'),['entity'])
 
+    def test_store_none_and_non_weakref_stubs_do_not_crash_caches(self):
+        from harness.operating_memory.resources import Resources, resources_for
+        from harness.qa.retrieval import SQLiteRetriever
+        from harness.qa.vector_index import NumpyVectorIndex, vector_index_for
+
+        self.assertIsInstance(vector_index_for(None), NumpyVectorIndex)
+        self.assertIsInstance(vector_index_for({}), NumpyVectorIndex)
+        self.assertIsInstance(resources_for(None), Resources)
+        self.assertIsInstance(resources_for({}), Resources)
+        retriever = SQLiteRetriever(None, None, reranker=None)
+        self.assertIsInstance(retriever.vector_index, NumpyVectorIndex)
+
 
 if __name__=='__main__':unittest.main()
