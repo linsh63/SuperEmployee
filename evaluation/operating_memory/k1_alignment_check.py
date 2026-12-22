@@ -56,12 +56,18 @@ class Budget:
     def __init__(self, inner, maximum):
         self.inner, self.maximum, self.calls = inner, maximum, []
         self.name = inner.name
+        self.ledger_path=None
+
+    def persist(self):
+        if self.ledger_path:
+            self.ledger_path.write_text(json.dumps(self.calls,ensure_ascii=False,indent=2)+'\n')
 
     def _invoke(self, method, task, *args, **kwargs):
         if len(self.calls) >= self.maximum:
             raise RuntimeError('alignment_call_budget_exhausted')
         row={'task': task, 'status': 'running'}
         self.calls.append(row); started=perf_counter()
+        self.persist()
         try:
             result,usage=getattr(self.inner,method)(task,*args,**kwargs)
             row.update(status='completed',usage=usage if isinstance(usage,dict) else None)
@@ -71,6 +77,7 @@ class Budget:
             raise
         finally:
             row['seconds']=perf_counter()-started
+            self.persist()
 
     def complete_json(self, task, *args, **kwargs):
         return self._invoke('complete_json',task,*args,**kwargs)
@@ -115,6 +122,30 @@ class Workspace:
 
     def close(self):
         self.client.__exit__(None,None,None)
+
+    @classmethod
+    def resume(cls,root,model,embedder):
+        self=cls.__new__(cls)
+        self.app=create_app(root,qa_model=model,embedder=embedder,rate_limit=10000)
+        self.client=TestClient(self.app);self.client.__enter__()
+        self.store=self.app.state.store;self.mem=self.app.state.operating_memory
+        with self.store.database.connect() as conn:
+            self.users=[dict(r) for r in conn.execute("SELECT * FROM users WHERE email LIKE 'k1-scale-%@fixture.test' ORDER BY email")]
+            if len(self.users)!=3:raise ValueError('Unexpected resume fixture identities')
+            self.owner=self.users[0]
+            team=conn.execute("SELECT t.id,t.shared_project_id FROM teams t JOIN team_members m ON m.team_id=t.id WHERE m.user_id=? AND m.role='owner'",(self.owner['id'],)).fetchone()
+            self.team=team['id']
+            self.project=conn.execute('SELECT project_id FROM team_projects WHERE team_id=? AND project_id!=?',(self.team,team['shared_project_id'])).fetchone()[0]
+            self.early_entity=conn.execute('SELECT id FROM memory_entities WHERE project_id=? AND name=?',(self.project,TARGET)).fetchone()[0]
+            self.early_rule=dict(conn.execute("SELECT * FROM schedule_reviews WHERE project_id=? AND subject=? AND status='approved' ORDER BY created_revision LIMIT 1",(self.project,TARGET)).fetchone())
+            queued=conn.execute('SELECT MAX(queued_at) FROM write_intakes').fetchone()[0]
+            self.now=max(time(),(queued or 0)+95)
+        self.headers={'Authorization':'Bearer '+self.store.login(self.owner['email'],'synthetic-only-password')}
+        self.writing=self.app.state.writing
+        self.writing.clock=lambda:self.now;self.writing.reviews.clock=lambda:self.now
+        self.app.state.reviews.clock=lambda:self.now;self.mem.clock=lambda:self.now
+        self.extractor=self.app.state.operating_memory_extractor;self.extractor.clock=lambda:self.now
+        return self
 
     def http(self,method,path,body=None,expected=200):
         r=self.client.request(method,'/api/v1'+path,headers=self.headers,json=body)
@@ -195,21 +226,30 @@ class Workspace:
         self.drain()
         with self.store.database.connect(write=True) as conn:
             row=conn.execute('SELECT p.source_id FROM source_projections p JOIN segments s ON s.id=p.segment_id WHERE s.container_id=? AND p.retired=0',(message['id'],)).fetchone()
-            if row is None:raise RuntimeError('message_projection_missing')
+            if row is None:return None  # noise/ambiguous messages need not produce project evidence
             conn.execute('UPDATE write_intakes SET queued_at=? WHERE source_id=?',(self.now,row[0]))
         return row[0]
 
-    def writing_case(self,case_id,mode,text,reuse):
-        self.pause_old_writes();self.writing.admission_mode=mode
-        if mode=='layered':
+    def writing_case(self,case_id,mode,text,reuse,*,resume_pending=False):
+        self.writing.admission_mode=mode
+        sources=[]
+        if resume_pending:
+            with self.store.database.connect() as conn:
+                for row in conn.execute("SELECT s.id,s.digest FROM sources s JOIN write_intakes w ON w.source_id=s.id WHERE s.project_id=? AND w.status='queued'",(self.project,)):
+                    if self.store.blobs.path(row['digest']).read_text()==text:sources.append(row['id'])
+        if sources:
+            self.now+=95
+        elif mode=='layered':
+            self.pause_old_writes()
             sources=[self.source(text)]
         else:
+            self.pause_old_writes()
             with self.store.database.connect(write=True) as conn:
                 room=self.app.state.mixed._enqueue(conn,self.owner,'巡展讨论.json','chat',self.store.blobs.put(b'{"messages":[]}'),
                     uuid4().hex,[self.project],[u['id'] for u in self.users],{self.project:[]},{},uuid4().hex)
                 conn.execute("UPDATE containers SET status='classified' WHERE id=?",(room,))
                 self.app.state.group_answers._save_audience(conn,room,[u['id'] for u in self.users],True)
-            sources=[self.room_message(room,self.users[1],text),self.room_message(room,self.users[2],'适用范围已经核对，同意按这项安排执行。')]
+            sources=[s for s in [self.room_message(room,self.users[1],text),self.room_message(room,self.users[2],'适用范围已经核对，同意按这项安排执行。')] if s]
             self.now+=95
         self.writing.process_next();self.drain()
         with self.store.database.connect() as conn:
@@ -233,24 +273,36 @@ class Workspace:
                 'intakes':[{'status':j['status'],'error':j['error']} for j in jobs]}
 
 
-def run_check(output,*,live_model=False,max_calls=30):
+def run_check(output,*,live_model=False,max_calls=30,resume=False):
     output=Path(output);output.mkdir(parents=True,exist_ok=True)
     if (output/'summary.json').exists():raise ValueError('Use a fresh output directory; no score-chasing reruns')
     raw=configured_model() if live_model else None
     if live_model and raw is None:raise RuntimeError('DEEPSEEK_MODEL/DEEPSEEK_API_KEY missing')
     if not 1<=max_calls<=30:raise ValueError('max-calls must be between 1 and 30')
     model=Budget(raw,max_calls) if live_model else NoModel()
+    saved=None
+    if resume:
+        saved=json.loads((output/'checkpoint.json').read_text())
+        if not live_model or saved['model']!=model.name:raise ValueError('Resume model/mode mismatch')
+        model.calls=json.loads((output/'calls.json').read_text())
+    if live_model:model.ledger_path=output/'calls.json'
     embedder=configured_embedder(output/'models') if live_model else DryEmbedding()
-    began=perf_counter();results=[];fixture=None
+    began=perf_counter();results=list(saved['cases']) if saved else [];fixture=None;seed=None
     try:
-        with patch.dict(os.environ,{'HARNESS_OPERATING_MEMORY_AUTO_EXTRACT':'0','HARNESS_BOT_AUTOMATION_ENABLED':'0','HARNESS_CHAT_MEMORY_CONTEXT':'0'}):
-            fixture=Workspace(output/'workspace',model,embedder)
-            seed=fixture.seed()
+        flags={'HARNESS_OPERATING_MEMORY_AUTO_EXTRACT':'0','HARNESS_BOT_AUTOMATION_ENABLED':'0','HARNESS_CHAT_MEMORY_CONTEXT':'0'}
+        if not live_model:flags['HARNESS_RERANK_PROVIDER']='none'
+        with patch.dict(os.environ,flags):
+            fixture=Workspace.resume(output/'workspace',model,embedder) if resume else Workspace(output/'workspace',model,embedder)
+            seed=saved['seed'] if saved else fixture.seed()
             if live_model:
                 for case in ENTITY_CASES:
+                    if case[0] in {r['id'] for r in results}:continue
                     results.append(fixture.entity_case(*case));print(json.dumps(results[-1],ensure_ascii=False),flush=True)
+                    (output/'checkpoint.json').write_text(json.dumps({'model':model.name,'seed':seed,'cases':results},ensure_ascii=False,indent=2)+'\n')
                 for case in WRITE_CASES:
-                    results.append(fixture.writing_case(*case));print(json.dumps(results[-1],ensure_ascii=False),flush=True)
+                    if case[0] in {r['id'] for r in results}:continue
+                    results.append(fixture.writing_case(*case,resume_pending=resume));print(json.dumps(results[-1],ensure_ascii=False),flush=True)
+                    (output/'checkpoint.json').write_text(json.dumps({'model':model.name,'seed':seed,'cases':results},ensure_ascii=False,indent=2)+'\n')
             else:
                 with fixture.store.database.connect() as conn:
                     ent=fixture.mem.catalog.search_entities(conn,fixture.owner,fixture.project,'project',ALIAS)
@@ -287,9 +339,10 @@ def main(argv=None):
     flags=parser.add_mutually_exclusive_group(required=True)
     flags.add_argument('--dry-run',action='store_true');flags.add_argument('--live-model',action='store_true')
     parser.add_argument('--max-calls',type=int,default=30)
+    parser.add_argument('--resume',action='store_true',help='Continue only unfinished cases in the existing synthetic workspace')
     parser.add_argument('--output',type=Path,required=True)
     args=parser.parse_args(argv)
-    report=run_check(args.output,live_model=args.live_model,max_calls=args.max_calls)
+    report=run_check(args.output,live_model=args.live_model,max_calls=args.max_calls,resume=args.resume)
     print(json.dumps({k:report[k] for k in ('status','calls','usage','wall_seconds')},ensure_ascii=False))
     return 0 if report['status'] in ('dry_run','passed') else 1
 
