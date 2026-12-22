@@ -1041,6 +1041,7 @@ class K12OfflineScaleTests(unittest.TestCase):
         with self.store.database.connect(write=True) as conn:
             conn.execute("UPDATE write_intakes SET status='completed' WHERE status='queued'")
             eid=conn.execute('SELECT id FROM memory_entities WHERE name=?',(target,)).fetchone()[0]
+            private_eid=conn.execute('SELECT id FROM memory_entities WHERE name=?',('内部布展预算上限',)).fetchone()[0]
             self.assertEqual(conn.execute('SELECT count(*) FROM memory_entities').fetchone()[0],250)
             self.assertEqual(conn.execute('SELECT count(*) FROM knowledge_publications').fetchone()[0],60)
         durations=[]
@@ -1052,7 +1053,14 @@ class K12OfflineScaleTests(unittest.TestCase):
             durations.append(perf_counter()-started)
             self.assertIn(eid,[e['id'] for e in ents])
             self.assertIn(origin_pub['rule_key'],[r['rule_key'] for r in rules])
-            self.assertNotIn('9237',json.dumps(ents,ensure_ascii=False))
+            self.assertNotIn(private_eid,[entity['id'] for entity in ents])
+            # UUIDs can legitimately contain the same digits as the secret.
+            # Check the exact private entity and all returned content fields,
+            # excluding opaque identifiers, rather than a random ID substring.
+            content=[{k:v for k,v in entity.items() if k not in ('id','canonical_rule_key','active_states')}
+                | {'active_states':[{k:v for k,v in state.items() if k!='edge_id'}
+                    for state in entity['active_states']]} for entity in ents]
+            self.assertNotIn('9237',json.dumps(content,ensure_ascii=False))
         self.assertLess(max(durations),5.)
         revised='蓝桥留存统一调整为14天。';source=self._add_source('留存修订.md',revised)
         # This is the FTS/alias scale gate. The orthogonal fixture intentionally

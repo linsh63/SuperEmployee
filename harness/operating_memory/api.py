@@ -23,6 +23,12 @@ class CorrectRoleMemoryInput(BaseModel):
     retract: StrictBool = False
 
 
+class EntityLifecycleInput(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    lifecycle_status: Literal['active','verified','deprecated']
+    description: str | None = Field(default=None,max_length=300)
+
+
 def operating_memory_routes(service, extractor, current_user):
     router = APIRouter()
     Actor = Annotated[dict, Depends(current_user)]
@@ -107,5 +113,10 @@ def operating_memory_routes(service, extractor, current_user):
     @router.post("/projects/{project_id}/operating-memory/extract/{source_id}", status_code=202)
     def enqueue_memory_extract(project_id: str, source_id: str, actor: Actor):
         return extractor.enqueue_manual(actor, project_id, source_id)
+
+    @router.patch('/projects/{project_id}/operating-memory/entities/{entity_id}/lifecycle')
+    def entity_lifecycle(project_id: str,entity_id: str,body: EntityLifecycleInput,actor: Actor):
+        return service.set_entity_lifecycle(actor,project_id,entity_id,
+            lifecycle_status=body.lifecycle_status,description=body.description)
 
     return router

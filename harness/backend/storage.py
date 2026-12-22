@@ -27,6 +27,7 @@ from harness.operating_memory.schema import (
 from harness.autonomy.schema import SCHEMA as AUTONOMY_SCHEMA
 from harness.schedule.schema import SCHEMA as SCHEDULE_SCHEMA
 from harness.qa.vector_index import SCHEMA as VECTOR_INDEX_SCHEMA
+from harness.governance.schema import SCHEMA as GOVERNANCE_SCHEMA, backfill_revisions
 
 
 OUTBOX_TABLE = """
@@ -251,7 +252,7 @@ class Database:
             connection.execute("PRAGMA journal_mode = WAL")
             connection.executescript(SCHEMA + MIXED_INGESTION_SCHEMA + MATTER_SCHEMA + FEISHU_SCHEMA + TEAM_SCHEMA
                                      + SPACE_SCHEMA + CHAT_SCHEMA + MEETING_SCHEMA + MEMORY_SCHEMA + SCHEDULE_SCHEMA
-                                     + OPERATING_MEMORY_SCHEMA + AUTONOMY_SCHEMA + VECTOR_INDEX_SCHEMA)
+                                     + OPERATING_MEMORY_SCHEMA + AUTONOMY_SCHEMA + VECTOR_INDEX_SCHEMA + GOVERNANCE_SCHEMA)
             with connection:
                 connection.execute("BEGIN IMMEDIATE")
                 self._ensure_outbox(connection)
@@ -291,6 +292,7 @@ class Database:
                 for index_sql in OPERATING_MEMORY_POST_INDEXES:
                     connection.execute(index_sql)
                 self._backfill_operating_memory(connection, root)
+                backfill_revisions(connection)
                 if connection.execute('SELECT 1 FROM schedule_reviews WHERE created_revision=0 LIMIT 1').fetchone():
                     revision = connection.execute('UPDATE runtime SET revision=revision+1 WHERE singleton=1 RETURNING revision').fetchone()[0]
                     connection.execute('UPDATE schedule_reviews SET created_revision=? WHERE created_revision=0',(revision,))

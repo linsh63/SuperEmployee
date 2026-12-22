@@ -637,6 +637,11 @@ def create_app(data_dir: Path, *, rate_limit=60, qa_model=None, embedder=None, k
         return result
 
     api.include_router(team_routes(teams, current_user))
+    from harness.governance.live_docs import SpaceLiveDocService
+    from harness.governance.api import governance_routes
+    live_docs = SpaceLiveDocService(store,qa)
+    app.state.live_docs = live_docs
+    api.include_router(governance_routes(live_docs,current_user))
     api.include_router(space_routes(Space(store), current_user))
     api.include_router(chat_routes(Chat(store, qa), current_user))
     from harness.schedule.api import schedule_routes

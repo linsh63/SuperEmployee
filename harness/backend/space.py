@@ -503,9 +503,18 @@ class Space:
         """, (key, team["id"], source["imported_by"], source["name"], source["name"], source["digest"],
               json.dumps([source["project_id"]]), time()))
         conn.execute("INSERT INTO space_sources VALUES (?, ?, 1, ?)", (key, key, identifier()))
+        self._snapshot(conn, key, actor)
         return conn.execute("SELECT * FROM space_items WHERE id = ?", (key,)).fetchone()
 
-    def _queue(self, conn, actor, item_id, title, name, digest, scopes, request_id, *, action, previous):
+    @staticmethod
+    def _snapshot(conn, item_id, actor, origin_draft_id=None):
+        conn.execute("""INSERT OR IGNORE INTO space_item_revisions
+            (item_id,version,title,file_name,digest,project_ids,actor_id,origin_draft_id,created_at)
+            SELECT id,version,title,file_name,digest,project_ids,?,?,updated_at FROM space_items
+            WHERE id=? AND version>0""", (actor['id'],origin_draft_id,item_id))
+
+    def _queue(self, conn, actor, item_id, title, name, digest, scopes, request_id, *, action, previous,
+               origin_draft_id=None):
         scopes=[project for project in scopes if not conn.execute(
             "SELECT 1 FROM team_projects WHERE project_id=? AND archived_at IS NOT NULL",(project,)).fetchone()]
         task_id = identifier()
@@ -515,6 +524,9 @@ class Space:
                                                                                  ELSE active_version END
             WHERE id = ? RETURNING version
         """, (title, name, digest, json.dumps(scopes), time(), len(scopes), item_id)).fetchone()["version"]
+        self._snapshot(conn,item_id,actor,origin_draft_id)
+        conn.execute("""UPDATE space_revision_drafts SET status='superseded_by_newer_version',updated_at=?
+            WHERE item_id=? AND status='draft'""",(time(),item_id))
         self._audit(conn, actor, item_id, version, action, previous, scopes, request_id)
         self._cancel_pending(conn,item_id,"space_revision_superseded",before_version=version)
         if set(previous)-set(scopes):

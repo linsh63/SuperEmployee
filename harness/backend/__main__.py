@@ -43,6 +43,8 @@ class BackgroundWorker:
             )
             from harness.autonomy.gate import gate_for
             self.autonomy_gate = gate_for(store, self.writing.reviews)
+            from harness.governance.live_docs import SpaceLiveDocService
+            self.live_docs = SpaceLiveDocService(store,qa)
 
     def process_next(self):
         imported = self.store.process_next()
@@ -61,6 +63,8 @@ class BackgroundWorker:
             work = work or indexed or auto_approved or attributed or linked or written or extracted
             if not work:
                 work = self.autonomy_gate.policies.replay_idle_next()
+            if not work:
+                work = self.live_docs.process_idle_next()
             if not work and self.qa.model is not None:
                 work = self.regressions.process_next(self.qa)
         return work
