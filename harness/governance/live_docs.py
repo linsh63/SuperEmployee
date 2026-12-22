@@ -123,6 +123,7 @@ class SpaceLiveDocService(GovernanceViews):
                 self._apply(c,actor,draft_id,doc['active_version'],'auto:'+draft_id)
             result=self._public_draft(c.execute('SELECT * FROM space_revision_drafts WHERE id=?',(draft_id,)).fetchone())
             if lease_token:c.execute('DELETE FROM governance_doc_leases WHERE item_id=? AND lease_token=?',(doc['id'],lease_token))
+            self.store.database.bump_revision(c)
             return result
 
     @staticmethod
@@ -213,6 +214,7 @@ class SpaceLiveDocService(GovernanceViews):
             row,doc,item=self._draft(c,actor,draft_id)
             if row['status'] not in ('draft','dismissed'):raise StoreError(409,'space_revision_conflict')
             c.execute("UPDATE space_revision_drafts SET status='dismissed',updated_at=? WHERE id=?",(self.clock(),draft_id))
+            self.store.database.bump_revision(c)
             return {'id':draft_id,'status':'dismissed'}
 
     def rollback_item(self,actor,key,*,target_version,expected_revision,request_id):

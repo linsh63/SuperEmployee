@@ -184,4 +184,5 @@ class GovernanceViews:
             c.execute('''INSERT INTO governance_gap_states VALUES (?,?,?,?,?,?) ON CONFLICT(team_id,project_id,actor_id,gap_key)
                 DO UPDATE SET status=excluded.status,updated_at=excluded.updated_at''',
                 (team_id,project_id,actor['id'],key,status,self.clock()))
+            self.store.database.bump_revision(c)
             return {'gap_key':key,'status':status}

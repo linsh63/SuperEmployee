@@ -232,6 +232,39 @@ class LiveDocGovernanceTests(unittest.TestCase):
         self.assertEqual(self.call('GET',f'/space/governance/queue?team_id={self.team}',self.member)['gap_count'],0)
         self.assertEqual(self.call('GET',f'/space/governance/queue?team_id={self.team}',self.owner)['gap_count'],1)
 
+    def test_governance_writes_advance_space_revision_for_polling(self):
+        self.setup_document()
+        def revision():return self.call('GET',f'/space/revision?team_id={self.team}')['revision']
+        before=revision();draft=self.draft()
+        self.assertGreater(revision(),before)
+        before=revision()
+        self.call('POST',f"/space/revision-drafts/{draft['id']}/dismiss")
+        self.assertGreater(revision(),before)
+        run={'status':'insufficient_evidence','question':'设备预约的证据在哪里？','selected_projects':[self.project],
+             'projects':[self.project],'citations':[],'context_refs':[],'retrieval':[],'scope_issue':None}
+        with self.store.database.connect(write=True) as c:
+            c.execute('INSERT INTO qa_runs VALUES (?,?,?,?,?)',(uuid4().hex,'poll-fixture',self.owner['id'],time(),json.dumps(run)))
+        gap=self.call('GET',f'/space/governance/queue?team_id={self.team}&kind=gaps')['gaps'][0]
+        before=revision()
+        self.call('POST',f"/space/governance/gaps/{gap['gap_key']}/state",body={'team_id':self.team,'project_id':self.project,'status':'dismissed'})
+        self.assertGreater(revision(),before)
+        # A new base version can be drafted by the idle worker after dismissal.
+        self.call('PUT',f'/space/items/{self.item}',body={'title':'二版','content':self.base})
+        self.drain()
+        current=self.call('GET',f'/space/items/{self.item}')['sourceIds'][0]
+        self.mem.record_assertions(self.owner,self.project,current,[{'subject':'设备检查','relation':'interval',
+            'value':'3天','quote':'设备检查每3天一次。'}])
+        changed=self.source('设备检查每5天一次。')
+        self.mem.record_assertions(self.owner,self.project,changed,[{'subject':'设备检查','relation':'interval',
+            'value':'5天','quote':'设备检查每5天一次。'}])
+        self.app.state.bot_settings.update(self.owner,self.team,autonomy_level='auto')
+        self.model.handler=lambda payload:{'summary':'同步设备检查周期','proposed_content':payload['original_content'].replace('3天','5天'),
+            'applied_edge_ids':[u['edge_id'] for u in payload['updates']]}
+        before=revision()
+        with patch.dict(os.environ,{'HARNESS_BOT_AUTOMATION_ENABLED':'1','HARNESS_LIVE_DOC_AUTO_ENABLED':'1'}):
+            self.assertTrue(self.service.process_idle_next())
+        self.assertGreater(revision(),before)
+
 
 
 
