@@ -560,5 +560,177 @@ class GovernanceRagK21Tests(unittest.TestCase):
             self.assertIsNone(leaked)
 
 
+class GovernanceK22BoundaryTests(unittest.TestCase):
+    setUp=GovernanceRagK21Tests.setUp
+    _clock=GovernanceRagK21Tests._clock
+    _make_project=GovernanceRagK21Tests._make_project
+    call=GovernanceRagK21Tests.call
+    _add_source=GovernanceRagK21Tests._add_source
+    _recall_source=GovernanceRagK21Tests._recall_source
+
+    def test_all_governance_proof_sources_are_traced_and_working_set_scoped(self):
+        text='剧场档案保留7天。'
+        one=self._add_source(self.project_a,'档案一.md',text)
+        two=self._add_source(self.project_a,'档案二.md',text)
+        for sid in (one,two):
+            self.mem.record_assertions(self.owner,self.project_a,sid,[{'subject':'剧场档案','relation':'retention','value':'7天','quote':text}])
+        with patch.dict(os.environ,{'HARNESS_GOVERNANCE_RAG':'1'}):
+            evidence,trace=self.retriever.search(self.member,[self.project_a],'剧场档案',limit=8)
+            self.assertTrue({one,two}<=set(trace.get('memory_sources',[])))
+            limited,t=self.retriever.search(self.member,[self.project_a],'剧场档案',limit=8,source_ids=[one])
+        self.assertTrue(limited)
+        self.assertNotIn(two,t.get('memory_sources',[]))
+        self.assertTrue(all('governance' not in x for x in limited))
+
+    def test_future_dedup_evidence_cannot_backfill_historical_governance(self):
+        one=self._add_source(self.project_a,'旧据.md','剧场档案保留7天。')
+        r=self.mem.record_assertions(self.owner,self.project_a,one,[{'subject':'剧场档案','relation':'retention','value':'7天','quote':'剧场档案保留7天。'}])
+        snap=(r['revision'],self.now)
+        two=self._add_source(self.project_a,'新据.md','剧场档案保留7天。')
+        self.mem.record_assertions(self.owner,self.project_a,two,[{'subject':'剧场档案','relation':'retention','value':'7天','quote':'剧场档案保留7天。'}])
+        with patch.dict(os.environ,{'HARNESS_GOVERNANCE_RAG':'1'}):
+            ev,tr=self.retriever.search(self.member,[self.project_a],'剧场档案',snapshot=snap,limit=8)
+        self.assertNotIn(two,tr.get('memory_sources',[]))
+        self.assertTrue(all(x['source_id']!=two for x in ev))
+
+    def test_explicit_object_reuse_without_object_is_rejected(self):
+        from harness.operating_memory.extractor import parse_extraction_output
+        with self.assertRaises(ValueError):
+            parse_extraction_output({'assertions':[{'subject':'剧场档案','relation':'depends_on','object':None,
+                'reuse_object_entity_id':'known','value':'7天','quote':'剧场档案保留7天。'}],'role_memories':[]})
+
+    def test_proposed_graph_claim_is_never_annotated_as_active(self):
+        from harness.qa.governance_rag import apply_governance_assembly
+        candidate={'id':'source:1','source_id':'source','text':'原提议'}
+        rows,_,trace=apply_governance_assembly([candidate],{'source:1':.8},
+            {'source:1':[{'effective_status':'proposed','source_ids':['source']}]})
+        self.assertNotIn('governance',rows[0])
+
+    def test_vector_adapter_cannot_label_private_chunk_as_public_source(self):
+        from harness.qa.retrieval import _indexed_scope
+        public=self._add_source(self.project_a,'公开适配器.md','公开记录。')
+        private=self._add_source(self.project_a,'内部适配器.md','内部记录。',visibility='owners')
+        class Adapter:
+            def candidates(self,*args):return [(private+':1',public,1.)]
+        with self.store.database.connect() as conn:
+            snap=(self.store.database.revision(conn),self.now)
+            scope,args=_indexed_scope(self.store._project_roles(conn,self.member),[self.project_a],snap,self.member['id'],'knowledge')
+            with patch.object(self.retriever,'vector_index',Adapter()):
+                self.assertEqual(self.retriever._dense(conn,scope,args,[0.,0.,0.,0.,0.,0.,0.,1.],8,project_ids=[self.project_a]),[])
+
+    def test_fts_prefix_cache_rechecks_actor_and_direct_fts_mutation(self):
+        import sqlite3
+        from harness.qa.retrieval import _indexed_scope
+        public=self._add_source(self.project_a,'公开前缀.md','mask42 public record')
+        private=self._add_source(self.project_a,'私有前缀.md','mask42 private record',visibility='owners')
+        def lexical(actor):
+            with self.store.database.connect() as conn:
+                scope,args=_indexed_scope(self.store._project_roles(conn,actor),[self.project_a],
+                    (self.store.database.revision(conn),self.now),actor['id'],'knowledge')
+                terms,ids=self.retriever._query_terms('mask42')
+                rows,_=self.retriever._lexical(conn,scope,args,terms,ids,16)
+                return {r['id'] for r in rows}
+        self.assertIn(private+':1',lexical(self.owner))
+        self.assertNotIn(private+':1',lexical(self.member))
+        with sqlite3.connect(self.store.database.path) as writer:
+            writer.execute('UPDATE qa_fts SET tokens=? WHERE chunk_id=?',('changedtoken',public+':1'))
+        self.assertEqual(lexical(self.member),set())
+
+    def test_dense_and_catalog_match_frozen_legacy_acl_snapshot_and_recall(self):
+        from evaluation.retrieval_components.k2_scale_benchmark import _baseline
+        from harness.operating_memory.catalog import CanonicalCatalog
+        from harness.qa.retrieval import _indexed_scope
+        OldRetriever,OldCatalog,_=_baseline(Path(__file__).resolve().parents[1],'1d9e78b')
+        first=self._add_source(self.project_a,'公开.md','剧场档案保留7天。')
+        secret=self._add_source(self.project_a,'内部.md','剧场档案秘密保留71天。',visibility='owners')
+        for sid,visibility,text,value in ((first,'project','剧场档案保留7天。','7天'),(secret,'owners','剧场档案秘密保留71天。','71天')):
+            self.mem.record_assertions(self.owner,self.project_a,sid,[{'subject':'剧场档案','relation':'retention','value':value,'quote':text}],visibility=visibility)
+        old=OldRetriever(self.store,self.embedder)
+        with self.store.database.connect() as conn:
+            snap=(self.store.database.revision(conn),self.now)
+            for actor,ceiling in ((self.member,None),(self.owner,{self.project_a:'member'}),(self.owner,None)):
+                roles=self.store._effective_project_roles(conn,actor,role_ceiling=ceiling)
+                scope,args=_indexed_scope(roles,[self.project_a],snap,actor['id'],'knowledge')
+                for narrowed in (None,[first]):
+                    selected_scope,selected_args=scope,list(args)
+                    if narrowed is not None:
+                        selected_scope+=' AND s.id IN (SELECT value FROM json_each(?))';selected_args.append(json.dumps(narrowed))
+                    self.assertEqual(self.retriever._dense(conn,selected_scope,selected_args,[0.,0.,0.,0.,0.,0.,0.,1.],20),old._dense(conn,selected_scope,selected_args,[0.,0.,0.,0.,0.,0.,0.,1.],20))
+                    self.assertEqual(self.retriever._dense(conn,selected_scope,selected_args,[0.,0.,0.,0.,0.,0.,0.,1.],20,project_ids=[self.project_a]),old._dense(conn,selected_scope,selected_args,[0.,0.,0.,0.,0.,0.,0.,1.],20))
+                    terms,identifiers=self.retriever._query_terms('剧场档案')
+                    new_lex,new_features=self.retriever._lexical(conn,selected_scope,selected_args,terms,identifiers,20)
+                    old_lex,old_features=old._lexical(conn,selected_scope,selected_args,terms,identifiers,20)
+                    self.assertEqual([dict(r) for r in new_lex],[dict(r) for r in old_lex])
+                    self.assertEqual(new_features,old_features)
+                for vis in self.mem._allowed_visibilities(roles[self.project_a]):
+                    self.assertEqual(CanonicalCatalog(self.store).search_entities(conn,actor,self.project_a,vis,'剧场档案',snapshot_at=self.now,role_ceiling=ceiling),
+                                     OldCatalog(self.store).search_entities(conn,actor,self.project_a,vis,'剧场档案',snapshot_at=self.now,role_ceiling=ceiling))
+        self._recall_source(first)
+        with self.store.database.connect() as conn:
+            scope,args=_indexed_scope(self.store._project_roles(conn,self.member),[self.project_a],snap,self.member['id'],'knowledge')
+            self.assertEqual(self.retriever._dense(conn,scope,args,[0.,0.,0.,0.,0.,0.,0.,1.],20),old._dense(conn,scope,args,[0.,0.,0.,0.,0.,0.,0.,1.],20))
+            self.assertEqual(CanonicalCatalog(self.store).search_entities(conn,self.member,self.project_a,'project','剧场档案'),
+                             OldCatalog(self.store).search_entities(conn,self.member,self.project_a,'project','剧场档案'))
+
+    def test_saved_run_rechecks_original_active_edge_proof_sources(self):
+        text='剧场档案保留7天。'
+        first=self._add_source(self.project_a,'证明一.md',text)
+        second=self._add_source(self.project_a,'证明二.md',text)
+        for sid in (first,second):self.mem.record_assertions(self.owner,self.project_a,sid,[{'subject':'剧场档案','relation':'retention','value':'7天','quote':text}])
+        with patch.dict(os.environ,{'HARNESS_GOVERNANCE_RAG':'1','HARNESS_CHAT_MEMORY_CONTEXT':'0'}):
+            result=self.call('POST','/answers',self.member,{'question':'剧场档案保留多久？','scope':{'kind':'projects','project_ids':[self.project_a]}})
+        self.call('GET','/runs/'+result['run_id'],self.member)
+        self._recall_source(second)
+        self.call('GET','/runs/'+result['run_id'],self.member,expected_status=404)
+
+    def test_saved_governance_run_rejects_in_place_proof_digest_change(self):
+        text='剧场档案保留7天。'
+        first=self._add_source(self.project_a,'旧据.md',text)
+        second=self._add_source(self.project_a,'旁据.md',text)
+        for sid in (first,second):self.mem.record_assertions(self.owner,self.project_a,sid,[{'subject':'剧场档案','relation':'retention','value':'7天','quote':text}])
+        with patch.dict(os.environ,{'HARNESS_GOVERNANCE_RAG':'1','HARNESS_CHAT_MEMORY_CONTEXT':'0'}):
+            result=self.call('POST','/answers',self.member,{'question':'剧场档案保存期？','scope':{'kind':'projects','project_ids':[self.project_a]}})
+        with self.store.database.connect(write=True) as conn:
+            conn.execute('UPDATE sources SET digest=? WHERE id=?',(self.store.blobs.put(b'changed proof'),second))
+        self.call('GET','/runs/'+result['run_id'],self.member,expected_status=404)
+
+    def test_governance_proof_recall_during_respond_prevents_run_commit(self):
+        text='剧场档案保留7天。'
+        first=self._add_source(self.project_a,'证明主.md',text)
+        second=self._add_source(self.project_a,'证明辅.md',text)
+        for sid in (first,second):self.mem.record_assertions(self.owner,self.project_a,sid,[{'subject':'剧场档案','relation':'retention','value':'7天','quote':text}])
+        original=self.model.complete_json
+        def complete(task,prompt,payload,**kwargs):
+            if task=='respond':self._recall_source(second)
+            return original(task,prompt,payload,**kwargs)
+        with patch.dict(os.environ,{'HARNESS_GOVERNANCE_RAG':'1','HARNESS_CHAT_MEMORY_CONTEXT':'0'}), \
+                patch.object(self.model,'complete_json',side_effect=complete):
+            self.call('POST','/answers',self.member,{'question':'剧场档案保存期？','scope':{'kind':'projects','project_ids':[self.project_a]}},expected_status=404)
+        with self.store.database.connect() as conn:self.assertEqual(conn.execute('SELECT count(*) FROM qa_runs').fetchone()[0],0)
+
+    def test_partial_chunk_three_versions_and_dependency_cycle_terminate(self):
+        old='档案保留7天。设备检查3天一次。'
+        a=self._add_source(self.project_a,'旧章.md',old)
+        r1=self.mem.record_assertions(self.owner,self.project_a,a,[{'subject':'档案保留','relation':'retention','value':'7天','quote':'档案保留7天。'},
+            {'subject':'设备检查','relation':'interval','value':'3天','quote':'设备检查3天一次。'}])
+        b=self._add_source(self.project_a,'二版.md','档案保留14天。')
+        self.mem.record_assertions(self.owner,self.project_a,b,[{'subject':'档案保留','relation':'retention','value':'14天','quote':'档案保留14天。'}])
+        c=self._add_source(self.project_a,'三版.md','档案保留21天。')
+        r3=self.mem.record_assertions(self.owner,self.project_a,c,[{'subject':'档案保留','relation':'retention','value':'21天','quote':'档案保留21天。'}])
+        with patch.dict(os.environ,{'HARNESS_GOVERNANCE_RAG':'1'}):
+            ev,tr=self.retriever.search(self.member,[self.project_a],'档案保留7天设备检查',limit=8,snapshot=(r3['revision'],self.now))
+        self.assertEqual(ev[0]['source_id'],c)
+        original=next(x for x in ev if x['source_id']==a)
+        self.assertEqual(original['governance']['status'],'partial_superseded')
+        self.assertIn(old,original['text'])
+        loop=self._add_source(self.project_a,'环.md','装置甲依赖装置乙。装置乙依赖装置甲。')
+        self.mem.record_assertions(self.owner,self.project_a,loop,[{'subject':x,'relation':'depends_on','object':y,'value':'跟随上游','quote':q}
+            for x,y,q in (('装置甲','装置乙','装置甲依赖装置乙。'),('装置乙','装置甲','装置乙依赖装置甲。'))])
+        with patch.dict(os.environ,{'HARNESS_GOVERNANCE_RAG':'1'}):
+            result,trace=self.retriever.search(self.member,[self.project_a],'装置甲',limit=8)
+        self.assertLessEqual(len(result),8)
+        self.assertLessEqual(len(trace['graph_expanded_ids']),12)
+
+
 if __name__ == "__main__":
     unittest.main()

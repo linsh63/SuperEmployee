@@ -51,7 +51,7 @@ def _filter_authorized_chunks(connection, chunk_ids: list[str], scope_sql: str, 
     rows = connection.execute(
         f"""
         SELECT c.id FROM qa_chunks AS c
-        JOIN sources AS s ON s.id = c.source_id
+        CROSS JOIN sources AS s ON s.id = c.source_id
         WHERE c.id IN ({ph}) AND s.status = 'ready' AND {scope_sql}
         """,
         (*unique, *scope_args),
@@ -133,6 +133,7 @@ def expand_graph_candidates(
                     limit=6,
                     snapshot_at=snap_at,
                     role_ceiling=role_ceiling,
+                    snapshot_revision=snap_revision,source_scope=(scope_sql,scope_args),
                 )
             except Exception:
                 continue
@@ -155,6 +156,7 @@ def expand_graph_candidates(
             project_ids=projects,
             snapshot=snapshot,
             role_ceiling=role_ceiling,
+            source_scope=(scope_sql,scope_args),
         )
         for edge_list in base_edges.values():
             for ed in edge_list:
@@ -179,138 +181,49 @@ def expand_graph_candidates(
             if prev is None or priority < prev[0]:
                 proposed[cid] = (priority, reason)
 
-    def active_edges_for_entity(entity_id: str, project_id: str, visibility: str, *, include_object_links: bool = False):
-        if include_object_links:
-            where_ent = "(e.subject_entity_id = ? OR e.object_entity_id = ?)"
-            ent_args = (entity_id, entity_id)
-        else:
-            where_ent = "e.subject_entity_id = ?"
-            ent_args = (entity_id,)
-        rows = connection.execute(
-            f"""
-            SELECT e.*, subj.name AS subject_name, obj.name AS object_name
-            FROM memory_edges AS e
-            JOIN memory_entities AS subj ON subj.id = e.subject_entity_id
-            LEFT JOIN memory_entities AS obj ON obj.id = e.object_entity_id
-            WHERE e.project_id = ? AND e.visibility = ?
-              AND {where_ent}
-              AND e.authority_status IN ('approved', 'superseded')
-              AND e.created_revision <= ? AND e.valid_at <= ?
-              AND (e.expired_revision IS NULL OR e.expired_revision > ?)
-              AND (e.invalid_at IS NULL OR e.invalid_at > ?)
-              AND (e.valid_until IS NULL OR e.valid_until > ?)
-            ORDER BY CASE WHEN e.predicate_kind = 'depends_on' THEN 0 ELSE 1 END,
-                     e.valid_at DESC, e.created_revision DESC
-            LIMIT 24
-            """,
-            (project_id, visibility, *ent_args, snap_revision, snap_at, snap_revision, snap_at, snap_at),
-        ).fetchall()
-        visible = []
-        for row in rows:
-            srcs = service._edge_sources_visible(connection, actor["id"], row, snapshot_revision=snap_revision)
-            if srcs:
-                visible.append((row, srcs))
-        return visible
-
-    def entity_name_lookup(entity_id: str) -> str:
-        row = connection.execute("SELECT name FROM memory_entities WHERE id = ?", (entity_id,)).fetchone()
-        return row["name"] if row is not None else ""
-
-    # Hop 0: Active edges of seed entities + discover Hop 1 neighbors along depends_on / entity-links.
-    # neighbor tuple: (neighbor_entity_id, project_id, visibility, from_name, via_relation, direction)
-    hop1_frontier: dict[str, tuple[str, str, str, str, str]] = {}
-    visited_entities: set[str] = set(seeds.keys())
-
-    for eid, (pid, vis, ename) in seeds.items():
-        for edge, srcs in active_edges_for_entity(eid, pid, vis, include_object_links=True):
-            cids = _chunks_from_visible_sources(connection, srcs)
-            if edge["subject_entity_id"] == eid:
-                record_candidate(
-                    cids,
-                    0,
-                    {"hop": 0, "via_relation": edge["relation"], "entity": ename},
-                )
-            # Traverse causal depends_on in BOTH directions, and general object links (excluding static membership/location).
-            is_dep = edge["predicate_kind"] == "depends_on"
-            is_link = edge["object_entity_id"] is not None and edge["predicate_kind"] != "membership_or_location"
-            if not (is_dep or is_link):
-                continue
-            if edge["subject_entity_id"] == eid and edge["object_entity_id"]:
-                nxt_id = edge["object_entity_id"]
-                if nxt_id not in visited_entities and nxt_id not in hop1_frontier:
-                    hop1_frontier[nxt_id] = (pid, vis, ename, edge["relation"], "upstream")
-                    record_candidate(
-                        cids,
-                        1,
-                        {
-                            "hop": 1,
-                            "via_relation": edge["relation"],
-                            "from_entity": ename,
-                            "to_entity": edge["object_name"] or "",
-                        },
-                    )
-            elif edge["object_entity_id"] == eid and is_dep:
-                nxt_id = edge["subject_entity_id"]
-                if nxt_id not in visited_entities and nxt_id not in hop1_frontier:
-                    hop1_frontier[nxt_id] = (pid, vis, ename, edge["relation"], "downstream")
-                    record_candidate(
-                        cids,
-                        1,
-                        {
-                            "hop": 1,
-                            "via_relation": edge["relation"],
-                            "from_entity": edge["subject_name"],
-                            "to_entity": ename,
-                        },
-                    )
-
-    # Hop 1 -> collect neighbor active states & discover Hop 2 causal neighbors.
-    hop2_frontier: dict[str, tuple[str, str, str, str]] = {}
-    for nid, (pid, vis, from_name, via_rel, _direction) in list(hop1_frontier.items())[:16]:
-        visited_entities.add(nid)
-        nname = entity_name_lookup(nid)
-        for edge, srcs in active_edges_for_entity(nid, pid, vis, include_object_links=True):
-            cids = _chunks_from_visible_sources(connection, srcs)
-            if edge["subject_entity_id"] == nid:
-                record_candidate(
-                    cids,
-                    1,
-                    {
-                        "hop": 1,
-                        "via_relation": via_rel,
-                        "from_entity": from_name,
-                        "to_entity": nname,
-                    },
-                )
-            is_dep = edge["predicate_kind"] == "depends_on"
-            is_link = edge["object_entity_id"] is not None and edge["predicate_kind"] != "membership_or_location"
-            if not (is_dep or is_link):
-                continue
-            if edge["subject_entity_id"] == nid and edge["object_entity_id"]:
-                nxt2 = edge["object_entity_id"]
-                if nxt2 not in visited_entities and nxt2 not in hop2_frontier:
-                    hop2_frontier[nxt2] = (pid, vis, nname, edge["relation"])
-            elif edge["object_entity_id"] == nid and is_dep:
-                nxt2 = edge["subject_entity_id"]
-                if nxt2 not in visited_entities and nxt2 not in hop2_frontier:
-                    hop2_frontier[nxt2] = (pid, vis, nname, edge["relation"])
-
-    # Hop 2 -> collect active states of 2-hop neighbors.
-    for nid2, (pid, vis, from_name2, via_rel2) in list(hop2_frontier.items())[:16]:
-        visited_entities.add(nid2)
-        nname2 = entity_name_lookup(nid2)
-        for edge, srcs in active_edges_for_entity(nid2, pid, vis, include_object_links=False):
-            cids = _chunks_from_visible_sources(connection, srcs)
-            record_candidate(
-                cids,
-                2,
-                {
-                    "hop": 2,
-                    "via_relation": via_rel2,
-                    "from_entity": from_name2,
-                    "to_entity": nname2,
-                },
-            )
+    from harness.operating_memory.batch import VisibleEdges, joined_edges
+    access=VisibleEdges(connection,actor['id'],snapshot_revision=snap_revision,source_scope=(scope_sql,scope_args))
+    visited=set()
+    frontier={eid:(pid,vis,name,None,[]) for eid,(pid,vis,name) in seeds.items()}
+    for hop in range(3):
+        if not frontier:break
+        ids=list(frontier)[:MAX_GRAPH_SEED_ENTITIES if hop==0 else 16]
+        rows=joined_edges(connection,"e.project_id IN (SELECT value FROM json_each(?)) AND (e.subject_entity_id IN (SELECT value FROM json_each(?)) OR e.object_entity_id IN (SELECT value FROM json_each(?))) AND e.authority_status IN ('approved','superseded') AND e.created_revision<=? AND e.valid_at<=? AND (e.expired_revision IS NULL OR e.expired_revision>?) AND (e.invalid_at IS NULL OR e.invalid_at>?) AND (e.valid_until IS NULL OR e.valid_until>?) ORDER BY CASE WHEN e.predicate_kind='depends_on' THEN 0 ELSE 1 END,e.valid_at DESC,e.created_revision DESC",
+            (json.dumps(projects),json.dumps(ids),json.dumps(ids),snap_revision,snap_at,snap_revision,snap_at,snap_at))
+        access.prime(rows)
+        by_entity={eid:[] for eid in ids}
+        for edge in rows:
+            for eid in (edge['subject_entity_id'],edge['object_entity_id']):
+                if eid in by_entity and len(by_entity[eid])<24:by_entity[eid].append(edge)
+        following={}
+        for eid in ids:
+            pid,vis,name,previous,prior_sources=frontier[eid]
+            visited.add(eid)
+            for edge in by_entity[eid]:
+                if edge['project_id']!=pid or edge['visibility']!=vis:continue
+                if hop==2 and edge['subject_entity_id']!=eid:continue
+                srcs=access.visible(edge)
+                if not srcs:continue
+                sources=list(dict.fromkeys([*prior_sources,*(r['source_id'] for r in srcs)]))
+                cids=_chunks_from_visible_sources(connection,srcs)
+                reason={'hop':hop,'via_relation':edge['relation'],'_source_ids':sources}
+                if previous:reason.update(from_entity=previous,to_entity=name)
+                else:reason['entity']=name
+                if edge['subject_entity_id']==eid:record_candidate(cids,hop,reason)
+                if hop==2:continue
+                dependency=edge['predicate_kind']=='depends_on'
+                link=edge['object_entity_id'] is not None and edge['predicate_kind']!='membership_or_location'
+                if not (dependency or link):continue
+                if edge['subject_entity_id']==eid:
+                    nxt=edge['object_entity_id'];nname=edge['object_name']
+                elif dependency:
+                    nxt=edge['subject_entity_id'];nname=edge['subject_name']
+                else:continue
+                if not nxt or nxt in visited or nxt in following:continue
+                following[nxt]=(pid,vis,nname or '',name,sources)
+                record_candidate(cids,hop+1,{'hop':hop+1,'via_relation':edge['relation'],
+                    'from_entity':name,'to_entity':nname or '', '_source_ids':sources})
+        frontier=following
 
     if not proposed:
         return [], {}
@@ -352,6 +265,7 @@ def collect_governance_replacements(
         project_ids=projects,
         snapshot=snapshot,
         role_ceiling=role_ceiling,
+        source_scope=(scope_sql,scope_args),
     )
     if not edge_map:
         return {}, []
@@ -389,6 +303,7 @@ def collect_governance_replacements(
             project_ids=projects,
             snapshot=snapshot,
             role_ceiling=role_ceiling,
+            source_scope=(scope_sql,scope_args),
         )
         edge_map.update(extra_map)
     return edge_map, authorized_extra
@@ -427,12 +342,15 @@ def apply_governance_assembly(
     enriched: list[dict] = []
     for item in candidates:
         cid = item["id"]
-        edges = edge_map.get(cid) or []
+        # A proposal may be retrieved as a document, but its graph entry must
+        # never be advertised as an active authoritative rule.
+        edges = [e for e in (edge_map.get(cid) or []) if e['effective_status']!='proposed']
         graph_path = graph_reasons.get(cid)
         if not edges and not graph_path:
             enriched.append(item)
             continue
-        chunk_gov_sources: list[str] = []
+        chunk_gov_sources: list[str] = list(dict.fromkeys(sid for edge in edges for sid in edge.get('source_ids',())))
+        if graph_path:chunk_gov_sources.extend(graph_path.get('_source_ids') or ())
 
         active_edges = [e for e in edges if e["effective_status"] == "active"]
         stale_edges = [e for e in edges if e["effective_status"] == "stale_recheck"]
@@ -564,7 +482,7 @@ def apply_governance_assembly(
             ]
 
         if graph_path:
-            gov["graph_path"] = graph_path
+            gov["graph_path"] = {k:v for k,v in graph_path.items() if k!='_source_ids'}
             if gov["status"] not in {"superseded", "expired_ttl", "deprecated"}:
                 hop = int(graph_path.get("hop", 1))
                 bridge_candidates.append((hop, adjusted.get(cid, 0.0), cid))

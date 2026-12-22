@@ -321,6 +321,10 @@ class ChatTopicFixture(unittest.TestCase):
             self.assertIsNotNone(row, f"Room message was dropped and not projected to sources: {text}")
             sid = row["source_id"]
             conn.execute("UPDATE write_intakes SET queued_at = ? WHERE source_id = ?", (self.now_ref[0], sid))
+            # The production tail debounce also uses container creation time.
+            # Keep every simulated timestamp on the same controlled clock so
+            # fixture seeding speed cannot determine whether a window is ready.
+            conn.execute('UPDATE containers SET created_at=? WHERE id=?',(self.now_ref[0],res['id']))
         return sid
 
     def drain_review_index(self):

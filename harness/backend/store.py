@@ -118,6 +118,9 @@ class BackendStore:
 
     @staticmethod
     def _project_roles(connection, actor):
+        cache=getattr(connection,'role_cache',None) if connection.in_transaction else None
+        key=(actor['id'],bool(actor['is_admin']),connection.total_changes)
+        if cache is not None and key in cache:return dict(cache[key])
         entries = connection.execute("""
             SELECT m.project_id, m.role, tp.team_id IS NULL AND common.id IS NULL AS legacy
             FROM memberships m
@@ -141,6 +144,7 @@ class BackendStore:
             roles[SHARED_PROJECT] = "owner"
         elif any(row["legacy"] for row in entries):
             roles[SHARED_PROJECT] = "member"
+        if cache is not None:cache[key]=dict(roles)
         return roles
 
     def _effective_project_roles(self, connection, actor, *, role_ceiling=None):

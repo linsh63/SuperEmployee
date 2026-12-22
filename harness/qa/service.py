@@ -1641,7 +1641,7 @@ class AnswerService:
                     trace_sources = list(dict.fromkeys(trace.get("memory_sources") or ()))
                     if trace_sources and not self.retriever.evidence_visible(
                         connection, state["actor"], trace["project_ids"],
-                        [{"source_id": sid} for sid in trace_sources],
+                        trace.get('governance_refs') or [{"source_id": sid} for sid in trace_sources],
                         snapshot=state["snapshot"], role_ceiling=role_ceiling,
                     ):
                         raise StoreError(404, "not_found")
@@ -2300,6 +2300,9 @@ class AnswerService:
                 role_ceiling=role_ceiling,
             ):
                 raise StoreError(404, "not_found")
+            if trace.get('governance_refs') and not self.retriever.evidence_visible(connection,actor,trace['project_ids'],
+                    trace['governance_refs'],role_ceiling=role_ceiling):
+                raise StoreError(404,'not_found')
 
     def _validate_summary_refs(self, connection, actor, refs, *, role_ceiling=None):
         if not refs:

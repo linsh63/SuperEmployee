@@ -78,8 +78,10 @@ class OperatingMemoryService:
     def __init__(self, store, *, clock=time):
         self.store = store
         self.clock = clock
-        self._tokenizer = None
-        self._tokenizer_lock = Lock()
+        from .resources import resources_for
+        self._resources=resources_for(store)
+        self._tokenizer = self._resources.tokenizer
+        self._tokenizer_lock = self._resources.lock
         self._catalog = None
 
     @property
@@ -92,8 +94,13 @@ class OperatingMemoryService:
 
     def _terms(self, text: str) -> list[str]:
         raw = normalize("NFKC", text or "").casefold()
+        return self._resources.get_terms(raw,lambda:self._uncached_terms(raw))
+
+    def _uncached_terms(self,raw):
         terms: list[str] = []
         with self._tokenizer_lock:
+            if self._tokenizer is None:
+                self._tokenizer=self._resources.tokenizer
             if self._tokenizer is None:
                 try:
                     from jieba import Tokenizer
@@ -104,6 +111,7 @@ class OperatingMemoryService:
                     self._tokenizer = tok
                 except Exception:
                     self._tokenizer = False
+                self._resources.tokenizer=self._tokenizer
             tok = self._tokenizer
         if tok:
             for item in tok.cut_for_search(raw):

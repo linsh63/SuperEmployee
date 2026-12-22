@@ -26,6 +26,7 @@ from harness.operating_memory.schema import (
 )
 from harness.autonomy.schema import SCHEMA as AUTONOMY_SCHEMA
 from harness.schedule.schema import SCHEMA as SCHEDULE_SCHEMA
+from harness.qa.vector_index import SCHEMA as VECTOR_INDEX_SCHEMA
 
 
 OUTBOX_TABLE = """
@@ -243,11 +244,14 @@ class Database:
     def __init__(self, root):
         root.mkdir(parents=True, exist_ok=True)
         self.path = root / "harness.sqlite3"
+        from .read_pool import ReadPool
+        self._read_pool=ReadPool(self.path)
+        self.read_cache_enabled=True
         with closing(sqlite3.connect(self.path, timeout=5)) as connection:
             connection.execute("PRAGMA journal_mode = WAL")
             connection.executescript(SCHEMA + MIXED_INGESTION_SCHEMA + MATTER_SCHEMA + FEISHU_SCHEMA + TEAM_SCHEMA
                                      + SPACE_SCHEMA + CHAT_SCHEMA + MEETING_SCHEMA + MEMORY_SCHEMA + SCHEDULE_SCHEMA
-                                     + OPERATING_MEMORY_SCHEMA + AUTONOMY_SCHEMA)
+                                     + OPERATING_MEMORY_SCHEMA + AUTONOMY_SCHEMA + VECTOR_INDEX_SCHEMA)
             with connection:
                 connection.execute("BEGIN IMMEDIATE")
                 self._ensure_outbox(connection)
@@ -394,6 +398,19 @@ class Database:
 
     @contextmanager
     def connect(self, *, write=False):
+        if not write and self.read_cache_enabled:
+            from .read_pool import Lease
+            with measure('db'):
+                connection,identity=self._read_pool.acquire()
+                lease=Lease(connection)
+                try:
+                    with connection:
+                        connection.execute('BEGIN')
+                        yield lease
+                finally:
+                    lease._active=False
+                    self._read_pool.release(connection,identity)
+            return
         with measure("db"), closing(sqlite3.connect(self.path, timeout=5)) as connection:
             connection.row_factory = sqlite3.Row
             connection.execute("PRAGMA foreign_keys = ON")

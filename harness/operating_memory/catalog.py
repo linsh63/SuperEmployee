@@ -18,6 +18,7 @@ except ImportError:  # pragma: no cover - optional pure-stdlib fallback
 
 from harness.backend.knowledge import active_version, iso_time
 from harness.backend.store import StoreError
+from harness.ingestion.schema import PROJECTION_ACCESS
 
 
 PREDICATE_KINDS = frozenset({
@@ -455,37 +456,11 @@ class CanonicalCatalog:
             return []
         if not q_arr or not any(q_arr) or not all(map(math.isfinite, q_arr)):
             return []
-        rows = connection.execute(
-            """
-            SELECT v.entity_id, v.vector FROM memory_entity_vectors AS v
-            JOIN memory_entities AS e ON e.id = v.entity_id
-            WHERE v.embedding_model = ? AND e.team_id = ? AND e.project_id = ? AND e.visibility = ?
-            """,
-            (embedder.name, team_id, project_id, visibility),
-        ).fetchall()
-        dim = len(q_arr)
-        valid = [r for r in rows if len(r["vector"]) == dim * 4]
-        if not valid:
-            return []
-        if _np is not None:
-            matrix = _np.frombuffer(b"".join(r["vector"] for r in valid), dtype=_np.float32).reshape(len(valid), dim)
-            q_np = _np.asarray(q_arr, dtype=_np.float32)
-            norms = _np.linalg.norm(matrix, axis=1) * _np.linalg.norm(q_np)
-            dots = matrix @ q_np
-            usable = (norms > 0) & _np.isfinite(norms) & _np.isfinite(dots)
-            scores = _np.divide(dots, norms, out=_np.zeros_like(dots), where=usable)
-            scored = [(r["entity_id"], float(s)) for r, s, ok in zip(valid, scores.tolist(), usable.tolist()) if ok and s > 0.0]
-        else:
-            scored = []
-            for r in valid:
-                vec = array("f")
-                vec.frombytes(r["vector"])
-                if any(vec) and all(map(math.isfinite, vec)):
-                    score = _cosine(q_arr, vec)
-                    if score > 0.0:
-                        scored.append((r["entity_id"], score))
-        scored.sort(key=lambda item: (-item[1], item[0]))
-        return [eid for eid, _ in scored[:pool]]
+        from harness.qa.vector_index import vector_index_for
+        allowed={r[0] for r in connection.execute('SELECT id FROM memory_entities WHERE team_id=? AND project_id=? AND visibility=?',
+            (team_id,project_id,visibility))}
+        return vector_index_for(self.store).search(connection,embedder.name,project_id,list(q_arr),allowed,pool,
+            kind='entities',visibility=visibility,positive_only=True)
 
     def search_entities(
         self,
@@ -499,6 +474,8 @@ class CanonicalCatalog:
         limit: int = 12,
         snapshot_at: float | None = None,
         role_ceiling: dict[str, str] | None = None,
+        snapshot_revision: int | None = None,
+        source_scope=None,
     ) -> list[dict]:
         """Partition-isolated Top-K canonical entity recall (exact/alias + FTS + optional vector RRF)."""
         if visibility not in ("project", "owners"):
@@ -574,35 +551,27 @@ class CanonicalCatalog:
             for rank, eid in enumerate(ordered_ids, start=1):
                 scores[eid] = 1.0 / (60.0 + rank)
 
+        from .batch import VisibleEdges, joined_edges
+        entity_rows=connection.execute('SELECT * FROM memory_entities WHERE id IN (SELECT value FROM json_each(?)) AND team_id=? AND project_id=? AND visibility=?',
+            (json.dumps(ordered_ids),team_id,project_id,visibility)).fetchall()
+        entities={r['id']:r for r in entity_rows}
+        temporal=("e.expired_at IS NULL AND e.authority_status IN ('approved','proposed')" if snapshot_revision is None
+            else "(e.expired_revision IS NULL OR e.expired_revision>?) AND e.created_revision<=? AND e.authority_status IN ('approved','superseded','proposed')")
+        temporal_args=[] if snapshot_revision is None else [snapshot_revision,snapshot_revision]
+        edges=joined_edges(connection,f"e.team_id=? AND e.project_id=? AND e.visibility=? AND {temporal} AND e.valid_at<=? AND (e.valid_until IS NULL OR e.valid_until>?) AND (e.subject_entity_id IN (SELECT value FROM json_each(?)) OR e.object_entity_id IN (SELECT value FROM json_each(?))) ORDER BY CASE WHEN e.authority_status='approved' THEN 0 ELSE 1 END,e.valid_at DESC,e.created_at DESC,e.id DESC",
+            [team_id,project_id,visibility,*temporal_args,snap_at,snap_at,json.dumps(ordered_ids),json.dumps(ordered_ids)])
+        access=VisibleEdges(connection,actor['id'],snapshot_revision=snapshot_revision,source_scope=source_scope)
+        access.prime(edges)
+        by_entity=defaultdict(list)
+        for edge in edges:
+            if access.visible(edge) is not None:
+                by_entity[edge['subject_entity_id']].append(edge)
+                if edge['object_entity_id']!=edge['subject_entity_id']:by_entity[edge['object_entity_id']].append(edge)
         results: list[dict] = []
         for eid in ordered_ids:
-            erow = connection.execute(
-                """
-                SELECT * FROM memory_entities
-                WHERE id = ? AND team_id = ? AND project_id = ? AND visibility = ?
-                """,
-                (eid, team_id, project_id, visibility),
-            ).fetchone()
-            if erow is None:
-                continue
-            live_edges = [
-                edge
-                for edge in connection.execute(
-                    """
-                    SELECT * FROM memory_edges
-                    WHERE team_id = ? AND project_id = ? AND visibility = ?
-                      AND expired_at IS NULL
-                      AND authority_status IN ('approved', 'proposed')
-                      AND valid_at <= ?
-                      AND (valid_until IS NULL OR valid_until > ?)
-                      AND (subject_entity_id = ? OR object_entity_id = ?)
-                    ORDER BY CASE WHEN authority_status = 'approved' THEN 0 ELSE 1 END,
-                             valid_at DESC, created_at DESC, id DESC
-                    """,
-                    (team_id, project_id, visibility, snap_at, snap_at, eid, eid),
-                ).fetchall()
-                if self.service._edge_sources_visible(connection, actor["id"], edge) is not None
-            ]
+            erow=entities.get(eid)
+            if erow is None:continue
+            live_edges=by_entity[eid]
             if not live_edges:
                 continue
             subj_edges = [edge for edge in live_edges if edge["subject_entity_id"] == eid]
@@ -677,27 +646,21 @@ class CanonicalCatalog:
                    ) AS subject
             FROM knowledge_publications AS p
             JOIN sources AS s ON s.id = p.source_id
-            WHERE p.project_id = ? AND s.visibility = ? AND s.status = 'ready' AND {active_sql}
+            WHERE p.project_id = ? AND s.visibility = ? AND s.status = 'ready' AND {active_sql} AND {PROJECTION_ACCESS}
             ORDER BY p.revision DESC
             """,
-            (project_id, visibility, *active_args),
+            (project_id, visibility, *active_args, actor["id"]),
         ).fetchall()
 
         q_key = normalize_key(query_text)
         q_terms = set(self.service._terms(query_text)) if (query_text or "").strip() else set()
         candidates: list[dict] = []
         for row in rows:
-            try:
-                src = self.store._source(connection, actor, row["source_id"])
-            except StoreError:
-                continue
-            if src["status"] != "ready" or src["visibility"] != visibility or src["digest"] != row["digest"]:
-                continue
-            statement = self.store.blobs.path(src["digest"]).read_text(encoding="utf-8").strip()
             subject = (row["subject"] or row["rule_key"]).strip()
+            from .resources import resources_for
+            statement,doc_terms=resources_for(self.store).document(self.store,self.service,row['source_id'],row['digest'],subject)
             if q_terms or q_key:
                 subj_key = normalize_key(subject)
-                doc_terms = set(self.service._terms(f"{subject} {statement}"))
                 overlap = len(q_terms & doc_terms) / len(q_terms) if q_terms else 0.0
                 exact_boost = 1.0 if q_key and (q_key == subj_key or q_key in subj_key or subj_key in q_key) else 0.0
                 score = exact_boost + overlap
@@ -717,75 +680,38 @@ class CanonicalCatalog:
         candidates.sort(key=lambda item: (-item["score"], -item["revision"], item["rule_key"]))
         return candidates[:limit]
 
-    def _active_replacement_edge(self, connection, actor_id: str, old_edge, *, snap_revision: int, snap_at: float) -> dict | None:
-        """Follow supersedes chain (or active slot match) to locate the newest visible authoritative edge."""
-        current_id = old_edge["id"]
-        visited = {current_id}
-        latest_row = None
+    def _active_replacement_edge(self,connection,actor_id,old_edge,*,snap_revision,snap_at,edge_rows=None,access=None):
+        from .batch import VisibleEdges, joined_edges
+        if edge_rows is None:
+            edge_rows=joined_edges(connection,'e.project_id=? AND e.visibility=? AND e.subject_entity_id=?',
+                (old_edge['project_id'],old_edge['visibility'],old_edge['subject_entity_id']))
+        if access is None:
+            access=VisibleEdges(connection,actor_id,snapshot_revision=snap_revision);access.prime(edge_rows)
+        rows=[e for e in edge_rows if e['team_id']==old_edge['team_id'] and e['project_id']==old_edge['project_id']
+            and e['visibility']==old_edge['visibility'] and e['created_revision']<=snap_revision and e['valid_at']<=snap_at]
+        rows.sort(key=lambda e:(-e['valid_at'],-e['created_revision']))
+        def live(e):
+            return ((e['expired_revision'] is None or e['expired_revision']>snap_revision)
+                and (e['invalid_at'] is None or snap_at<e['invalid_at'])
+                and (e['valid_until'] is None or snap_at<e['valid_until']))
+        current=old_edge['id'];seen={current};latest=None
         for _ in range(16):
-            nxt = connection.execute(
-                """
-                SELECT e.*, subj.name AS subject_name
-                FROM memory_edges AS e
-                JOIN memory_entities AS subj ON subj.id = e.subject_entity_id
-                WHERE e.supersedes_edge_id = ? AND e.project_id = ? AND e.visibility = ?
-                  AND e.authority_status IN ('approved', 'superseded')
-                  AND e.created_revision <= ? AND e.valid_at <= ?
-                ORDER BY e.valid_at DESC, e.created_revision DESC LIMIT 1
-                """,
-                (current_id, old_edge["project_id"], old_edge["visibility"], snap_revision, snap_at),
-            ).fetchone()
-            if nxt is None or nxt["id"] in visited:
-                break
-            visited.add(nxt["id"])
-            current_id = nxt["id"]
-            if (
-                (nxt["expired_revision"] is None or nxt["expired_revision"] > snap_revision)
-                and (nxt["invalid_at"] is None or snap_at < nxt["invalid_at"])
-                and (nxt["valid_until"] is None or snap_at < nxt["valid_until"])
-            ):
-                latest_row = nxt
-        if latest_row is None:
-            latest_row = connection.execute(
-                """
-                SELECT e.*, subj.name AS subject_name
-                FROM memory_edges AS e
-                JOIN memory_entities AS subj ON subj.id = e.subject_entity_id
-                WHERE e.team_id = ? AND e.project_id = ? AND e.visibility = ?
-                  AND e.subject_entity_id = ? AND e.predicate_kind = ?
-                  AND (e.relation = ? OR (? IS NOT NULL AND e.rule_key = ?))
-                  AND e.id != ? AND e.authority_status = 'approved'
-                  AND e.created_revision <= ? AND e.valid_at <= ?
-                  AND (e.expired_revision IS NULL OR e.expired_revision > ?)
-                  AND (e.invalid_at IS NULL OR e.invalid_at > ?)
-                  AND (e.valid_until IS NULL OR e.valid_until > ?)
-                ORDER BY e.valid_at DESC, e.created_revision DESC LIMIT 1
-                """,
-                (
-                    old_edge["team_id"], old_edge["project_id"], old_edge["visibility"],
-                    old_edge["subject_entity_id"], old_edge["predicate_kind"],
-                    old_edge["relation"], old_edge["rule_key"], old_edge["rule_key"],
-                    old_edge["id"], snap_revision, snap_at, snap_revision, snap_at, snap_at,
-                ),
-            ).fetchone()
-        if latest_row is None:
-            return None
-        sources = self.service._edge_sources_visible(connection, actor_id, latest_row, snapshot_revision=snap_revision)
-        if not sources:
-            return None
-        chunk_ids = []
-        for s in sources:
-            chunk_ids.extend(json.loads(s.get("chunk_ids_json") or "[]"))
-        return {
-            "id": latest_row["id"],
-            "subject": latest_row["subject_name"],
-            "relation": latest_row["relation"],
-            "fact": latest_row["fact_text"],
-            "value": latest_row["value_text"],
-            "condition": latest_row["condition_text"],
-            "source_ids": [s["source_id"] for s in sources],
-            "chunk_ids": list(dict.fromkeys(chunk_ids)),
-        }
+            nxt=next((e for e in rows if e['supersedes_edge_id']==current and e['authority_status'] in ('approved','superseded')),None)
+            if nxt is None or nxt['id'] in seen:break
+            seen.add(nxt['id']);current=nxt['id']
+            if live(nxt):latest=nxt
+        if latest is None:
+            latest=next((e for e in rows if e['id']!=old_edge['id'] and e['subject_entity_id']==old_edge['subject_entity_id']
+                and e['predicate_kind']==old_edge['predicate_kind'] and (e['relation']==old_edge['relation']
+                or (old_edge['rule_key'] is not None and e['rule_key']==old_edge['rule_key']))
+                and e['authority_status']=='approved' and live(e)),None)
+        if latest is None:return None
+        sources=access.visible(latest)
+        if not sources:return None
+        chunks=list(dict.fromkeys(cid for ref in sources for cid in json.loads(ref.get('chunk_ids_json') or '[]')))
+        return {'id':latest['id'],'subject':latest['subject_name'],'relation':latest['relation'],
+            'fact':latest['fact_text'],'value':latest['value_text'],'condition':latest['condition_text'],
+            'source_ids':[r['source_id'] for r in sources],'chunk_ids':chunks}
 
     def find_edges_by_chunks(
         self,
@@ -796,6 +722,7 @@ class CanonicalCatalog:
         project_ids: list[str],
         snapshot: tuple[int, float] | None = None,
         role_ceiling: dict[str, str] | None = None,
+        source_scope=None,
     ) -> dict[str, list[dict]]:
         """Reverse mutual-index lookup: qa_chunk_id -> authorized semantic edges & governance states."""
         unique_chunks = [cid for cid in dict.fromkeys(chunk_ids) if isinstance(cid, str) and ":" in cid]
@@ -826,6 +753,14 @@ class CanonicalCatalog:
             (*source_ids, snap_revision, snap_at),
         ).fetchall()
 
+        from .batch import VisibleEdges, joined_edges
+        subject_ids=list(dict.fromkeys(r['subject_entity_id'] for r in rows))
+        trigger_ids=list(dict.fromkeys(r['stale_by_edge_id'] for r in rows if r['stale_by_edge_id']))
+        related=joined_edges(connection,'(e.subject_entity_id IN (SELECT value FROM json_each(?)) OR e.id IN (SELECT value FROM json_each(?))) AND e.created_revision<=?',
+            (json.dumps(subject_ids),json.dumps(trigger_ids),snap_revision)) if rows else []
+        access=VisibleEdges(connection,actor['id'],snapshot_revision=snap_revision,source_scope=source_scope)
+        access.prime([*rows,*related])
+        related_by_id={r['id']:r for r in related}
         by_chunk: dict[str, list[dict]] = defaultdict(list)
         seen_pair: set[tuple[str, str]] = set()
         for row in rows:
@@ -838,7 +773,7 @@ class CanonicalCatalog:
             bound_chunks = [cid for cid in json.loads(row["chunk_ids_json"] or "[]") if cid in chunk_set]
             if not bound_chunks:
                 continue
-            sources = self.service._edge_sources_visible(connection, actor["id"], row, snapshot_revision=snap_revision)
+            sources = access.visible(row)
             if sources is None:
                 continue
             is_superseded = (
@@ -851,15 +786,8 @@ class CanonicalCatalog:
             stale_by = None
             if row["dependency_state"] == "stale_recheck":
                 if row["stale_by_edge_id"]:
-                    trig = connection.execute(
-                        """
-                        SELECT e.*, subj.name AS subject_name
-                        FROM memory_edges AS e
-                        JOIN memory_entities AS subj ON subj.id = e.subject_entity_id
-                        WHERE e.id = ? AND e.project_id = ? AND e.visibility = ?
-                        """,
-                        (row["stale_by_edge_id"], row["project_id"], row["visibility"]),
-                    ).fetchone()
+                    trig=related_by_id.get(row['stale_by_edge_id'])
+                    if trig is not None and (trig['project_id']!=row['project_id'] or trig['visibility']!=row['visibility']):trig=None
                     if (
                         trig is not None
                         and trig["created_revision"] <= snap_revision
@@ -868,9 +796,7 @@ class CanonicalCatalog:
                         and (trig["invalid_at"] is None or snap_at < trig["invalid_at"])
                         and (trig["valid_until"] is None or snap_at < trig["valid_until"])
                     ):
-                        trig_sources = self.service._edge_sources_visible(
-                            connection, actor["id"], trig, snapshot_revision=snap_revision
-                        )
+                        trig_sources = access.visible(trig)
                         if trig_sources:
                             is_stale = True
                             trig_chunks: list[str] = []
@@ -899,12 +825,13 @@ class CanonicalCatalog:
             else:
                 effective_status = "active"
             replacement = (
-                self._active_replacement_edge(connection, actor["id"], row, snap_revision=snap_revision, snap_at=snap_at)
+                self._active_replacement_edge(connection, actor["id"], row, snap_revision=snap_revision, snap_at=snap_at,edge_rows=related,access=access)
                 if effective_status == "superseded"
                 else None
             )
             payload = {
                 "edge_id": row["id"],
+                "source_ids": [ref['source_id'] for ref in sources],
                 "project_id": row["project_id"],
                 "visibility": row["visibility"],
                 "subject_entity_id": row["subject_entity_id"],

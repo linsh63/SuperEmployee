@@ -125,6 +125,8 @@ class ExtractedAssertion(BaseModel):
         self.subject_description = (self.subject_description or "").strip()
         self.valid_until = (self.valid_until or "").strip() or None
         if self.object is None or not self.object.strip():
+            if self.reuse_object_entity_id:
+                raise ValueError('object is required when reuse_object_entity_id is supplied')
             self.object = None
             self.reuse_object_entity_id = None
             self.object_type = "other"

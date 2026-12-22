@@ -1055,6 +1055,11 @@ class K12OfflineScaleTests(unittest.TestCase):
             self.assertNotIn('9237',json.dumps(ents,ensure_ascii=False))
         self.assertLess(max(durations),5.)
         revised='蓝桥留存统一调整为14天。';source=self._add_source('留存修订.md',revised)
+        # This is the FTS/alias scale gate. The orthogonal fixture intentionally
+        # gives this unrelated vocabulary identical dense vectors, so UUID ties
+        # would randomly crowd out the target in both legacy and cached ranking.
+        # Dense parity and true disjoint-vector recall have separate test gates.
+        self.extractor.embedder=None
         self.model.extract_handler=lambda p: ({'assertions':[{'subject':'蓝桥留存','reuse_entity_id':eid,'relation':'retention','value':'14天','quote':revised}], 'role_memories':[]},{})
         self.extractor.enqueue_manual(self.owner,self.project_id,source);self.extractor.process_next()
         with self.store.database.connect() as conn:

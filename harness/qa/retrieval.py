@@ -185,10 +185,12 @@ def cosine(left, right):
 
 
 class SQLiteRetriever:
-    def __init__(self, store, embedder, *, reranker=None):
+    def __init__(self, store, embedder, *, reranker=None, vector_index=None):
         self.store = store
         self.embedder = embedder
         self.reranker = configured_reranker(embedder) if reranker is None else reranker
+        from .vector_index import vector_index_for
+        self.vector_index=vector_index if vector_index is not None else vector_index_for(store)
         self._tokenizer = None
         self._tokenizer_lock = Lock()
 
@@ -273,14 +275,26 @@ class SQLiteRetriever:
         matching = " OR ".join('"' + word.replace('"', '""') + '"' for word in sorted(query_terms | identifiers))
         if not matching:
             return [], {}
-        rows = connection.execute(f"""
-            SELECT c.id, qa_fts.tokens, i.embedding_model, i.dense_ready FROM qa_fts
-            JOIN qa_chunks AS c ON c.id = qa_fts.chunk_id
-            JOIN sources AS s ON s.id = c.source_id
-            LEFT JOIN qa_index AS i ON i.source_id = s.id
-            WHERE qa_fts MATCH ? AND s.status = 'ready' AND {scope}
-            ORDER BY bm25(qa_fts), c.id LIMIT ?
-        """, (matching, *args, pool)).fetchall()
+        # Exact BM25 prefix, then live ACL. Growing the prefix (rather than
+        # silently dropping unauthorized hits) preserves legacy top-K semantics
+        # without executing the projection predicate for every corpus match.
+        capacity=max(64,pool*2)
+        cache=getattr(connection,'lexical_prefixes',None)
+        stamp=(connection.execute('PRAGMA data_version').fetchone()[0],connection.total_changes) if cache is not None else None
+        while True:
+            raw=cache.lookup(stamp,(matching,capacity)) if cache is not None else None
+            if raw is None:
+                raw=connection.execute('''SELECT chunk_id AS id,tokens FROM qa_fts WHERE qa_fts MATCH ?
+                    ORDER BY bm25(qa_fts),chunk_id LIMIT ?''',(matching,capacity)).fetchall()
+                if cache is not None:cache.save((matching,capacity),raw)
+            allowed=connection.execute(f'''SELECT c.id,i.embedding_model,i.dense_ready FROM qa_chunks c
+                CROSS JOIN sources s ON s.id=c.source_id LEFT JOIN qa_index i ON i.source_id=s.id
+                WHERE c.id IN (SELECT value FROM json_each(?)) AND s.status='ready' AND {scope}''',
+                (json.dumps([r['id'] for r in raw]),*args)).fetchall() if raw else []
+            by_id={r['id']:dict(r) for r in allowed}
+            rows=[{**by_id[r['id']],'tokens':r['tokens']} for r in raw if r['id'] in by_id][:pool]
+            if len(rows)>=pool or len(raw)<capacity:break
+            capacity*=4
         features = {}
         for row in rows:
             tokens = set(row["tokens"].split())
@@ -291,32 +305,27 @@ class SQLiteRetriever:
         rows.sort(key=lambda row: tuple(-value for value in features[row["id"]]))
         return rows, features
 
-    def _dense(self, connection, scope, args, query_vector, pool):
-        rows = connection.execute(f"""
-            SELECT c.id, c.vector FROM qa_chunks AS c
-            JOIN sources AS s ON s.id = c.source_id
-            JOIN qa_index AS i ON i.source_id = c.source_id
-            WHERE s.status = 'ready' AND {scope} AND c.vector IS NOT NULL
-              AND i.embedding_model = ?
-        """, (*args, self.embedder.name)).fetchall()
-        dimensions = len(query_vector)
-        valid = [row for row in rows if len(row["vector"]) == dimensions * 4]
-        if _np is not None and valid:
-            matrix = _np.frombuffer(b"".join(row["vector"] for row in valid), dtype=_np.float32)
-            matrix = matrix.reshape(len(valid), dimensions)
-            query = _np.asarray(query_vector, dtype=_np.float32)
-            norms = _np.linalg.norm(matrix, axis=1) * _np.linalg.norm(query)
-            dots = matrix @ query
-            usable = (norms > 0) & _np.isfinite(norms) & _np.isfinite(dots)
-            scores = _np.divide(dots, norms, out=_np.zeros_like(dots), where=usable)
-            ranked = [(row["id"], score) for row, score, ok in zip(valid, scores.tolist(), usable.tolist()) if ok]
-        else:
-            ranked = []
-            for row in valid:
-                vector = array("f")
-                vector.frombytes(row["vector"])
-                if any(vector) and all(map(math.isfinite, vector)):
-                    ranked.append((row["id"], cosine(query_vector, vector)))
+    def _dense(self, connection, scope, args, query_vector, pool, *, project_ids=None):
+        if project_ids is not None:
+            capacity=max(64,pool*2)
+            while True:
+                raw=self.vector_index.candidates(connection,self.embedder.name,project_ids,query_vector,capacity)
+                allowed={r[0] for r in connection.execute(f'''SELECT c.id FROM qa_chunks c CROSS JOIN sources s ON s.id=c.source_id
+                    CROSS JOIN qa_index i ON i.source_id=s.id WHERE c.id IN (SELECT value FROM json_each(?))
+                    AND s.status='ready' AND i.embedding_model=? AND {scope}''',
+                    (json.dumps(list(dict.fromkeys(item[0] for item in raw))),self.embedder.name,*args))} if raw else set()
+                ids=[key for key,_,_ in raw if key in allowed]
+                if len(ids)>=pool or len(raw)<capacity:return ids[:pool]
+                capacity*=4
+        # The expensive authorization predicate runs once per source, not once
+        # per chunk. It is always re-evaluated in the caller's read snapshot.
+        rows=connection.execute(f'''SELECT s.id,s.project_id FROM sources s JOIN qa_index i ON i.source_id=s.id
+            WHERE s.status='ready' AND i.embedding_model=? AND {scope}''',(self.embedder.name,*args)).fetchall()
+        partitions=defaultdict(set)
+        for row in rows:partitions[row['project_id']].add(row['id'])
+        ranked=[]
+        for project,allowed in partitions.items():
+            ranked.extend(self.vector_index.scores(connection,self.embedder.name,project,query_vector,allowed,pool))
         ranked.sort(key=lambda item: (-item[1], item[0]))
         return [item for item, _ in ranked[:pool]]
 
@@ -492,7 +501,9 @@ class SQLiteRetriever:
             dense = []
             if query_vector:
                 with measure("vector"):
-                    dense = self._dense(connection, scope, args, query_vector, pool)
+                    # A narrow working set is cheaper to authorize directly.
+                    partitions=None if source_ids is not None else list(dict.fromkeys([*projects,*([SHARED_PROJECT] if SHARED_PROJECT in roles else [])]))
+                    dense = self._dense(connection, scope, args, query_vector, pool,project_ids=partitions)
                 if not dense and any(row["embedding_model"] == self.embedder.name and row["dense_ready"] == 0
                                      for row in lexical_rows):
                     degraded_reason = "embedding_index_incomplete"
@@ -503,6 +514,7 @@ class SQLiteRetriever:
             graph_reasons: dict[str, dict] = {}
             edge_map: dict[str, list[dict]] = {}
             replacement_ids: list[str] = []
+            governance_refs={}
             gov_active = (not probe) and (channel in {"knowledge", "all"})
             if gov_active:
                 from .governance_rag import (
@@ -559,6 +571,16 @@ class SQLiteRetriever:
                     candidates = unique_evidence(
                         connection, actor, [*candidates, *(item for item in extra_ev if item["id"] not in known_cids)]
                     )
+                proof_ids=set()
+                for edges in edge_map.values():
+                    for edge in edges:
+                        proof_ids.update(edge.get('source_ids') or ())
+                        for field in ('replacement','stale_by'):
+                            proof_ids.update((edge.get(field) or {}).get('source_ids') or ())
+                for reason in graph_reasons.values():proof_ids.update(reason.get('_source_ids') or ())
+                if proof_ids:
+                    governance_refs={r['id']:{'source_id':r['id'],'source_digest':r['digest']} for r in connection.execute(
+                        'SELECT id,digest FROM sources WHERE id IN (SELECT value FROM json_each(?))',(json.dumps(sorted(proof_ids)),))}
 
         if probe:
             return candidates, {
@@ -612,6 +634,7 @@ class SQLiteRetriever:
             "expired_chunk_ids": gov_trace["expired_chunk_ids"],
             "stale_chunk_ids": gov_trace["stale_chunk_ids"],
             **({"memory_sources": gov_memory_sources} if gov_memory_sources else {}),
+            **({'governance_refs':[governance_refs[sid] for sid in gov_memory_sources if sid in governance_refs]} if gov_memory_sources else {}),
             "pre_rerank_top_ids": shortlist_ids[:top_count],
             "post_rerank_top_ids": [item["id"] for item in candidates[:top_count]],
             "rerank_error": rerank_error,
@@ -718,7 +741,8 @@ class SQLiteRetriever:
             requirements = [scopes[project] for project in item.get("applicable_project_ids", []) if project in scopes]
             for required_scope, required_args in requirements or [combined]:
                 if not connection.execute(f"""
-                    SELECT 1 FROM sources AS s WHERE s.id = ? AND s.status = 'ready' AND {required_scope}
-                """, (source_id, *required_args)).fetchone():
+                    SELECT 1 FROM sources AS s WHERE s.id = ? AND s.status = 'ready'
+                    AND (? IS NULL OR s.digest=?) AND {required_scope}
+                """, (source_id,item.get('source_digest'),item.get('source_digest'), *required_args)).fetchone():
                     return False
         return True
