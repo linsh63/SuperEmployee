@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 
 from .common import atomic_json, digest, freeze
-from .conflict_runner import dry_run, make_plan, run_predictions, score_predictions
+from .conflict_runner import ARMS, dry_run, make_plan, run_predictions, score_predictions
 from .datasets import SOURCES, fetch, verify
 
 
@@ -62,6 +62,8 @@ def parser():
         cmd.add_argument('--max-calls', type=int, help='Maximum logical model calls in this invocation; SDK may make up to three HTTP attempts')
         cmd.add_argument('--timeout', type=int, default=90)
         if name == 'run':
+            cmd.add_argument('--arm', choices=ARMS, default='hybrid',
+                             help='Retrieval/governance arm: hybrid (frozen K0 baseline) or k2_governance (K2-3 semantic governance ablation)')
             cmd.add_argument('--require-cuda', action='store_true', help='Warm up local GPU providers and forbid runtime CPU fallback')
             cmd.add_argument('--cache', type=Path, default=Path('/media/data2/linsih/compose_ref/rag/m2-runtime/models'))
             cmd.add_argument('--batch-size', type=int, default=32)
@@ -100,7 +102,7 @@ def main(argv=None):
         atomic_json(args.output / 'schema-inspection.json', inspection)
         if args.dry_run:
             # This branch is before ANY providers/model constructors, including the Judge.
-            report = dry_run(selected, plan, args.output, chunk_chars=args.chunk_chars)
+            report = dry_run(selected, plan, args.output, chunk_chars=args.chunk_chars, arm=getattr(args, 'arm', 'hybrid'))
         elif args.command == 'run':
             from harness.backend import create_app  # noqa: F401
             from harness.qa.providers import LocalEnglishBGE, LocalReranker
@@ -121,7 +123,7 @@ def main(argv=None):
                     resume=args.resume, retry_failed=args.retry_failed, top_k=args.top_k,
                     candidate_limit=args.candidate_limit, max_chars=args.max_context_chars, chunk_chars=args.chunk_chars,
                     batch_size=args.batch_size, prompt=reader_prompt(folder) if args.benchmark == 'memoryagentbench-cr' else READER_PROMPT,
-                    max_tokens=args.max_output_tokens, max_calls=args.max_calls)
+                    max_tokens=args.max_output_tokens, max_calls=args.max_calls, arm=args.arm)
             finally:
                 model.close()
         elif args.benchmark == 'memoryagentbench-cr':

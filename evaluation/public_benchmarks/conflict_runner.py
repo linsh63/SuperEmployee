@@ -23,6 +23,7 @@ from .stale import DIMENSIONS, READER_PROMPT, judge_payload, parse_judgment
 
 
 PROTOCOL = 'conflict-hybrid-v1'
+ARMS = ('hybrid', 'k2_governance')
 FALLBACK_CR_PROMPT = ('Answer only from the supplied numbered facts. A larger serial number denotes a newer '
                       'fact and takes precedence when facts conflict. Give a concise answer, not real-world '
                       'prior knowledge. Return JSON {"answer":"..."}.')
@@ -130,6 +131,45 @@ def _usage(rows):
             'reasoning_note': 'reasoning is reported separately where supplied; not added twice to total'}
 
 
+def _expand_attempts(rows):
+    expanded = []
+    for row in rows:
+        expanded.append(row)
+        for sub in row.get('governance_attempts') or ():
+            if isinstance(sub, dict):
+                expanded.append(sub)
+    return expanded
+
+
+def _detect_arm(output, explicit=None):
+    if explicit is not None:
+        return explicit
+    run_file = Path(output) / 'predictions' / 'run.json'
+    if run_file.exists():
+        try:
+            return json.loads(run_file.read_text()).get('arm', 'hybrid')
+        except (OSError, ValueError):
+            pass
+    return 'hybrid'
+
+
+def _governance_summary(preds, all_pred_attempts):
+    gov_attempts = [sub for a in all_pred_attempts for sub in (a.get('governance_attempts') or ()) if isinstance(sub, dict)]
+    latest_gov = [p.get('governance') for p in preds.values() if isinstance(p.get('governance'), dict)]
+    return {
+        'consolidation_calls': sum(bool(a.get('llm_called', True)) for a in gov_attempts),
+        'consolidation_failed_calls': sum(a.get('status') == 'failed' for a in gov_attempts),
+        'consolidation_usage': _usage(gov_attempts),
+        'consolidation_seconds': sum(a.get('seconds', 0) for a in gov_attempts),
+        'questions_with_governance': len(latest_gov),
+        'degraded_to_hybrid': sum(bool(g.get('degraded_to_hybrid')) for g in latest_gov),
+        'hop2_triggered': sum(bool(g.get('hop2_triggered')) for g in latest_gov),
+        'total_active_edges': sum(int(g.get('active_edges', 0)) for g in latest_gov),
+        'total_superseded_edges': sum(int(g.get('superseded_edges', 0)) for g in latest_gov),
+        'total_redirected_bridges': sum(len(g.get('redirected_bridges') or ()) for g in latest_gov),
+    }
+
+
 def _bucket(rows):
     n = len(rows)
     correct = sum(r['correct'] is True for r in rows)
@@ -142,11 +182,12 @@ def _bucket(rows):
             'index_seconds_amortized': sum(r['index_share'] for r in rows),
             'judge_seconds_amortized': sum(r['judge_seconds_share'] for r in rows),
             'judge_known_total_tokens_amortized': sum(r['judge_tokens_share'] for r in rows),
-            'usage': _usage(p for r in rows for p in r['prediction_attempts'])}
+            'usage': _usage(_expand_attempts(p for r in rows for p in r['prediction_attempts']))}
 
 
-def summarize(scenes, plan, output, *, stage='run', dry=False):
+def summarize(scenes, plan, output, *, stage='run', dry=False, arm=None):
     output = Path(output)
+    resolved_arm = _detect_arm(output, arm)
     preds = _predictions(output, plan) if not dry else {}
     judges = _judgments(output, scenes) if not dry else {}
     context_keys = {scene.key: digest(scene.context) for scene in scenes}
@@ -186,21 +227,27 @@ def summarize(scenes, plan, output, *, stage='run', dry=False):
                 groups[key][value].append(row)
             if q.dimension:
                 groups['type_dimension'][scene.groups['type'] + '/' + q.dimension].append(row)
-    report = {'benchmark': plan['benchmark'], 'protocol': PROTOCOL, 'stage': stage,
+    report = {'benchmark': plan['benchmark'], 'protocol': PROTOCOL, 'arm': resolved_arm, 'stage': stage,
               'status': 'dry_run' if dry else 'completed' if all(r['completed'] and (stage != 'score' or plan['benchmark'] != 'stale' or r['judged']) for r in rows) else 'incomplete',
               **_bucket(rows), 'context_count': len(scenes),
               **{'by_' + group: {key: _bucket(value) for key, value in sorted(buckets.items())} for group, buckets in groups.items()},
               'external_references': MAB_REFERENCE if plan['benchmark'] == 'memoryagentbench-cr' else STALE_REFERENCE,
               'comparison_note': 'Published external scores, not a matched baseline or a local reproduced result. Compare 262K CR only to its matching tier; subsets are diagnostic.',
               'plan_sha256': digest(plan)}
-    # Costs include every preserved attempt, including failures with unknown usage.
-    attempts = list(preds.values()) + list(judges.values())
-    for folder in ('predictions', 'judgments'):
-        for path in (output / folder / 'attempts').glob('*/*.json'):
-            attempts.append(json.loads(path.read_text()))
-    report['all_attempt_usage'] = _usage(attempts)
-    report['all_attempt_seconds'] = sum(r.get('seconds', 0) for r in attempts)
-    report['llm_calls_recorded'] = sum(r.get('llm_called', True) for r in attempts)
+    # Costs include every preserved attempt, including consolidation calls and failures with unknown usage.
+    pred_attempts = list(preds.values()) + [
+        json.loads(path.read_text()) for path in (output / 'predictions' / 'attempts').glob('*/*.json')
+    ]
+    judge_attempts_all = list(judges.values()) + [
+        json.loads(path.read_text()) for path in (output / 'judgments' / 'attempts').glob('*/*.json')
+    ]
+    top_attempts = pred_attempts + judge_attempts_all
+    all_llm_attempts = _expand_attempts(pred_attempts) + judge_attempts_all
+    report['all_attempt_usage'] = _usage(all_llm_attempts)
+    report['all_attempt_seconds'] = sum(r.get('seconds', 0) for r in top_attempts)
+    report['llm_calls_recorded'] = sum(bool(r.get('llm_called', True)) for r in all_llm_attempts)
+    if resolved_arm == 'k2_governance':
+        report['governance_summary'] = _governance_summary(preds, pred_attempts)
     stats = [json.loads(p.read_text()) for p in (output / 'indexes').glob('*/index.json')]
     index_attempts = [json.loads(p.read_text()) for p in (output / 'indexes').glob('*/builds/*.json')]
     report['indexing'] = {'contexts_built': len(stats), 'chunks': sum(r['chunks'] for r in stats),
@@ -231,8 +278,10 @@ def _write_report(output, report):
         for name, r in report.get('by_' + field, {}).items():
             acc = 'unscored' if r['accuracy'] is None else f"{100*r['accuracy']:.2f}%"
             lines.append(f"| {field}/{name} | {r['planned']} | {r['correct']} | {r['failed']} | {r['missing']} | {r['judge_errors']} | {acc} |")
-    lines += ['', '## Costs', '', '```json', json.dumps({k: report[k] for k in ('all_attempt_usage', 'all_attempt_seconds', 'indexing')}, indent=2), '```', '',
-              '## Published external reference (not local results)', '', report['comparison_note'], '',
+    lines += ['', '## Costs', '', '```json', json.dumps({k: report[k] for k in ('all_attempt_usage', 'all_attempt_seconds', 'indexing')}, indent=2), '```', '']
+    if report.get('governance_summary'):
+        lines += ['## K2 Governance Summary', '', '```json', json.dumps(report['governance_summary'], indent=2), '```', '']
+    lines += ['## Published external reference (not local results)', '', report['comparison_note'], '',
               report['external_references']['scope'], '',
               f"Source: {report['external_references']['paper']} · Table(s) {', '.join(report['external_references']['tables'])}", '']
     if report['benchmark'] == 'memoryagentbench-cr':
@@ -254,7 +303,9 @@ def _write_report(output, report):
             temporary.unlink(missing_ok=True)
 
 
-def dry_run(scenes, plan, output, *, chunk_chars=1200):
+def dry_run(scenes, plan, output, *, chunk_chars=1200, arm='hybrid'):
+    if arm not in ARMS:
+        raise ValueError('Unsupported arm: ' + str(arm))
     began, checks = perf_counter(), 0
     output = Path(output)
     freeze(output / 'plan.json', plan)
@@ -270,9 +321,13 @@ def dry_run(scenes, plan, output, *, chunk_chars=1200):
                             'context_lines': len(scene.context.splitlines()), 'chunks': len(chunks),
                             'chunk_chars_min': min(len(c['text']) for c in chunks),
                             'chunk_chars_max': max(len(c['text']) for c in chunks), 'lossless': True})
-    atomic_json(output / 'dry-run.json', {'plan_sha256': digest(plan), 'chunk_chars': chunk_chars,
-                'runtime_view_checks': checks, 'contexts': chunk_stats, 'llm_calls': 0})
-    report = summarize(scenes, plan, output, dry=True)
+    dry_payload = {'plan_sha256': digest(plan), 'chunk_chars': chunk_chars,
+                   'runtime_view_checks': checks, 'contexts': chunk_stats, 'llm_calls': 0}
+    if arm != 'hybrid':
+        dry_payload['arm'] = arm
+        dry_payload['estimated_logical_calls'] = {'min': 2 * checks, 'max': 3 * checks}
+    atomic_json(output / 'dry-run.json', dry_payload)
+    report = summarize(scenes, plan, output, dry=True, arm=arm)
     report.update(runtime_view_checks=checks, chunk_count=sum(r['chunks'] for r in chunk_stats),
                   dry_run_seconds=perf_counter() - began)
     _write_report(output, report)
@@ -281,29 +336,40 @@ def dry_run(scenes, plan, output, *, chunk_chars=1200):
 
 def run_predictions(scenes, plan, output, embedder, reranker, model, *, resume=False, retry_failed=False,
                     top_k=16, candidate_limit=48, max_chars=24000, chunk_chars=1200, batch_size=32,
-                    prompt=None, max_tokens=512, max_calls=None):
+                    prompt=None, max_tokens=512, max_calls=None, arm='hybrid'):
+    if arm not in ARMS:
+        raise ValueError('Unsupported arm: ' + str(arm))
+    if arm == 'k2_governance' and max_calls is not None and max_calls < 2:
+        raise ValueError('k2_governance requires max_calls >= 2 (consolidation + Reader)')
     output = Path(output)
     _resume_guard(output / 'predictions', resume, retry_failed)
     freeze(output / 'plan.json', plan)
     prompt = prompt or (FALLBACK_CR_PROMPT if plan['benchmark'] == 'memoryagentbench-cr' else READER_PROMPT)
+    if arm == 'k2_governance':
+        from .conflict_k2_governance import GOVERNANCE_PROTOCOL, GOVERNANCE_READER_ADDENDUM, run_k2_governance_retrieval
+        prompt = prompt + GOVERNANCE_READER_ADDENDUM
     metadata = {'ids': plan['ids'], 'plan_sha256': digest(plan), 'reader': _model_key(model),
                 'embedding': _model_key(embedder), 'reranker': _model_key(reranker),
                 'top_k': top_k, 'candidate_limit': candidate_limit, 'max_chars': max_chars,
                 'chunk_chars': chunk_chars, 'batch_size': batch_size, 'prompt_sha256': digest(prompt),
                 'reader_max_tokens': max_tokens, 'reader_timeout': getattr(model, 'timeout', None),
                 'environment': environment(), 'provider_max_http_attempts_per_call': 3}
+    if arm != 'hybrid':
+        metadata['arm'] = arm
+        metadata['governance_protocol'] = GOVERNANCE_PROTOCOL
     calls = 0
     # SH/MH rows in the official CR file share four identical raw contexts. Reuse
     # across those rows too, and finish each context group before releasing its index.
     context_groups = defaultdict(list)
     for scene in scenes:
         context_groups[digest(scene.context)].append(scene)
+    min_calls_per_q = 2 if arm == 'k2_governance' else 1
     with RunStore(output / 'predictions', metadata) as run:
         for context_hash, shared in context_groups.items():
             scene = shared[0]
             todo = [q for s in shared for q in s.questions if run.load(q.key) is None
                     or (retry_failed and run.load(q.key)['status'] == 'failed')]
-            if not todo or (max_calls is not None and calls >= max_calls):
+            if not todo or (max_calls is not None and calls + min_calls_per_q > max_calls):
                 continue
             idx = None
             try:
@@ -321,13 +387,32 @@ def run_predictions(scenes, plan, output, embedder, reranker, model, *, resume=F
                     run.save(q.key, {'status': 'failed', 'error_type': type(error).__name__, 'llm_called': False, 'seconds': 0})
                 continue
             for q in todo:
-                if max_calls is not None and calls >= max_calls:
+                if max_calls is not None and calls + min_calls_per_q > max_calls:
                     break
                 began, called, usage, contexts, diagnostics = perf_counter(), False, None, [], {}
                 model_began, model_seconds = None, 0.
+                governance_attempts, governance_info = [], None
                 try:
-                    contexts, diagnostics = idx.search(q.text, top_k=top_k, candidate_limit=candidate_limit, max_chars=max_chars)
-                    view = {'context': '\n\n'.join(c['text'] for c in contexts), 'question': q.text}
+                    if arm == 'k2_governance':
+                        def _can_call(needed):
+                            return max_calls is None or calls + needed <= max_calls
+
+                        def _on_call():
+                            nonlocal calls
+                            calls += 1
+
+                        gov_out = run_k2_governance_retrieval(
+                            q.text, idx, model, top_k=top_k, candidate_limit=candidate_limit,
+                            max_chars=max_chars, can_call=_can_call, on_call=_on_call,
+                        )
+                        contexts = gov_out['contexts']
+                        diagnostics = gov_out['retrieval']
+                        governance_attempts = gov_out['governance_attempts']
+                        governance_info = gov_out['governance']
+                        view = {'context': gov_out['context_text'], 'question': q.text}
+                    else:
+                        contexts, diagnostics = idx.search(q.text, top_k=top_k, candidate_limit=candidate_limit, max_chars=max_chars)
+                        view = {'context': '\n\n'.join(c['text'] for c in contexts), 'question': q.text}
                     called, calls = True, calls + 1
                     model_began = perf_counter()
                     result, usage = model.complete_json('conflict_reader', prompt, view, max_tokens=max_tokens)
@@ -341,11 +426,15 @@ def run_predictions(scenes, plan, output, embedder, reranker, model, *, resume=F
                     usage = usage or row.get('usage')
                     if model_began is not None:
                         model_seconds = perf_counter() - model_began
+                extra = {}
+                if arm == 'k2_governance':
+                    extra['governance_attempts'] = governance_attempts
+                    extra['governance'] = governance_info
                 run.save(q.key, {**row, 'llm_called': called, 'usage': usage, 'seconds': perf_counter() - began,
                                  'reader_seconds': model_seconds,
-                                 'contexts': contexts, 'retrieval': diagnostics})
-                print(f"{plan['benchmark']} {q.key} {row['status']}; invocation calls={calls}", flush=True)
-    return summarize(scenes, plan, output)
+                                 'contexts': contexts, 'retrieval': diagnostics, **extra})
+                print(f"{plan['benchmark']}[{arm}] {q.key} {row['status']}; invocation calls={calls}", flush=True)
+    return summarize(scenes, plan, output, arm=arm)
 
 
 def score_predictions(scenes, plan, output, judge=None, *, judge_prompt=None, resume=False, retry_failed=False, max_calls=None):
