@@ -142,8 +142,15 @@ class SpaceLiveDocService(GovernanceViews):
             replacement=next((e for e in context['edges'] if e['id']==change['replacement']['id']),None)
             if not replacement or replacement['authority_status']!='approved' or replacement['dependency_state']!='clean':return False
         if any(e['authority_status']=='proposed' or e['dependency_state']=='stale_recheck' for e in context['edges']):return False
-        for project in doc['project_ids']:
-            if c.execute("SELECT 1 FROM memory_conflicts WHERE project_id=? AND status='open'",(project,)).fetchone():return False
+        closed_pairs={(change['edge_id'],change['replacement']['id']) for change in doc['superseded']}
+        # Inspect all conflicts on the current document, including hidden ones.
+        # Only the exact approved override being compiled closes its own conflict;
+        # other conflict kinds or unmatched pairs still require human review.
+        conflicts=c.execute("""SELECT conflict_kind,affected_edge_id,trigger_edge_id FROM memory_conflicts
+            WHERE affected_source_id IN (SELECT value FROM json_each(?)) AND status='open'""",
+            (canonical(doc['source_ids']),)).fetchall()
+        if any(row['conflict_kind']!='direct_override' or
+               (row['affected_edge_id'],row['trigger_edge_id']) not in closed_pairs for row in conflicts):return False
         return all(self.store._source(c,actor,r['source_id'])['visibility']=='project' for r in context['proofs'])
 
     def _request(self,c,actor,request_id,operation,target,payload):
@@ -179,7 +186,7 @@ class SpaceLiveDocService(GovernanceViews):
         except StoreError:raise StoreError(409,'governance_proof_stale') from None
         if canonical(context)!=row['context_json']:raise StoreError(409,'governance_proof_stale')
         scopes=json.loads(item['project_ids'])
-        task=self.space._queue(c,actor,item['id'],row['title'],self.space._file_name(row['title']),row['proposed_digest'],
+        task=self.space._queue(c,actor,item['id'],row['title'],item['file_name'],row['proposed_digest'],
                                scopes,request_id,action='governance_apply',previous=scopes,origin_draft_id=draft_id)
         version=item['version']+1
         c.execute("UPDATE space_revision_drafts SET status='applied',applied_by=?,applied_version=?,updated_at=? WHERE id=?",

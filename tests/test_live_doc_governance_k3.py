@@ -156,8 +156,17 @@ class LiveDocGovernanceTests(unittest.TestCase):
 
     def test_full_access_clean_applies_and_open_conflict_falls_back(self):
         self.setup_document()
+        unrelated_old=self.source('设备借用上限2天。')
+        self.mem.record_assertions(self.owner,self.project,unrelated_old,[{'subject':'设备借用','relation':'duration',
+            'value':'2天','quote':'设备借用上限2天。'}])
+        unrelated_new=self.source('设备借用上限5天。')
+        self.mem.record_assertions(self.owner,self.project,unrelated_new,[{'subject':'设备借用','relation':'duration',
+            'value':'5天','quote':'设备借用上限5天。'}])
         self.app.state.bot_settings.update(self.owner,self.team,autonomy_level='full_access')
-        with self.store.database.connect(write=True) as c:c.execute("UPDATE memory_conflicts SET status='resolved'")
+        with self.store.database.connect() as c:
+            conflicts=c.execute("SELECT * FROM memory_conflicts WHERE status='open'").fetchall()
+            self.assertTrue(any(r['affected_source_id']==self.old and r['conflict_kind']=='direct_override' for r in conflicts))
+            self.assertTrue(any(r['affected_source_id']==unrelated_old for r in conflicts))
         with patch.dict(os.environ,{'HARNESS_BOT_AUTOMATION_ENABLED':'1','HARNESS_LIVE_DOC_AUTO_ENABLED':'1'}):
             self.assertTrue(self.service.process_idle_next())
         with self.store.database.connect() as c:
@@ -166,6 +175,33 @@ class LiveDocGovernanceTests(unittest.TestCase):
         self.drain()
         self.call('POST',f'/space/items/{self.item}/rollback',body={'target_version':1,'expected_revision':2})
         self.drain()
+
+    def test_uploaded_txt_retains_file_name_when_display_title_has_no_extension(self):
+        uploaded=self.call('POST','/space/upload',body={'team_id':self.team,'file_name':'archive.txt',
+            'content':self.base,'size_bytes':len(self.base.encode('utf-8')),'tags':['通用']},expected=202)
+        self.item=uploaded['item']['id'];self.drain()
+        self.old=self.call('GET','/space/items/'+self.item)['sourceIds'][0]
+        # Existing metadata may use an independent display title; the immutable
+        # upload filename and content remain unchanged in this fixture.
+        with self.store.database.connect(write=True) as c:
+            c.execute('UPDATE space_items SET title=? WHERE id=?',('归档规范',self.item))
+            c.execute('UPDATE space_item_revisions SET title=? WHERE item_id=? AND version=1',('归档规范',self.item))
+        self.mem.record_assertions(self.owner,self.project,self.old,[{'subject':'档案保留','relation':'retention',
+            'value':'7天','quote':'档案保留7天。'}])
+        newer=self.source('档案保留14天。')
+        self.mem.record_assertions(self.owner,self.project,newer,[{'subject':'档案保留','relation':'retention',
+            'value':'14天','quote':'档案保留14天。'}])
+        draft=self.draft()
+        self.call('POST',f"/space/revision-drafts/{draft['id']}/apply",body={'expected_base_version':1})
+        self.drain()
+        with self.store.database.connect() as c:
+            item=c.execute('SELECT * FROM space_items WHERE id=?',(self.item,)).fetchone()
+            revision=c.execute('SELECT * FROM space_item_revisions WHERE item_id=? AND version=2',(self.item,)).fetchone()
+            sources=c.execute('SELECT s.name FROM sources s JOIN space_sources x ON x.source_id=s.id WHERE x.item_id=? AND x.version=2',(self.item,)).fetchall()
+            self.assertEqual(item['file_name'],'archive.txt')
+            self.assertEqual(revision['file_name'],'archive.txt')
+            self.assertEqual([s['name'] for s in sources],['archive.txt'])
+        self.assertEqual(self.call('GET','/space/items/'+self.item)['content'],self.base.replace('7天','14天'))
 
     def test_owners_and_cross_team_are_invisible(self):
         self.setup_document()
@@ -209,6 +245,13 @@ class LiveDocAdversarialTests(unittest.TestCase):
 
     def test_pending_open_conflict_always_downgrades_full_access(self):
         self.setup_document()
+        self.mem.record_assertions(self.owner,self.project,self.old,[{'subject':'设备检查','relation':'interval',
+            'value':'3天','quote':'设备检查每3天一次。'}])
+        proposal=self.source('建议设备检查改成每5天一次，尚未确定。')
+        self.mem.record_assertions(self.owner,self.project,proposal,[{'subject':'设备检查','relation':'interval',
+            'value':'5天','quote':'建议设备检查改成每5天一次，尚未确定。','authority_status':'proposed'}])
+        with self.store.database.connect() as c:
+            self.assertIsNotNone(c.execute("SELECT 1 FROM memory_conflicts WHERE affected_source_id=? AND conflict_kind='pending_contradiction' AND status='open'",(self.old,)).fetchone())
         self.app.state.bot_settings.update(self.owner,self.team,autonomy_level='full_access')
         with patch.dict(os.environ,{'HARNESS_BOT_AUTOMATION_ENABLED':'1','HARNESS_LIVE_DOC_AUTO_ENABLED':'1'}):
             self.assertTrue(self.service.process_idle_next())
@@ -238,6 +281,38 @@ class LiveDocAdversarialTests(unittest.TestCase):
         with self.store.database.connect() as c:
             self.assertEqual(c.execute('SELECT count(*) FROM space_revision_drafts').fetchone()[0],0)
         self.assertEqual(len(self.model.calls),1)
+
+    def test_hidden_pending_conflict_on_current_document_still_blocks(self):
+        self.setup_document()
+        self.mem.record_assertions(self.owner,self.project,self.old,[{'subject':'设备检查','relation':'interval',
+            'value':'3天','quote':'设备检查每3天一次。'}],visibility='owners')
+        proposal=self.source('SECRET_PENDING 建议设备检查改成每5天一次，尚未确定。','owners')
+        self.mem.record_assertions(self.owner,self.project,proposal,[{'subject':'设备检查','relation':'interval',
+            'value':'5天','quote':'SECRET_PENDING 建议设备检查改成每5天一次，尚未确定。',
+            'authority_status':'proposed'}],visibility='owners')
+        with self.store.database.connect() as c:
+            doc,_,context=self.service._context(c,self.member,self.item)
+            self.assertTrue(all(r['conflict_kind']=='direct_override' for r in doc['conflicts']))
+            self.assertNotIn('SECRET_PENDING',json.dumps(doc))
+            self.assertFalse(self.service._can_auto_apply(c,self.member,doc,context))
+        self.app.state.bot_settings.update(self.owner,self.team,autonomy_level='full_access')
+        with patch.dict(os.environ,{'HARNESS_BOT_AUTOMATION_ENABLED':'1','HARNESS_LIVE_DOC_AUTO_ENABLED':'1'}):
+            self.assertTrue(self.service.process_idle_next())
+        with self.store.database.connect() as c:
+            row=c.execute('SELECT * FROM space_revision_drafts WHERE item_id=?',(self.item,)).fetchone()
+            self.assertEqual((row['status'],row['origin_mode']),('draft','auto_draft'))
+        self.assertNotIn('SECRET_PENDING',json.dumps(self.model.calls))
+
+    def test_unmatched_direct_override_pair_on_current_document_still_blocks(self):
+        self.setup_document()
+        with self.store.database.connect() as c:
+            doc,_,context=self.service._context(c,self.owner,self.item)
+            self.assertTrue(self.service._can_auto_apply(c,self.owner,doc,context))
+            # A context carrying the approved replacement but omitting the exact
+            # affected edge cannot close the existing override conflict.
+            change=doc['superseded'][0]
+            mismatched={**doc,'superseded':[{**change,'edge_id':change['replacement']['id']}]}
+            self.assertFalse(self.service._can_auto_apply(c,self.owner,mismatched,context))
 
     def test_concurrent_applies_publish_once(self):
         self.setup_document();draft=self.draft()
