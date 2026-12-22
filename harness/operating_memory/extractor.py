@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from array import array
 from collections import Counter
+from datetime import datetime
 from hashlib import sha256
 import json
 import math
@@ -273,10 +274,13 @@ class OperatingMemoryExtractor:
                 vectors = self.embedder.embed([item[1] for item in batch])
             except Exception:
                 break
-            if not vectors or len(vectors) != len(batch):
+            if vectors is None or len(vectors) != len(batch):
                 break
             for (eid, _doc, digest), raw_vec in zip(batch, vectors):
-                vec = array("f", raw_vec)
+                try:
+                    vec = array("f", raw_vec)
+                except (TypeError, ValueError, OverflowError):
+                    continue
                 if vec and any(vec) and all(map(math.isfinite, vec)):
                     encoded.append((eid, vec.tobytes(), digest))
         if not encoded:
@@ -285,7 +289,9 @@ class OperatingMemoryExtractor:
         written = 0
         with self.store.database.connect(write=True) as connection:
             for eid, blob, digest in encoded:
-                if connection.execute("SELECT 1 FROM memory_entities WHERE id = ?", (eid,)).fetchone() is None:
+                current = connection.execute("SELECT * FROM memory_entities WHERE id=? AND team_id=? AND project_id=? AND visibility=?",
+                    (eid,team_id,project_id,visibility)).fetchone()
+                if current is None or sha256(_entity_index_document(connection,current).encode('utf-8')).hexdigest()!=digest:
                     continue
                 connection.execute(
                     """
@@ -300,6 +306,17 @@ class OperatingMemoryExtractor:
                 )
                 written += 1
         return written
+
+    def _reuse_is_live(self, connection, actor, job, entity_id, now):
+        entity=connection.execute('''SELECT id FROM memory_entities WHERE id=? AND team_id=? AND project_id=?
+            AND visibility=? AND lifecycle_status IN ('active','verified')''',
+            (entity_id,job['team_id'],job['project_id'],job['visibility'])).fetchone()
+        if entity is None:return False
+        edges=connection.execute('''SELECT * FROM memory_edges WHERE team_id=? AND project_id=? AND visibility=?
+            AND expired_at IS NULL AND authority_status IN ('approved','proposed') AND valid_at<=?
+            AND (valid_until IS NULL OR valid_until>?) AND (subject_entity_id=? OR object_entity_id=?)''',
+            (job['team_id'],job['project_id'],job['visibility'],now,now,entity_id,entity_id))
+        return any(self.service._edge_sources_visible(connection,actor['id'],edge) is not None for edge in edges)
 
     @staticmethod
     def _format_catalog_entity(ent: dict) -> dict:
@@ -628,6 +645,9 @@ class OperatingMemoryExtractor:
             valid_member_ids = {m["user_id"] for m in members}
             valid_assertions = []
             for item in kept_items:
+                if item.reuse_entity_id and (item.reuse_entity_id not in supplied_entity_ids
+                        or not self._reuse_is_live(connection,actor,job,item.reuse_entity_id,commit_now)):
+                    continue
                 pkind = infer_predicate_kind(item.relation, item.predicate_kind)
                 safe_valid_until = None
                 if item.valid_until:
@@ -636,6 +656,13 @@ class OperatingMemoryExtractor:
                         if parsed_until is not None:
                             safe_valid_until = item.valid_until
                     except StoreError:
+                        # An explicit, parseable expiry in the past must never become permanent.
+                        try:
+                            expiry=datetime.fromisoformat(item.valid_until.replace('Z','+00:00'))
+                            if expiry.utcoffset() is not None and expiry.timestamp()<=commit_now:
+                                continue
+                        except ValueError:
+                            pass
                         safe_valid_until = None
                 entry = {
                     "operation": item.operation,

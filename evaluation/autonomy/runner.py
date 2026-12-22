@@ -275,13 +275,18 @@ class ProductionReplayModel:
             text = payload.get('text', '')
             raw, usage = self.budget.request(
                 task, prompt, payload, self._deterministic_write(text),
+                # The deterministic fixture only reads text. Ephemeral catalog IDs
+                # must not multiply its synthetic budget across A/B/C/D workspaces.
+                # Real models still cache the entire ID-bearing context.
+                cache_payload={'text':text} if not self.budget.live else None,
             )
             self.logical_write_tokens += usage.get('total_tokens', 0)
             self.write_jobs += 1
             return raw, usage
         if task == 'extract_operating_memory':
             content = payload.get('content', '')
-            cache_key = {'content': content, 'trigger_kind': payload.get('trigger_kind')}
+            cache_key = ({'content': content, 'trigger_kind': payload.get('trigger_kind')}
+                         if not self.budget.live else None)
             raw, usage = self.budget.request(
                 task, prompt, payload, self._deterministic_extract(content), cache_payload=cache_key,
             )

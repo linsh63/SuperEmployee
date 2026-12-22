@@ -10,6 +10,32 @@ from evaluation.autonomy.runner import Budget, DEV_FILES, PHASES, Workspace, env
 class AutonomyEvaluationTests(unittest.TestCase):
     repo = Path(__file__).resolve().parents[1]
 
+    def test_deterministic_replay_catalog_ids_do_not_spend_duplicate_fake_budget(self):
+        from evaluation.autonomy.runner import ProductionReplayModel
+        budget=Budget(max_calls=1)
+        model=ProductionReplayModel(budget,{})
+        for key in ('workspace-A','workspace-B'):
+            model.complete_json('assess_write','prompt',{'text':'synthetic independent input',
+                'supplied_rules':[{'rule_key':key,'statement':'fixed'}]})
+        self.assertEqual(len(budget.ledger),1)
+        self.assertEqual(budget.calls,0)
+
+    def test_live_extraction_cache_cannot_reuse_another_catalogs_entity_ids(self):
+        from evaluation.autonomy.runner import ProductionReplayModel
+        class Client:
+            name='mock-client'
+            def complete_json(self,task,prompt,payload,**kwargs):
+                return {'selected':payload['existing_entities'][0]['id']},{'total_tokens':1}
+            def close(self):pass
+        with patch('harness.qa.providers.configured_model',return_value=Client()):budget=Budget(live=True,max_calls=2)
+        model=ProductionReplayModel(budget,{})
+        results=[]
+        for key in ('partition-A','partition-B'):
+            results.append(model.complete_json('extract_operating_memory','prompt',{'content':'same text',
+                'trigger_kind':'key_document','existing_entities':[{'id':key}]})[0])
+        self.assertEqual(results,[{'selected':'partition-A'},{'selected':'partition-B'}])
+        self.assertEqual(budget.calls,2)
+
     def test_dev_allowlist_stream_is_chronological_reproducible_and_includes_adversarial_main_events(self):
         events, sources = stream(self.repo, per_project=2)
         self.assertEqual(tuple(s['path'] for s in sources), DEV_FILES)

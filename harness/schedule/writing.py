@@ -639,7 +639,11 @@ class WritingService:
                         raise StoreError(409,'write_board_changed')
                     all_deps = {**ctx['window_deps'], **ctx['prior_deps'], **ctx['rule_deps'],**ctx['reply_deps']}
                     for sid, expected_digest in all_deps.items():
-                        current = self.store._source(connection, actor, sid)
+                        try:
+                            current = self.store._source(connection, actor, sid)
+                        except StoreError as error:
+                            if error.status==404:raise StoreError(409,'write_context_changed') from error
+                            raise
                         if current['digest'] != expected_digest or current['status'] != 'ready':
                             raise StoreError(409, 'write_context_changed')
                     active_sql, active_args = active_version('p', (self.store.database.revision(connection), now))
@@ -975,10 +979,15 @@ class WritingService:
                     actor, source, _ = self._read(connection, job)
                     if mode == 'layered':
                         dependencies.update(
-                            layered.resolve_state_requests(self.store, self.reviews, connection, actor, source, units)
+                            layered.resolve_state_requests(self.store, self.reviews, connection, actor, source, units,
+                                existing_deps=dependencies)
                         )
                     for key, digest in dependencies.items():
-                        current = self.store._source(connection, actor, key)
+                        try:
+                            current = self.store._source(connection, actor, key)
+                        except StoreError as error:
+                            if error.status==404:raise StoreError(409,'write_context_changed') from error
+                            raise
                         if current['digest'] != digest or current['status'] != 'ready':
                             raise StoreError(409, 'write_context_changed')
                     for payload in payloads:

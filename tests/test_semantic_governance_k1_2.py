@@ -339,9 +339,8 @@ class ExtractorK12AlignmentTests(unittest.TestCase):
                 "SELECT id, visibility FROM memory_entities WHERE project_id = ? AND name = '独立备件盘点频率'",
                 (self.project_id,),
             ).fetchone()
-            self.assertIsNotNone(created)
-            self.assertEqual(created["visibility"], "project")
-            self.assertNotEqual(created["id"], owner_ent_id)
+            # An explicit invalid canonical reuse must be rejected, not silently forked.
+            self.assertIsNone(created)
 
     def test_extractor_k1_fields_valid_until_resilience_and_review_rule_key_propagation(self):
         # 1. Valid future valid_until persisted; malformed valid_until gracefully ignored without dropping valid assertion.
@@ -789,6 +788,381 @@ class ChatTopicRuleCatalogK12Tests(ChatTopicFixture):
                 "SELECT rule_key FROM schedule_reviews WHERE id = ?", (rev2["id"],)
             ).fetchone()["rule_key"]
         self.assertNotEqual(rev2_key, "schedule-hallucinated-chat-key")
+
+
+class ExtractorK12BoundaryTests(unittest.TestCase):
+    setUp = ExtractorK12AlignmentTests.setUp
+    call = ExtractorK12AlignmentTests.call
+    _add_source = ExtractorK12AlignmentTests._add_source
+
+    def _clock(self):
+        return self.now
+
+    def seed(self, name="展馆影像留存", text=None, **extra):
+        text = text or name + "为7天。"
+        sid = self._add_source(uuid4().hex + ".md", text)
+        self.mem.record_assertions(self.owner, self.project_id, sid, [dict(
+            subject=name, subject_type="policy", relation="retention", value="7天", quote=text, **extra)])
+        with self.store.database.connect() as conn:
+            eid = conn.execute("SELECT id FROM memory_entities WHERE name=? AND project_id=?", (name,self.project_id)).fetchone()[0]
+        return sid, eid
+
+    def extract(self, text, handler):
+        sid = self._add_source(uuid4().hex + ".md", text)
+        self.model.extract_handler = handler
+        self.extractor.enqueue_manual(self.owner, self.project_id, sid)
+        self.assertTrue(self.extractor.process_next())
+        return sid
+
+    def test_reused_entity_recalled_during_call_cannot_be_resurrected(self):
+        sid, eid = self.seed()
+        text = "展馆档案保存调整为14天。"
+        def handler(payload):
+            self.assertIn(eid, [e['id'] for e in payload['existing_entities']])
+            from evaluation.operating_memory.pilot import _recall_source
+            _recall_source(self.store, self.owner['id'], sid)
+            return {'assertions':[{'reuse_entity_id':eid,'subject':'展馆档案保存','relation':'retention','value':'14天','quote':text}], 'role_memories':[]}, {}
+        self.extract(text, handler)
+        with self.store.database.connect() as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM memory_edges WHERE value_text='14天'").fetchone()[0],0)
+
+    def test_forged_reuse_id_does_not_silently_create_fresh_entity(self):
+        text = "独立回声厅时限为9天。"
+        self.extract(text, lambda _: ({'assertions':[{'reuse_entity_id':'unprovided-id','subject':'独立回声厅时限',
+            'relation':'retention','value':'9天','quote':text}], 'role_memories':[]}, {}))
+        with self.store.database.connect() as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM memory_entities WHERE name='独立回声厅时限'").fetchone()[0],0)
+
+    def test_explicit_expired_ttl_never_becomes_permanent(self):
+        expiry=datetime.fromtimestamp(self.now-10,tz=timezone.utc).isoformat()
+        text="临时展位免票安排已于昨日结束。"
+        self.extract(text,lambda _: ({'assertions':[{'subject':'临时展位免票安排','relation':'rule_value','value':'免票',
+            'valid_until':expiry,'quote':text}], 'role_memories':[]}, {}))
+        with self.store.database.connect() as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM memory_edges WHERE value_text='免票'").fetchone()[0],0)
+
+    def test_vector_failure_and_malformed_vectors_fall_back_without_aborting_extraction(self):
+        self.seed()
+        class Broken:
+            name='broken-vector'
+            def embed(self,texts): raise RuntimeError('unavailable')
+        class Malformed:
+            name='malformed-vector'
+            def embed(self,texts): return [['not-a-number'] for _ in texts]
+        for embed in (Broken(), Malformed()):
+            self.extractor.embedder=embed
+            text="展馆影像留存为14天。"
+            self.extract(text,lambda p: ({'assertions':[], 'role_memories':[]}, {}))
+            with self.store.database.connect() as conn:
+                found=self.mem.catalog.search_entities(conn,self.owner,self.project_id,'project','展馆影像留存',embedder=embed)
+            self.assertTrue(found)
+
+    def test_vector_writeback_does_not_save_pre_edit_entity_document(self):
+        _,eid=self.seed()
+        original=self.embedder
+        store=self.store
+        class Racing:
+            name=original.name
+            def embed(self,texts):
+                with store.database.connect(write=True) as conn:
+                    conn.execute("UPDATE memory_entities SET description='changed during embed' WHERE id=?",(eid,))
+                return original.embed(texts)
+        self.extractor.embedder=Racing()
+        self.extractor._sync_partition_vectors_nonblocking(team_id=self.team_id,project_id=self.project_id,visibility='project')
+        with self.store.database.connect() as conn:
+            self.assertIsNone(conn.execute('SELECT 1 FROM memory_entity_vectors WHERE entity_id=?',(eid,)).fetchone())
+
+    def test_old_worker_lease_cannot_commit_even_if_model_returned_valid_assertion(self):
+        text="巡展进场登记提前30分钟。"
+        def handler(payload):
+            with self.store.database.connect(write=True) as conn:
+                conn.execute("UPDATE memory_extract_jobs SET lease_token='new-worker',lease_until=? WHERE status='running'",(self.now+900,))
+            return {'assertions':[{'subject':'巡展进场登记','relation':'lead_time','value':'30分钟','quote':text}], 'role_memories':[]}, {}
+        self.extract(text,handler)
+        with self.store.database.connect() as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM memory_edges WHERE value_text='30分钟'").fetchone()[0],0)
+            self.assertEqual(conn.execute("SELECT lease_token FROM memory_extract_jobs WHERE status='running'").fetchone()[0],'new-worker')
+
+    def test_chunk_mutual_index_both_orders_reindex_and_live_recall(self):
+        from evaluation.operating_memory.pilot import _recall_source
+        for before in (True,False):
+            text='\n'.join(['前言记录。'*80, '展馆影像留存为7天。','结束记录。'*90])
+            if before:
+                sid=self._add_source(uuid4().hex+'.md',text)
+            else:
+                sid=self.store.queue_import(self.owner,self.project_id,uuid4().hex+'.md',text,[],'project',uuid4().hex)['id']
+                while self.store.process_next():pass
+            self.mem.record_assertions(self.owner,self.project_id,sid,[{'subject':'展馆影像留存'+str(before),'relation':'retention','value':'7天','quote':'展馆影像留存为7天。'}])
+            while self.app.state.qa.retriever.index_next():pass
+            def bindings():
+                with self.store.database.connect() as conn:
+                    row=conn.execute('SELECT * FROM memory_edge_sources WHERE source_id=?',(sid,)).fetchone()
+                    self.assertEqual(text[row['char_start']:row['char_end']],row['quote'])
+                    actual=json.loads(row['chunk_ids_json'])
+                    expect=[r[0] for r in conn.execute('SELECT id FROM qa_chunks WHERE source_id=? AND char_start<? AND char_end>? ORDER BY ordinal',(sid,row['char_end'],row['char_start']))]
+                    self.assertEqual(actual,expect);self.assertTrue(actual)
+            bindings()
+            with self.store.database.connect(write=True) as conn:conn.execute('DELETE FROM qa_index WHERE source_id=?',(sid,))
+            while self.app.state.qa.retriever.index_next():pass
+            bindings()
+            _recall_source(self.store,self.owner['id'],sid)
+            self.call('GET','/sources/'+sid,expected_status=404)
+            with self.store.database.connect() as conn:
+                rows=conn.execute('SELECT * FROM memory_edges WHERE id IN (SELECT edge_id FROM memory_edge_sources WHERE source_id=?)',(sid,))
+                self.assertTrue(all(self.mem._edge_sources_visible(conn,self.owner['id'],r) is None for r in rows))
+
+    def test_space_revision_and_deletion_do_not_rebind_old_edges_to_new_text(self):
+        content='展馆影像留存为7天。'
+        item=self.call('POST','/space/documents',body={'team_id':self.team_id,'title':'展馆留存.md',
+            'content':content,'tags':['全国仓储运营']},expected_status=201)['id']
+        while self.store.process_next():pass
+        while self.app.state.qa.retriever.index_next():pass
+        with self.store.database.connect() as conn:
+            sid=conn.execute('SELECT source_id FROM space_sources WHERE item_id=?',(item,)).fetchone()[0]
+        self.mem.record_assertions(self.owner,self.project_id,sid,[{'subject':'展馆影像留存','relation':'retention','value':'7天','quote':content}])
+        with self.store.database.connect() as conn:
+            eid=conn.execute("SELECT id FROM memory_entities WHERE name='展馆影像留存'").fetchone()[0]
+            old=dict(conn.execute('SELECT * FROM memory_edge_sources WHERE source_id=?',(sid,)).fetchone())
+        self.call('PUT','/space/items/'+item,body={'title':'展馆留存.md','content':'展馆影像留存为14天。'})
+        while self.store.process_next():pass
+        while self.app.state.qa.retriever.index_next():pass
+        with self.store.database.connect() as conn:
+            row=conn.execute('SELECT * FROM memory_edges WHERE id=?',(old['edge_id'],)).fetchone()
+            self.assertIsNone(self.mem._edge_sources_visible(conn,self.owner['id'],row))
+            current=dict(conn.execute('SELECT * FROM memory_edge_sources WHERE edge_id=? AND source_id=?',(old['edge_id'],sid)).fetchone())
+            self.assertEqual(current['chunk_ids_json'],old['chunk_ids_json'])
+            self.assertEqual((current['char_start'],current['char_end']),(old['char_start'],old['char_end']))
+            new=conn.execute('SELECT source_id FROM space_sources WHERE item_id=? AND source_id!=?',(item,sid)).fetchone()[0]
+        self.mem.record_assertions(self.owner,self.project_id,new,[{'subject':'展馆影像留存','relation':'retention','value':'14天','quote':'展馆影像留存为14天。'}])
+        self.call('DELETE','/space/items/'+item,expected_status=204)
+        with self.store.database.connect() as conn:
+            rows=conn.execute('SELECT * FROM memory_edges WHERE subject_entity_id=?',(eid,))
+            self.assertTrue(all(self.mem._edge_sources_visible(conn,self.owner['id'],r) is None for r in rows))
+
+
+class LayeredK12BoundaryTests(unittest.TestCase):
+    def setUp(self):
+        ScheduleFixture.setUp(self)
+        self.app.state.writing.admission_mode='layered'
+    call=LayeredRuleCatalogK12Tests.call
+    source=LayeredRuleCatalogK12Tests.source
+    vote=LayeredRuleCatalogK12Tests.vote
+    _publish_rule=LayeredRuleCatalogK12Tests._publish_rule
+
+    def test_catalog_source_recall_mid_model_call_reports_context_conflict_without_review(self):
+        sid,pub=self._publish_rule('展馆影像保存期为7天。','展馆影像保存期')
+        text='建议展馆影像保存期调整为14天。';target=self.source(text)
+        def model(task,prompt,payload,**kwargs):
+            from evaluation.operating_memory.pilot import _recall_source
+            self.assertIn(pub['rule_key'],[r['rule_key'] for r in payload['supplied_rules']])
+            _recall_source(self.store,self.owner['id'],sid)
+            return {'claims':[{'subject':'展馆影像保存期','statement':text,'quote':text,'rule_key':pub['rule_key']}],'state_requests':[]},{}
+        with patch.object(self.model,'complete_json',side_effect=model):self.assertTrue(self.app.state.writing.process_next())
+        with self.store.database.connect() as conn:
+            row=conn.execute('SELECT status,error FROM write_intakes WHERE source_id=?',(target,)).fetchone()
+            self.assertEqual((row['status'],row['error']),('failed','write_context_changed'))
+            self.assertEqual(conn.execute('SELECT count(*) FROM schedule_reviews WHERE source_id=?',(target,)).fetchone()[0],0)
+
+    def test_state_requests_share_total_dependency_budget(self):
+        from harness.backend.store import StoreError
+        sid,pub=self._publish_rule('展馆影像保存期为7天。','展馆影像保存期')
+        target=self.source('请核实展馆影像保存期。')
+        with self.store.database.connect() as conn:
+            source=self.store._source(conn,self.owner,target)
+            units=[{'quote':'请核实展馆影像保存期。','state_request':{'kind':'verify_existing','subject':'展馆影像保存期'}}]
+            with self.assertRaises(StoreError) as error:
+                layered.resolve_state_requests(self.store,self.app.state.reviews,conn,self.owner,source,units,
+                    existing_deps={f'old-{i}':'digest' for i in range(32)})
+            self.assertEqual(error.exception.code,'write_context_scope_too_large')
+
+    def test_rule_subject_is_bound_to_selected_version_not_future_owner_version(self):
+        from harness.operating_memory.catalog import CanonicalCatalog
+        _,public=self._publish_rule('节目影像保存7天。','节目影像保存')
+        _,private=self._publish_rule('PRIVATE_FUTURE_SUBJECT 为21天。','PRIVATE_FUTURE_SUBJECT',visibility='owners')
+        with self.store.database.connect(write=True) as conn:
+            conn.execute('UPDATE knowledge_publications SET rule_key=?,effective_at=? WHERE version_id=?',
+                (public['rule_key'],time()+86400,private['version_id']))
+            conn.execute('UPDATE schedule_reviews SET rule_key=?,base_version_id=? WHERE version_id=?',
+                (public['rule_key'],public['version_id'],private['version_id']))
+        with self.store.database.connect() as conn:
+            rules=CanonicalCatalog(self.store).search_rules(conn,self.users[1],self.project,'project','节目影像')
+            self.assertEqual(next(r for r in rules if r['rule_key']==public['rule_key'])['subject'],'节目影像保存')
+
+    def test_multi_chunk_catalog_deps_accumulate_and_cas_checks_every_chunk(self):
+        from harness.qa.chunking import chunk_document
+        first,p1=self._publish_rule('展馆影像保存期为7天。','展馆影像保存期')
+        second,p2=self._publish_rule('展馆借调设备归还时限为3天。','展馆借调设备归还时限')
+        text='建议展馆影像保存期调整为14天。\n'+('仅记录本周一般情况。'*80)+'\n建议展馆借调设备归还时限调整为5天。'
+        target=self.source(text);seen=[]
+        def model(task,prompt,payload,**kwargs):
+            seen.append(payload)
+            return {'claims':[],'state_requests':[]},{}
+        with patch.object(self.model,'complete_json',side_effect=model):self.app.state.writing.process_next()
+        self.assertGreater(len(seen),1)
+        with self.store.database.connect() as conn:
+            deps={r[0] for r in conn.execute('SELECT dependency_id FROM write_context_dependencies WHERE source_id=?',(target,))}
+        self.assertTrue({first,second}<=deps)
+        self.assertLessEqual(len(deps),24)
+
+
+class K12OfflineScaleTests(unittest.TestCase):
+    setUp=ExtractorK12AlignmentTests.setUp
+    call=ExtractorK12AlignmentTests.call
+    _add_source=ExtractorK12AlignmentTests._add_source
+
+    def _clock(self):return self.now
+
+    def test_250_entities_60_rules_early_alignment_acl_recall_and_latency(self):
+        from time import perf_counter
+        target='蓝桥展厅影像留存期';text=target+'（简称蓝桥留存）为7天。'
+        sid=self._add_source('早期留存规则.md',text)
+        self.mem.record_assertions(self.owner,self.project_id,sid,[{'subject':target,'subject_aliases':['蓝桥留存'],
+            'relation':'retention','value':'7天','quote':text}])
+        private=self._add_source('保密限额.md','内部布展预算上限为9237万元。',visibility='owners')
+        self.mem.record_assertions(self.owner,self.project_id,private,[{'subject':'内部布展预算上限','relation':'cap','value':'9237万元','quote':'内部布展预算上限为9237万元。'}],visibility='owners')
+        self.now+=1
+        fillers=[f'展位编号{i:03d}每{i%9+1}天检查一次。' for i in range(248)]
+        fill=self._add_source('巡展设备目录.md','\n'.join(fillers))
+        self.mem.record_assertions(self.owner,self.project_id,fill,[{'subject':f'展位编号{i:03d}','subject_type':'resource',
+            'relation':'inspection','value':f'{i%9+1}天','quote':line} for i,line in enumerate(fillers)])
+        origin_pub=None
+        for i in range(60):
+            subject=target if i==0 else f'排练场次{i:03d}开场时间'
+            body=text if i==0 else subject+f'提前{i%12+1}分钟。'
+            source=self._add_source(f'规则{i}.md',body)
+            rev=self.reviews.create(self.owner,self.team_id,source,{'subject':subject,'statement':body,'quote':body})
+            while self.store.process_next():pass
+            while self.app.state.qa.retriever.index_next():pass
+            self.reviews.vote(self.owner,rev['id'],vote='agree',content_hash=rev['content_digest'],request_id=uuid4().hex)
+            pub=self.reviews.vote(self.member,rev['id'],vote='agree',content_hash=rev['content_digest'],request_id=uuid4().hex)
+            if i==0:
+                with self.store.database.connect() as conn:
+                    origin_pub=dict(conn.execute('SELECT * FROM schedule_reviews WHERE id=?',(rev['id'],)).fetchone())
+        with self.store.database.connect(write=True) as conn:
+            conn.execute("UPDATE write_intakes SET status='completed' WHERE status='queued'")
+            eid=conn.execute('SELECT id FROM memory_entities WHERE name=?',(target,)).fetchone()[0]
+            self.assertEqual(conn.execute('SELECT count(*) FROM memory_entities').fetchone()[0],250)
+            self.assertEqual(conn.execute('SELECT count(*) FROM knowledge_publications').fetchone()[0],60)
+        durations=[]
+        for _ in range(3):
+            started=perf_counter()
+            with self.store.database.connect() as conn:
+                ents=self.mem.catalog.search_entities(conn,self.member,self.project_id,'project','蓝桥留存')
+                rules,_=self.app.state.writing._collect_rule_catalog(conn,self.member,self.project_id,'project','蓝桥留存调整为14天',now=self.now)
+            durations.append(perf_counter()-started)
+            self.assertIn(eid,[e['id'] for e in ents])
+            self.assertIn(origin_pub['rule_key'],[r['rule_key'] for r in rules])
+            self.assertNotIn('9237',json.dumps(ents,ensure_ascii=False))
+        self.assertLess(max(durations),5.)
+        revised='蓝桥留存统一调整为14天。';source=self._add_source('留存修订.md',revised)
+        self.model.extract_handler=lambda p: ({'assertions':[{'subject':'蓝桥留存','reuse_entity_id':eid,'relation':'retention','value':'14天','quote':revised}], 'role_memories':[]},{})
+        self.extractor.enqueue_manual(self.owner,self.project_id,source);self.extractor.process_next()
+        with self.store.database.connect() as conn:
+            self.assertEqual(conn.execute('SELECT count(*) FROM memory_entities').fetchone()[0],250)
+            self.assertEqual(conn.execute("SELECT subject_entity_id FROM memory_edges WHERE value_text='14天'").fetchone()[0],eid)
+        # Both writing modes use the real catalog, not an expected-answer prompt fixture.
+        self.app.state.writing.admission_mode='layered'
+        def assess(task,prompt,payload,**kw):
+            return {'claims':[{'subject':'蓝桥留存','statement':revised,'quote':revised,'rule_key':origin_pub['rule_key']}],'state_requests':[]},{}
+        with patch.object(self.model,'complete_json',side_effect=assess):self.app.state.writing.process_next()
+        with self.store.database.connect() as conn:
+            review=conn.execute('SELECT rule_key,base_version_id FROM schedule_reviews WHERE source_id=?',(source,)).fetchone()
+            self.assertEqual(tuple(review),(origin_pub['rule_key'],origin_pub['version_id']))
+        from evaluation.operating_memory.pilot import _recall_source
+        _recall_source(self.store,self.owner['id'],sid)
+        with self.store.database.connect() as conn:
+            visible=self.mem.catalog.search_entities(conn,self.member,self.project_id,'project','蓝桥留存')
+            self.assertIn(eid,[e['id'] for e in visible]) # new independent source remains valid
+        _recall_source(self.store,self.owner['id'],source)
+        with self.store.database.connect() as conn:
+            visible=self.mem.catalog.search_entities(conn,self.member,self.project_id,'project','蓝桥留存')
+            self.assertNotIn(eid,[e['id'] for e in visible])
+        from pathlib import Path
+        out=os.environ.get('K1_SCALE_METRICS_PATH')
+        if out:Path(out).write_text(json.dumps({'entities':250,'published_rules':60,'catalog_seconds':durations,'acl_leaks':0,'reused_entity':True,'rule_key_chained':True,'recall_invisible':True}))
+
+
+class ChatK12BoundaryTests(ChatTopicFixture):
+    _publish_rule=ChatTopicRuleCatalogK12Tests._publish_rule
+
+    def test_catalog_recall_mid_call_is_context_conflict_and_private_rules_not_supplied(self):
+        from evaluation.operating_memory.pilot import _recall_source
+        source,pub=self._publish_rule('展馆影像保存期为7天。','展馆影像保存期')
+        private=self.store.queue_import(self.owner,self.project_a,'内部影像.md','PRIVATE_CATALOG_SECRET 为21天。',[],'owners',uuid4().hex)['id']
+        self.drain_review_index()
+        rev=self.app.state.reviews.create(self.owner,self.team,private,{'subject':'PRIVATE_CATALOG_SECRET','statement':'PRIVATE_CATALOG_SECRET 为21天。','quote':'PRIVATE_CATALOG_SECRET 为21天。'})
+        self.drain_review_index()
+        with self.store.database.connect(write=True) as conn:conn.execute("UPDATE memberships SET role='owner' WHERE user_id=? AND project_id=?",(self.users[1]['id'],self.project_a))
+        self.store.cache.invalidate()
+        for user in (self.owner,self.users[1]):
+            self.app.state.reviews.vote(user,rev['id'],vote='agree',content_hash=rev['content_digest'],request_id=uuid4().hex)
+        with self.store.database.connect(write=True) as conn:
+            conn.execute("UPDATE memberships SET role='member' WHERE user_id=? AND project_id=?",(self.users[1]['id'],self.project_a))
+            conn.execute("UPDATE write_intakes SET status='completed' WHERE status='queued'")
+        self.store.cache.invalidate()
+        sid=self.post_chat(self.room_a,self.users[1],'展馆影像保存期拟改为14天。',advance_sec=120)
+        self.now_ref[0]+=95
+        def model(task,prompt,payload):
+            self.assertNotIn('PRIVATE_CATALOG_SECRET',json.dumps(payload,ensure_ascii=False))
+            self.assertIn(pub['rule_key'],[r['rule_key'] for r in payload['rule_catalog']])
+            _recall_source(self.store,self.owner['id'],source)
+            return {'topics':[]},{}
+        self.model.handler=model
+        self.assertTrue(self.app.state.writing.process_next())
+        with self.store.database.connect() as conn:
+            self.assertEqual(conn.execute('SELECT error FROM write_intakes WHERE source_id=?',(sid,)).fetchone()[0],'write_context_changed')
+            self.assertEqual(conn.execute('SELECT count(*) FROM schedule_reviews WHERE source_id=?',(sid,)).fetchone()[0],0)
+
+    def test_250_entities_60_rules_chat_revision_echo_and_context_cap(self):
+        from time import perf_counter
+        target='星幕节目缓存周期';origin,pub=self._publish_rule(target+'为7天。',target)
+        for i in range(59):self._publish_rule(f'剧场段位{i:03d}开场前{i%8+1}分钟检票。',f'剧场段位{i:03d}检票')
+        lines=[f'演示装置{i:03d}状态为待检。' for i in range(250)]
+        sid=self.store.queue_import(self.owner,self.project_a,'装置目录.md','\n'.join(lines),[],'project',uuid4().hex)['id']
+        self.drain_review_index()
+        self.app.state.operating_memory.record_assertions(self.owner,self.project_a,sid,[{'subject':f'演示装置{i:03d}',
+            'relation':'state','value':'待检','quote':line} for i,line in enumerate(lines)])
+        with self.store.database.connect(write=True) as conn:conn.execute("UPDATE write_intakes SET status='completed' WHERE status='queued'")
+        timings=[];texts=[]
+        def response(statement,msg_id):
+            return {'topics':[{'topic_id':'cache-topic','subject':target,'status':'converged','latest_proposal':statement,
+                'open_blockers':None,'evidence_msg_ids':[msg_id],
+                'emit_claim':{'statement':statement,'quote_msg_id':msg_id,'quote':statement,'subject':target,'rule_key':pub['rule_key'],'supporting_quotes':[]},'state_request':None}]},{}
+        for number,days in enumerate((14,14,21)):
+            statement=target+f'调整为{days}天。'
+            msg=self.post_chat(self.room_a,self.users[1],statement,advance_sec=120)
+            self.now_ref[0]+=95;texts.append((msg,statement))
+            def model(task,prompt,payload):
+                self.assertIn(pub['rule_key'],[r['rule_key'] for r in payload['rule_catalog']])
+                return response(statement,msg)
+            self.model.handler=model
+            start=perf_counter();self.app.state.writing.process_next();timings.append(perf_counter()-start)
+            self.drain_review_index()
+            with self.store.database.connect() as conn:
+                reviews=conn.execute('SELECT id,rule_key,base_version_id FROM schedule_reviews WHERE status="pending" AND project_id=?',(self.project_a,)).fetchall()
+                self.assertEqual(len(reviews),1 if number<2 else 2)
+                self.assertTrue(all(r['rule_key']==pub['rule_key'] and r['base_version_id']==pub['version_id'] for r in reviews))
+                boards=[json.loads(r[0]) for r in conn.execute('SELECT topics_json FROM chat_topic_boards')]
+                self.assertTrue(any(card.get('context_sources') for b in boards for card in b))
+        self.assertLess(max(timings),10.)
+        with self.store.database.connect() as conn:
+            self.assertEqual(conn.execute('SELECT count(*) FROM memory_entities').fetchone()[0],250)
+            self.assertEqual(conn.execute('SELECT count(*) FROM knowledge_publications').fetchone()[0],60)
+        out=os.environ.get('K1_CHAT_SCALE_METRICS_PATH')
+        if out:Path(out).write_text(json.dumps({'entities':250,'published_rules':60,'window_seconds':timings,'early_rule_recalled':True,'late_echo_suppressed':True,'revision_chained':True}))
+        with self.store.database.connect(write=True) as conn:
+            row=conn.execute('SELECT scope_key,topics_json FROM chat_topic_boards').fetchone()
+            board=json.loads(row['topics_json'])
+            excluded={x[0] for x in texts}
+            candidates=[r for r in conn.execute("SELECT id,digest FROM sources WHERE project_id=? AND visibility='project' AND status='ready'",(self.project_a,)) if r['id'] not in excluded][:64]
+            self.assertEqual(len(candidates),64)
+            board[0]['context_sources']={r['id']:r['digest'] for r in candidates}
+            conn.execute('UPDATE chat_topic_boards SET topics_json=? WHERE scope_key=?',(json.dumps(board),row['scope_key']))
+        extra=self.post_chat(self.room_a,self.users[1],'继续核对既有安排。',advance_sec=120)
+        self.now_ref[0]+=95;self.model.handler=lambda *args:({'topics':[]},{})
+        self.app.state.writing.process_next()
+        with self.store.database.connect() as conn:
+            self.assertEqual(conn.execute('SELECT error FROM write_intakes WHERE source_id=?',(extra,)).fetchone()[0],'write_context_scope_too_large')
 
 
 if __name__ == "__main__":

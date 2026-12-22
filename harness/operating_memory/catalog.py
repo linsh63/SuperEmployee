@@ -449,11 +449,10 @@ class CanonicalCatalog:
     ) -> list[str]:
         try:
             q_vecs = embedder.embed([query_text])
+            if q_vecs is None or len(q_vecs)!=1:return []
+            q_arr = array("f", q_vecs[0])
         except Exception:
             return []
-        if not q_vecs or len(q_vecs) != 1:
-            return []
-        q_arr = array("f", q_vecs[0])
         if not q_arr or not any(q_arr) or not all(map(math.isfinite, q_arr)):
             return []
         rows = connection.execute(
@@ -672,6 +671,7 @@ class CanonicalCatalog:
                    (
                        SELECT r.subject FROM schedule_reviews AS r
                        WHERE r.project_id = p.project_id AND r.rule_key = p.rule_key
+                         AND r.version_id = p.version_id
                          AND r.status = 'approved'
                        ORDER BY r.reviewed_at DESC, r.id DESC LIMIT 1
                    ) AS subject

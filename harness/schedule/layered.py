@@ -71,9 +71,10 @@ def validate_assessment(raw,data):
     return units
 
 
-def resolve_state_requests(store,reviews,connection,actor,source,units):
+def resolve_state_requests(store,reviews,connection,actor,source,units,*,existing_deps=None,max_deps=32):
     """Authoritative lookup only. Subject identity returns hints, never grants authority."""
     dependencies={}
+    prior=dict(existing_deps or {})
     for unit in units:
         request=unit.get('state_request')
         if not request:continue
@@ -104,6 +105,13 @@ def resolve_state_requests(store,reviews,connection,actor,source,units):
                             current_version=current['version_id'];evidence[published['id']]=published['digest']
                 matches.append({'id':row['id'],'status':row['status'],'current_version_id':current_version,
                                 'statement_matches':identity(row['statement'])==identity(unit['quote'])})
+                for sid,digest in evidence.items():
+                    if sid in prior and prior[sid]!=digest:
+                        raise StoreError(409,'write_context_changed')
+                    if sid in dependencies and dependencies[sid]!=digest:
+                        raise StoreError(409,'write_context_changed')
+                if len(set(prior)|set(dependencies)|set(evidence))>max_deps:
+                    raise StoreError(409,'write_context_scope_too_large')
                 dependencies.update(evidence)
                 if len(matches)>=8:break
         unit['matched_review_ids']=[m['id'] for m in matches]
@@ -117,5 +125,5 @@ def resolve_state_requests(store,reviews,connection,actor,source,units):
             unit.update(admission='no_review',kind='restatement',missing_context=[],action='record_verified')
         # Neither a subject match nor source wording authorizes closing or publishing.
     dependencies.pop(source['id'],None)
-    if len(dependencies)>32:raise StoreError(409,'write_context_scope_too_large')
+    if len(set(prior)|set(dependencies))>max_deps:raise StoreError(409,'write_context_scope_too_large')
     return dependencies
