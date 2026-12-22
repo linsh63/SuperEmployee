@@ -24,8 +24,8 @@ from .chunking import chunk_document
 from .providers import EmbeddingUnavailable, configured_reranker
 
 
-RETRIEVAL_STAGE_ID_FIELDS = ("lexical_ids", "vector_ids", "shortlist_ids", "pre_rerank_top_ids",
-                             "post_rerank_top_ids", "evidence_ids")
+RETRIEVAL_STAGE_ID_FIELDS = ("lexical_ids", "vector_ids", "shortlist_ids", "graph_expanded_ids",
+                             "replacement_ids", "pre_rerank_top_ids", "post_rerank_top_ids", "evidence_ids")
 
 
 logger = logging.getLogger(__name__)
@@ -499,8 +499,66 @@ class SQLiteRetriever:
 
             scores = self._candidate_scores(lexical, dense, features, bool(identifiers))
             shortlist = sorted(scores, key=lambda item: (-scores[item], item))[:rerank_pool]
+            graph_expanded_ids: list[str] = []
+            graph_reasons: dict[str, dict] = {}
+            edge_map: dict[str, list[dict]] = {}
+            replacement_ids: list[str] = []
+            gov_active = (not probe) and (channel in {"knowledge", "all"})
+            if gov_active:
+                from .governance_rag import (
+                    apply_governance_assembly,
+                    collect_governance_replacements,
+                    expand_graph_candidates,
+                    governance_rag_enabled,
+                )
+                gov_active = governance_rag_enabled()
+            if gov_active:
+                graph_expanded_ids, graph_reasons = expand_graph_candidates(
+                    connection,
+                    self.store,
+                    actor,
+                    projects,
+                    query,
+                    snapshot=snapshot,
+                    roles=roles,
+                    base_chunk_ids=shortlist,
+                    scope_sql=scope,
+                    scope_args=args,
+                    embedder=self.embedder,
+                    role_ceiling=role_ceiling,
+                )
+                if graph_expanded_ids:
+                    base_top = max(scores.values(), default=0.5)
+                    for cid in graph_expanded_ids:
+                        if cid not in scores:
+                            hop = int(graph_reasons.get(cid, {}).get("hop", 1))
+                            scores[cid] = min(base_top, 0.65 if hop == 0 else (0.55 if hop == 1 else 0.45))
+                    shortlist = [*shortlist, *graph_expanded_ids]
             candidates = self._evidence(connection, shortlist, roles, projects, snapshot, actor["id"], channel)
             candidates = unique_evidence(connection,actor,candidates)
+            if gov_active and candidates:
+                edge_map, replacement_ids = collect_governance_replacements(
+                    connection,
+                    self.store,
+                    actor,
+                    projects,
+                    [item["id"] for item in candidates],
+                    snapshot=snapshot,
+                    scope_sql=scope,
+                    scope_args=args,
+                    role_ceiling=role_ceiling,
+                )
+                if replacement_ids:
+                    base_top = max(scores.values(), default=0.5)
+                    for cid in replacement_ids:
+                        scores.setdefault(cid, base_top)
+                    extra_ev = self._evidence(
+                        connection, replacement_ids, roles, projects, snapshot, actor["id"], channel
+                    )
+                    known_cids = {item["id"] for item in candidates}
+                    candidates = unique_evidence(
+                        connection, actor, [*candidates, *(item for item in extra_ev if item["id"] not in known_cids)]
+                    )
 
         if probe:
             return candidates, {
@@ -511,6 +569,21 @@ class SQLiteRetriever:
         shortlist_ids = [item["id"] for item in candidates]
         top_count = max(0, limit)
         candidates, scores, reranked = self._rerank(query, candidates, scores)
+        gov_trace = {
+            "superseded_chunk_ids": [],
+            "expired_chunk_ids": [],
+            "stale_chunk_ids": [],
+            "promoted_replacement_ids": [],
+            "governance_sources_by_chunk": {},
+        }
+        if gov_active and candidates and (edge_map or graph_reasons):
+            candidates, scores, gov_trace = apply_governance_assembly(
+                candidates,
+                scores,
+                edge_map,
+                graph_reasons=graph_reasons,
+                replacement_ids=replacement_ids,
+            )
         rerank_error = (getattr(self.reranker, "last_error", None)
                         if shortlist_ids and not reranked and os.environ.get("HARNESS_DISABLE_RERANK") != "1"
                         else None)
@@ -521,9 +594,25 @@ class SQLiteRetriever:
             evidence = self._linked_evidence(actor, projects, snapshot, evidence, role_ceiling=role_ceiling)
         elif channel == "pending_changes" and evidence:
             evidence = self._matter_resolutions(actor, projects, snapshot, evidence, role_ceiling=role_ceiling)
+        gov_sources_by_chunk = gov_trace.get("governance_sources_by_chunk") or {}
+        gov_memory_sources = list(dict.fromkeys(
+            sid
+            for item in evidence
+            for sid in gov_sources_by_chunk.get(item["id"], ())
+        ))
+        all_replacement_ids = list(dict.fromkeys([
+            *replacement_ids,
+            *(gov_trace.get("promoted_replacement_ids") or ()),
+        ]))
         return evidence, {
             "project_ids": projects, "lexical_ids": lexical, "vector_ids": dense,
-            "shortlist_ids": shortlist_ids, "pre_rerank_top_ids": shortlist_ids[:top_count],
+            "shortlist_ids": shortlist_ids, "graph_expanded_ids": graph_expanded_ids,
+            "replacement_ids": all_replacement_ids,
+            "superseded_chunk_ids": gov_trace["superseded_chunk_ids"],
+            "expired_chunk_ids": gov_trace["expired_chunk_ids"],
+            "stale_chunk_ids": gov_trace["stale_chunk_ids"],
+            **({"memory_sources": gov_memory_sources} if gov_memory_sources else {}),
+            "pre_rerank_top_ids": shortlist_ids[:top_count],
             "post_rerank_top_ids": [item["id"] for item in candidates[:top_count]],
             "rerank_error": rerank_error,
             "evidence_ids": [item["id"] for item in evidence], "degraded": degraded_reason is not None,

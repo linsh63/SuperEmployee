@@ -812,7 +812,8 @@ class CanonicalCatalog:
         rows = connection.execute(
             f"""
             SELECT mes.edge_id, mes.source_id, mes.chunk_ids_json, mes.char_start, mes.char_end,
-                   e.*, subj.name AS subject_name, obj.name AS object_name
+                   e.*, subj.name AS subject_name, subj.lifecycle_status AS subject_lifecycle_status,
+                   obj.name AS object_name
             FROM memory_edge_sources AS mes
             JOIN memory_edges AS e ON e.id = mes.edge_id
             JOIN memory_entities AS subj ON subj.id = e.subject_entity_id
@@ -847,18 +848,44 @@ class CanonicalCatalog:
             )
             is_expired_ttl = row["valid_until"] is not None and snap_at >= row["valid_until"]
             is_stale = False
+            stale_by = None
             if row["dependency_state"] == "stale_recheck":
                 if row["stale_by_edge_id"]:
                     trig = connection.execute(
-                        "SELECT created_revision, valid_at, valid_until FROM memory_edges WHERE id = ?",
-                        (row["stale_by_edge_id"],),
+                        """
+                        SELECT e.*, subj.name AS subject_name
+                        FROM memory_edges AS e
+                        JOIN memory_entities AS subj ON subj.id = e.subject_entity_id
+                        WHERE e.id = ? AND e.project_id = ? AND e.visibility = ?
+                        """,
+                        (row["stale_by_edge_id"], row["project_id"], row["visibility"]),
                     ).fetchone()
-                    is_stale = (
+                    if (
                         trig is not None
                         and trig["created_revision"] <= snap_revision
                         and trig["valid_at"] <= snap_at
+                        and (trig["expired_revision"] is None or trig["expired_revision"] > snap_revision)
+                        and (trig["invalid_at"] is None or snap_at < trig["invalid_at"])
                         and (trig["valid_until"] is None or snap_at < trig["valid_until"])
-                    )
+                    ):
+                        trig_sources = self.service._edge_sources_visible(
+                            connection, actor["id"], trig, snapshot_revision=snap_revision
+                        )
+                        if trig_sources:
+                            is_stale = True
+                            trig_chunks: list[str] = []
+                            for ts in trig_sources:
+                                trig_chunks.extend(json.loads(ts.get("chunk_ids_json") or "[]"))
+                            stale_by = {
+                                "id": trig["id"],
+                                "subject": trig["subject_name"],
+                                "relation": trig["relation"],
+                                "fact": trig["fact_text"],
+                                "value": trig["value_text"],
+                                "condition": trig["condition_text"],
+                                "source_ids": [ts["source_id"] for ts in trig_sources],
+                                "chunk_ids": list(dict.fromkeys(trig_chunks)),
+                            }
                 else:
                     is_stale = True
             if is_superseded:
@@ -880,7 +907,10 @@ class CanonicalCatalog:
                 "edge_id": row["id"],
                 "project_id": row["project_id"],
                 "visibility": row["visibility"],
+                "subject_entity_id": row["subject_entity_id"],
+                "object_entity_id": row["object_entity_id"],
                 "subject": row["subject_name"],
+                "subject_lifecycle_status": row["subject_lifecycle_status"] or "active",
                 "object": row["object_name"],
                 "predicate_kind": row["predicate_kind"],
                 "relation": row["relation"],
@@ -891,6 +921,7 @@ class CanonicalCatalog:
                 "effective_status": effective_status,
                 "dependency_state": row["dependency_state"],
                 "stale_reason": row["stale_reason"],
+                "stale_by": stale_by,
                 "valid_from": iso_time(row["valid_at"]),
                 "valid_until": iso_time(row["valid_until"]) if row["valid_until"] is not None else None,
                 "replacement": replacement,

@@ -750,6 +750,7 @@ class OperatingMemoryService:
                     scope_kind=scope_kind,
                     name=object_name,
                     entity_type=object_type,
+                    entity_id=raw.get("object_entity_id"),
                     now=now,
                 )
 

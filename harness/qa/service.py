@@ -1463,9 +1463,49 @@ class AnswerService:
                        else "effective_at_requested_time")
         excluded = {"linked_evidence_ids", "resolution_ids", "origin_container_id", "origin_start",
                     "origin_kind", "matter_id", "matter_state", "record_occurred_at", "source_recorded_at"}
+        present_ids = {item["id"] for item in evidence}
         rows = []
         for item in evidence:
             row = {key: value for key, value in item.items() if key not in excluded}
+            if isinstance(row.get("governance"), dict):
+                gov = dict(row["governance"])
+                if "replacement_chunk_ids" in gov:
+                    kept_reps = [cid for cid in gov["replacement_chunk_ids"] if cid in present_ids]
+                    if kept_reps:
+                        gov["replacement_chunk_ids"] = kept_reps
+                    else:
+                        gov.pop("replacement_chunk_ids", None)
+                if "upstream_chunk_ids" in gov:
+                    kept_ups = [cid for cid in gov["upstream_chunk_ids"] if cid in present_ids]
+                    if kept_ups:
+                        gov["upstream_chunk_ids"] = kept_ups
+                    else:
+                        gov.pop("upstream_chunk_ids", None)
+                if "superseded_clauses" in gov:
+                    gov["superseded_clauses"] = [
+                        {
+                            **{k: v for k, v in c.items() if k != "replacement_chunk_ids"},
+                            **(
+                                {"replacement_chunk_ids": kept}
+                                if (kept := [cid for cid in c.get("replacement_chunk_ids", ()) if cid in present_ids])
+                                else {}
+                            ),
+                        }
+                        for c in gov["superseded_clauses"]
+                    ]
+                if "stale_clauses" in gov:
+                    gov["stale_clauses"] = [
+                        {
+                            **{k: v for k, v in c.items() if k != "upstream_chunk_ids"},
+                            **(
+                                {"upstream_chunk_ids": kept}
+                                if (kept := [cid for cid in c.get("upstream_chunk_ids", ()) if cid in present_ids])
+                                else {}
+                            ),
+                        }
+                        for c in gov["stale_clauses"]
+                    ]
+                row["governance"] = gov
             if state["search_first"] and item.get("origin_kind"):
                 row["source_kind"] = item["origin_kind"]
             if state.get("include_timeline"):
@@ -1597,6 +1637,14 @@ class AnswerService:
                             [{'source_id':sid} for sid in memory.get('source_ids',[])],
                             role_ceiling=role_ceiling):
                         raise StoreError(404,'not_found')
+                for trace in state.get("retrieval") or ():
+                    trace_sources = list(dict.fromkeys(trace.get("memory_sources") or ()))
+                    if trace_sources and not self.retriever.evidence_visible(
+                        connection, state["actor"], trace["project_ids"],
+                        [{"source_id": sid} for sid in trace_sources],
+                        snapshot=state["snapshot"], role_ceiling=role_ceiling,
+                    ):
+                        raise StoreError(404, "not_found")
                 if refs and not self.retriever.evidence_visible(
                     connection, state["actor"], state["projects"], refs, snapshot=state["snapshot"],
                     role_ceiling=role_ceiling,

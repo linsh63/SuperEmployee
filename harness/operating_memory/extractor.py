@@ -20,7 +20,7 @@ from .catalog import _entity_index_document, infer_predicate_kind
 from .service import OperatingMemoryService, _quote_in_text, normalize_key
 
 
-EXTRACT_PROMPT_VERSION = "operating-memory-k1-v1"
+EXTRACT_PROMPT_VERSION = "operating-memory-k2-v1"
 EXTRACT_MAX_TOKENS = 2800
 LEASE_SECONDS = 300
 
@@ -31,7 +31,8 @@ EXTRACTION_PROMPT = """你是企业项目运行记忆提取器。仅从给定的
 2. 每条 assertion 和 role_memory 必须携带 `quote`，且必须是原文中的逐字连续片段。
 3. 严格执行规范实体对齐（EDC）：先核对 `existing_entities`（含 `id`、`name`、`aliases`、`description`、`relations`、`active_states`）。
    - 若原文主体与 `existing_entities` 中某条目语义一致（包括同义词、简称或别称），**必须将 `reuse_entity_id` 填为该条目的精确 `id`**，并尽量复用其规范 `name` 与 `relation`（把原文新出现的简称或别称填入 `subject_aliases`）。
-   - 若确属新实体，`reuse_entity_id` 填 `null`，并可在 `subject_description` 用一句简短定义说明该实体的业务含义。严禁编造不在 `existing_entities` 中的 `reuse_entity_id`。
+   - 若 `object`（特别是 `depends_on` 指向的上游依赖对象，例如“依赖研发部的人员编制”对应已有实体“研发部”或“研发部人员编制”）与 `existing_entities` 中某条目语义一致，**同样必须将 `reuse_object_entity_id` 填为该条目的精确 `id`** 并尽量复用其规范 `name`，防止依赖断链。
+   - 若确属新实体，对应 `reuse_entity_id` / `reuse_object_entity_id` 填 `null`，并可在 `subject_description` 用一句简短定义说明主体的业务含义。严禁编造不在 `existing_entities` 中的实体 ID。
 4. 严格区分【因果/引用依赖】与【普通归属关系】，并用受控 `predicate_kind` 标注语义类别：
    - 当某项规则、配置或文档**依赖或引用**另一实体的值（例如“快递收货地址默认使用总部办公地址”“供应商模板引用快递收货地址”，一旦后者变更前者需同步核对）时，`relation` **必须统一填 `"depends_on"`**，`predicate_kind` 填 `"depends_on"`，并在 `object` 填写被依赖的规范实体名、`object_type` 填其类型。
    - 若仅为**普通归属、成员隶属或静态位置**（例如“老王属于研发部”“A项目位于北京”，对方变更并不直接导致本条失效），`relation` 使用 `belongs_to` / `member_of` / `located_in`，`predicate_kind` 填 `"membership_or_location"`，**禁止使用 `depends_on`**。
@@ -56,6 +57,7 @@ EXTRACTION_PROMPT = """你是企业项目运行记忆提取器。仅从给定的
       "predicate_kind": "state_value|depends_on|owned_by|membership_or_location|effective_window|other",
       "relation": "简短规范属性或关系，依赖必须填 depends_on；属性如 current_address / threshold / deadline / rule_value；普通归属如 belongs_to / located_in",
       "object": "可选：被依赖或指向的规范实体名，无则 null",
+      "reuse_object_entity_id": "可选：若 object 与 existing_entities 中条目为同一实体，精确复制其 id，否则 null",
       "object_type": "当 object 非空时必填（policy|resource|location|schedule|metric|deliverable|person|organization|other），无 object 时填 null",
       "value": "当 operation=upsert 时必填核心值或结论摘要；operation=keep_unchanged 时可为空字符串或 null",
       "condition": "适用范围或例外条件，无则空字符串",
@@ -102,6 +104,7 @@ class ExtractedAssertion(BaseModel):
     ] | None = None
     relation: str = Field(min_length=1, max_length=80)
     object: str | None = Field(default=None, max_length=120)
+    reuse_object_entity_id: str | None = Field(default=None, max_length=128)
     object_type: Literal[
         "policy", "resource", "location", "schedule", "metric",
         "deliverable", "person", "organization", "other",
@@ -118,10 +121,12 @@ class ExtractedAssertion(BaseModel):
         if self.operation is None:
             self.operation = "upsert"
         self.reuse_entity_id = (self.reuse_entity_id or "").strip() or None
+        self.reuse_object_entity_id = (self.reuse_object_entity_id or "").strip() or None
         self.subject_description = (self.subject_description or "").strip()
         self.valid_until = (self.valid_until or "").strip() or None
         if self.object is None or not self.object.strip():
             self.object = None
+            self.reuse_object_entity_id = None
             self.object_type = "other"
         elif self.object_type is None:
             raise ValueError("object_type is required when object is non-empty")
@@ -648,6 +653,9 @@ class OperatingMemoryExtractor:
                 if item.reuse_entity_id and (item.reuse_entity_id not in supplied_entity_ids
                         or not self._reuse_is_live(connection,actor,job,item.reuse_entity_id,commit_now)):
                     continue
+                if item.reuse_object_entity_id and (item.reuse_object_entity_id not in supplied_entity_ids
+                        or not self._reuse_is_live(connection,actor,job,item.reuse_object_entity_id,commit_now)):
+                    continue
                 pkind = infer_predicate_kind(item.relation, item.predicate_kind)
                 safe_valid_until = None
                 if item.valid_until:
@@ -683,6 +691,8 @@ class OperatingMemoryExtractor:
                 }
                 if item.reuse_entity_id and item.reuse_entity_id in supplied_entity_ids:
                     entry["subject_entity_id"] = item.reuse_entity_id
+                if item.reuse_object_entity_id and item.reuse_object_entity_id in supplied_entity_ids:
+                    entry["object_entity_id"] = item.reuse_object_entity_id
                 if safe_valid_until is not None:
                     entry["valid_until"] = safe_valid_until
                 if review_rule_key and slot_counts[(normalize_key(item.subject), pkind)] == 1:
