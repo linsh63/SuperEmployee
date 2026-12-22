@@ -37,7 +37,7 @@ MAX_HOPS = 1
 MAX_BRIDGE_ENTITIES = 2
 MAX_HOP_CHUNKS_PER_ENTITY = 6
 MAX_HOP_CHUNKS_TOTAL = 10
-MAX_CONSOLIDATE_TOKENS = 2000
+MAX_CONSOLIDATE_TOKENS = 4096
 MAX_LEDGER_CHARS = 4000
 _SHARED_TOKENIZER = None
 
@@ -66,26 +66,29 @@ GOVERNANCE_READER_ADDENDUM = (
 )
 
 CONSOLIDATION_PROMPT = """You are a bi-temporal semantic state consolidator.
-Given a user question and retrieved source chunks ordered strictly from EARLIEST to LATEST (`order` ascending), extract structured factual states, preferences, rules, plans, updates, or entity relationships that are relevant to answering `question` or resolving prerequisite entities mentioned in `question`.
+Given a user question and retrieved source chunks ordered strictly from EARLIEST to LATEST (`order` ascending), extract structured factual states, active decisions, rules, commitments, preferences, habits, updates, or entity relationships that are relevant to answering `question` or resolving prerequisite entities mentioned in `question`.
 
 Rules:
-1. Grounding: Extract ONLY claims explicitly supported by `chunks`. Every assertion MUST include `chunk_id` and `quote`, where `quote` is an exact verbatim contiguous substring copied from that chunk's `text`.
+1. Grounding & Concise Quotes:
+   - Extract ONLY claims explicitly supported by `chunks`. Every assertion MUST include `chunk_id` and `quote`, where `quote` is a SHORT exact verbatim contiguous substring (1-2 sentences, ideally under 200 characters) copied from that chunk's `text`.
+   - Extract concrete facts and actual committed/observed states, habits, decisions, rules, or updates. Do NOT extract generic advice, hypothetical options, or unchosen templates as active states.
 2. Canonical Entity & Relation Alignment (EDC):
-   - When earlier and later chunks state values for the SAME entity and attribute (including updates, corrections, replacements, or reversals), you MUST use the EXACT SAME canonical `subject` and `relation` names across both assertions so chronological superseding links them accurately.
+   - When earlier and later chunks describe the SAME entity and underlying attribute, preference, habit, plan, or rule (including updates, corrections, reversals, or a shift from an earlier goal/plan to a later actual state), you MUST use the EXACT SAME short canonical `subject` and `relation` names across both assertions so chronological superseding links them accurately (never split the same underlying slot across synonym relation names).
    - When `existing_entities` is provided, if a subject or object refers to an existing canonical entity (even by alias or paraphrase), set `reuse_entity_id` / `reuse_object_entity_id` to its exact `id` and reuse its canonical `name` and existing `relation` when applicable.
 3. Predicate kinds:
-   - Use `predicate_kind: "state_value"` for any single-valued attribute, relationship, location/headquarters, creator/owner, preference, rule, plan, or status where a later statement updates or replaces an earlier one. If the value is itself a named entity (person, organization, place, product, tool, policy) whose properties may be needed, also put that entity name in `object`.
+   - Use `predicate_kind: "state_value"` for any single-valued attribute, relationship, location/headquarters, creator/owner, preference, habit, rule, plan, or status where a later statement updates or replaces an earlier one. If the value is itself a named entity (person, organization, place, product, tool, policy) whose properties may be needed, also put that entity name in `object`.
    - Use `predicate_kind: "depends_on"` when one entity/rule/plan depends on or follows another entity's state, and set `object` to the upstream entity.
    - Use `predicate_kind: "membership_or_location"` ONLY for additive multi-valued memberships that coexist rather than replace each other.
    - Other valid kinds: `"owned_by"`, `"effective_window"`, `"other"`.
-4. Scope & preservation:
-   - Put any applicability condition, exception, or scope qualifier in `condition`; otherwise `""`.
-   - Use `operation: "upsert"` for concrete states/updates/cancellations, or `"keep_unchanged"` if a chunk only confirms an existing state without giving a new value.
+4. Strict `condition` discipline:
+   - Leave `condition` as `""` unless the text states an explicit applicability scope or exception (e.g., `"only for contractors"`, `"except weekends"`).
+   - NEVER put casual temporal words (`"now"`, `"currently"`, `"lately"`, `"these days"`, `"this week"`) or general narrative context into `condition`, because distinct non-empty conditions prevent newer updates from superseding older states.
+   - Use `operation: "upsert"` for concrete states/updates/reversals, or `"keep_unchanged"` if a chunk only confirms an existing state without giving a new value.
 5. Multi-hop follow-up (`followup_entities`):
    - Leave `followup_entities` as `[]` whenever `chunks` ALREADY contain the information needed to answer `question`.
    - Output 1 or 2 entity names in `followup_entities` ONLY if answering `question` requires an additional fact about an intermediate or prerequisite entity discovered in the LATEST (most recent) state whose own attributes/state are missing from `chunks`.
    - NEVER include an outdated/superseded entity in `followup_entities`.
-6. Be concise and selective: extract at most 20 relevant assertions covering both earlier outdated states and later updated states so conflicts are explicitly captured. Return empty arrays if nothing relevant appears.
+6. Be selective and concise: extract at most 12 high-signal relevant assertions covering both earlier outdated states and later updated states so conflicts and updates are cleanly captured. Return empty arrays if nothing relevant appears.
 
 Return strict JSON:
 {
@@ -103,9 +106,9 @@ Return strict JSON:
       "reuse_object_entity_id": "exact id from existing_entities or null",
       "object_type": "policy|resource|location|schedule|metric|deliverable|person|organization|other|null",
       "value": "concise state value or conclusion",
-      "condition": "scope/exception condition or empty string",
+      "condition": "explicit scope/exception only, otherwise empty string",
       "fact": "concise objective statement",
-      "quote": "exact verbatim substring from that chunk's text",
+      "quote": "short exact verbatim substring from that chunk's text",
       "confidence": 0.9
     }
   ],
