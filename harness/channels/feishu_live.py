@@ -209,12 +209,21 @@ def main():
     background = BackgroundWorker(app.state.store, app.state.qa)
     stop = Event()
 
+    def _reconcile_interval() -> int:
+        raw = os.environ.get("FEISHU_RECONCILE_INTERVAL_SECONDS", "3600").strip()
+        try:
+            return max(30, int(raw))
+        except ValueError:
+            return 3600
+
+    reconcile_interval = _reconcile_interval()
+
     def work():
         next_reconcile = 0
         while not stop.is_set():
             try:
                 if monotonic() >= next_reconcile:
-                    next_reconcile = monotonic() + 30
+                    next_reconcile = monotonic() + reconcile_interval
                     worker.reconcile_memberships()
                 work_done = worker.process_next()
                 indexed = background.process_next()

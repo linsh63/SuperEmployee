@@ -498,7 +498,7 @@ class OperatingMemoryExtractor:
                 (job["project_id"],),
             ).fetchall():
                 profile = directory_profile(connection, m["user_id"], job["team_id"] or None)
-                display = (profile["display_name"] if profile and profile.get("display_name") else m["email"].split("@", 1)[0])
+                display = (profile["display_name"] if profile and profile["display_name"] else m["email"].split("@", 1)[0])
                 members.append({"user_id": m["user_id"], "name": display, "role": m["role"]})
 
         # Sync missing partition entity vectors & query Top-K CanonicalCatalog strictly outside write locks.

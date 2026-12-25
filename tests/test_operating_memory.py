@@ -822,6 +822,33 @@ class OperatingMemoryTests(unittest.TestCase):
         self._recall_source(s_origin)
         self.call("GET", f"/projects/{self.project_a}/operating-memory/edges/{edge_id}", self.member, expected_status=404)
 
+    def test_extractor_team_directory_profile_and_email_fallback(self):
+        for display_name in ("成员甲", ""):
+            with self.subTest(display_name=display_name):
+                with self.store.database.connect(write=True) as conn:
+                    conn.execute(
+                        """INSERT INTO team_directory_profiles
+                        (team_id,user_id,display_name,avatar_color,phone,contact_email,demo_feishu,demo_wechat)
+                        VALUES (?,?,?,'blue','','','','')
+                        ON CONFLICT(team_id,user_id) DO UPDATE SET display_name=excluded.display_name""",
+                        (self.team_id, self.member["id"], display_name),
+                    )
+                source = self._add_source(
+                    self.project_a, f"目录-{display_name or '空名称'}.md", "采购制度保留现行口径。"
+                )
+                job = self.extractor.enqueue_manual(self.owner, self.project_a, source)
+
+                self.assertTrue(self.extractor.process_next())
+                payload = [p for task, p in self.model.calls if task == "extract_operating_memory"][-1]
+                members = {m["user_id"]: m for m in payload["project_members"]}
+                self.assertEqual(members[self.member["id"]]["name"], display_name or "member")
+                self.assertEqual(members[self.owner["id"]]["name"], "owner")
+                with self.store.database.connect() as conn:
+                    status = conn.execute(
+                        "SELECT status FROM memory_extract_jobs WHERE id=?", (job["id"],)
+                    ).fetchone()["status"]
+                self.assertEqual(status, "completed")
+
     def test_extractor_worker_echo_strip_reasoning_tokens_and_midflight_recall(self):
         doc_text = "最新政策：总部办公地址为漕河泾B座8楼。成员甲负责采购审批初审。"
         s_doc = self._add_source(self.project_a, "办公政策.md", doc_text)
