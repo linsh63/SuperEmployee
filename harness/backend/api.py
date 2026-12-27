@@ -257,6 +257,14 @@ def create_app(data_dir: Path, *, rate_limit=60, qa_model=None, embedder=None, k
                     continue
             await asyncio.sleep(interval)
 
+    async def run_retriever_warmup():
+        try:
+            await asyncio.to_thread(qa.retriever.warmup)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("retriever_warmup_failed")
+
     @asynccontextmanager
     async def lifespan(app):
         feishu_tasks = [
@@ -268,9 +276,21 @@ def create_app(data_dir: Path, *, rate_limit=60, qa_model=None, embedder=None, k
             asyncio.create_task(run_feishu_task(teams.meeting_calendar.reconcile, 5)),
             asyncio.create_task(run_feishu_task(teams.meeting_artifacts.reconcile, 5)),
         ] if setup else []
+        warmup_enabled = os.environ.get("HARNESS_RETRIEVER_WARMUP", "1").strip().lower() not in {"0", "false", "no", "off"}
+        has_warmup_models = callable(getattr(qa.retriever.embedder, "warmup", None)) or callable(
+            getattr(qa.retriever.reranker, "warmup", None)
+        )
+        warmup_task = (
+            asyncio.create_task(run_retriever_warmup())
+            if warmup_enabled and has_warmup_models
+            else None
+        )
         try:
             yield
         finally:
+            if warmup_task is not None and not warmup_task.done():
+                warmup_task.cancel()
+                await asyncio.gather(warmup_task, return_exceptions=True)
             for task in feishu_tasks:
                 task.cancel()
             if feishu_tasks:

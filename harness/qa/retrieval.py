@@ -8,7 +8,7 @@ import math
 import os
 import re
 from threading import Lock
-from time import time
+from time import perf_counter, time
 
 try:
     import numpy as _np
@@ -193,6 +193,31 @@ class SQLiteRetriever:
         self.vector_index=vector_index if vector_index is not None else vector_index_for(store)
         self._tokenizer = None
         self._tokenizer_lock = Lock()
+
+    def warmup(self):
+        """Preload jieba dictionary and local embedding/rerank models to eliminate first-query cold start."""
+        started = perf_counter()
+        tokenizer_ready = False
+        try:
+            self._terms("预热")
+            tokenizer_ready = True
+        except Exception as error:
+            logger.debug("Retriever tokenizer warmup skipped: %s", type(error).__name__)
+        embedder_warmup = getattr(self.embedder, "warmup", None)
+        embedder_ready = bool(embedder_warmup()) if callable(embedder_warmup) else False
+        reranker_warmup = getattr(self.reranker, "warmup", None) if self.reranker is not None else None
+        reranker_ready = bool(reranker_warmup()) if callable(reranker_warmup) else False
+        elapsed_ms = round((perf_counter() - started) * 1000, 1)
+        logger.info(
+            "retriever_warmup_done elapsed_ms=%.1f tokenizer=%s embedder=%s reranker=%s",
+            elapsed_ms, tokenizer_ready, embedder_ready, reranker_ready,
+        )
+        return {
+            "elapsed_ms": elapsed_ms,
+            "tokenizer": tokenizer_ready,
+            "embedder": embedder_ready,
+            "reranker": reranker_ready,
+        }
 
     def _terms(self, text):
         with self._tokenizer_lock:

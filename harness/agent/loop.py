@@ -20,6 +20,11 @@ from .tools import ToolContext, ToolRegistry, build_default_tool_registry
 
 _CITATION_BRACKET = re.compile(r"\[([^\[\]\n]{1,120})\]")
 _REF_TOKEN = re.compile(r"\bE(\d+)\b|([A-Za-z0-9._:-]+:\d+)")
+_LIST_ITEM_PREFIX = re.compile(r"^\s*(?:\d{1,2}[.、)）]|[-*•])\s+")
+_DECORATIVE_HEADING = re.compile(
+    r"^\s*(?:#{1,6}\s*|\*\*)?(?:核心结论|简要结论|结论|回答|详细说明|详情|具体说明|具体要点|要点|分点说明|依据|参考依据|总结|答案)(?:\*\*)?\s*[:：]?\s*$"
+)
+_BLOCK_MARKDOWN_MARKER = re.compile(r"^\s*(?:```|~~~|\|.*\||>|#{1,6}\s)")
 
 
 def agent_loop_enabled() -> bool:
@@ -89,6 +94,96 @@ def _assistant_tool_message(result: ToolTurnResult) -> dict[str, Any]:
     return msg
 
 
+def _split_answer_blocks(raw_text: str) -> list[tuple[str, bool]]:
+    """Parse raw model text into atomic presentation blocks.
+
+    Returns a list of (block_text, is_plain_paragraph) tuples:
+    - Preserves Markdown tables, fenced code blocks, and blockquotes intact (is_plain_paragraph=False).
+    - Splits flat ordered/unordered single-newline list items into individual plain paragraphs so
+      each point keeps its own inline citation and CitedAnswer renders clean 1./2. numbering.
+    - Strips purely decorative wrapper headings (e.g. '## 结论' / '### 详细说明') that clash with
+      the UI's bold top summary.
+    """
+    text = (raw_text or "").replace("\r\n", "\n").strip()
+    if not text:
+        return []
+    blocks: list[tuple[str, bool]] = []
+    lines = text.split("\n")
+    i = 0
+    n = len(lines)
+    while i < n:
+        line = lines[i]
+        stripped = line.strip()
+        if not stripped:
+            i += 1
+            continue
+        # Fenced code block
+        if stripped.startswith(("```", "~~~")):
+            fence = stripped[:3]
+            buf = [line]
+            i += 1
+            while i < n:
+                buf.append(lines[i])
+                if lines[i].strip().startswith(fence):
+                    i += 1
+                    break
+                i += 1
+            blocks.append(("\n".join(buf).strip(), False))
+            continue
+        # Markdown table block
+        if stripped.startswith("|") and "|" in stripped[1:]:
+            buf = [line]
+            i += 1
+            while i < n and lines[i].strip().startswith("|"):
+                buf.append(lines[i])
+                i += 1
+            blocks.append(("\n".join(buf).strip(), False))
+            continue
+        # Pure decorative heading line
+        if _DECORATIVE_HEADING.match(stripped):
+            i += 1
+            continue
+        # Non-decorative markdown heading or blockquote
+        if stripped.startswith(("#", ">")):
+            buf = [line]
+            i += 1
+            if stripped.startswith(">"):
+                while i < n and lines[i].strip().startswith(">"):
+                    buf.append(lines[i])
+                    i += 1
+            blocks.append(("\n".join(buf).strip(), False))
+            continue
+        # Flat list items (1. / - / * / •) -> each item becomes an atomic plain paragraph
+        if _LIST_ITEM_PREFIX.match(line):
+            item_lines = [_LIST_ITEM_PREFIX.sub("", line, count=1).strip()]
+            i += 1
+            while i < n:
+                nxt = lines[i]
+                nxt_s = nxt.strip()
+                if not nxt_s or _LIST_ITEM_PREFIX.match(nxt) or _BLOCK_MARKDOWN_MARKER.match(nxt) or _DECORATIVE_HEADING.match(nxt_s):
+                    break
+                item_lines.append(nxt_s)
+                i += 1
+            item_text = " ".join(part for part in item_lines if part).strip()
+            if item_text:
+                blocks.append((item_text, True))
+            continue
+        # Regular paragraph lines up to blank line or next structural block
+        para_lines = [stripped]
+        i += 1
+        while i < n:
+            nxt = lines[i]
+            nxt_s = nxt.strip()
+            if not nxt_s or _LIST_ITEM_PREFIX.match(nxt) or _BLOCK_MARKDOWN_MARKER.match(nxt) or _DECORATIVE_HEADING.match(nxt_s):
+                break
+            para_lines.append(nxt_s)
+            i += 1
+        para_text = " ".join(para_lines).strip()
+        if para_text:
+            blocks.append((para_text, True))
+    return blocks
+
+
 def _extract_grounded_parts(
     raw_text: str,
     evidence_pool: dict[str, dict],
@@ -99,6 +194,7 @@ def _extract_grounded_parts(
     ref_map = ref_to_chunk_id or {}
     all_citations: list[str] = []
     parts: list[dict[str, Any]] = []
+    plain_flags: list[bool] = []
     cleaned_paragraphs: list[str] = []
 
     def _resolve_bracket(match: re.Match, cited_bucket: list[str]) -> str:
@@ -122,20 +218,38 @@ def _extract_grounded_parts(
                     all_citations.append(cid)
         return ""
 
-    paragraphs = [p.strip() for p in re.split(r"\n{2,}", (raw_text or "").strip()) if p.strip()]
-    for para in paragraphs:
+    for block_text, is_plain in _split_answer_blocks(raw_text):
         cited: list[str] = []
-        clean_text = _CITATION_BRACKET.sub(lambda m: _resolve_bracket(m, cited), para)
-        clean_text = re.sub(r"[ \t]{2,}", " ", clean_text).strip()
-        clean_text = re.sub(r"\s+([。！？，；：.,;:])", r"\1", clean_text)
+        clean_text = _CITATION_BRACKET.sub(lambda m: _resolve_bracket(m, cited), block_text)
+        if is_plain:
+            clean_text = re.sub(r"[ \t]{2,}", " ", clean_text).strip()
+        else:
+            clean_text = "\n".join(re.sub(r"[ \t]{2,}", " ", ln).rstrip() for ln in clean_text.split("\n")).strip()
+        clean_text = re.sub(r"[ \t]+([。！？，；：.,;:])", r"\1", clean_text)
         if not clean_text:
             continue
         cleaned_paragraphs.append(clean_text)
         parts.append({"text": clean_text, "citation_ids": cited})
+        plain_flags.append(is_plain)
 
     final_answer = "\n\n".join(cleaned_paragraphs)
-    if parts and len(parts) > 1 and not parts[0]["citation_ids"]:
+    # Assign explicit presentation roles consistently so CitedAnswer's
+    # `described ? part.role === 'point' : ...` contract never drops list numbering.
+    cited_plain_indices = [
+        idx for idx, part in enumerate(parts)
+        if plain_flags[idx] and part["citation_ids"]
+    ]
+    has_uncited_lead = (
+        len(parts) >= 2
+        and plain_flags[0]
+        and not parts[0]["citation_ids"]
+        and bool(cited_plain_indices)
+    )
+    if has_uncited_lead:
         parts[0]["presentation_role"] = "conclusion"
+    if len(cited_plain_indices) >= 2:
+        for idx in cited_plain_indices:
+            parts[idx]["presentation_role"] = "point"
     return final_answer, all_citations, parts
 
 
@@ -176,6 +290,7 @@ def _build_system_prompt(
     named_projects: list[dict] | None = None,
     confirmed_projects: list[dict] | None = None,
     pending_question: str | None = None,
+    pending_clarify_turns: list[dict] | None = None,
     scope_reset_reason: str | None = None,
     evidence_mode: Literal["governed", "records"] = "records",
     skill_registry=None,
@@ -216,6 +331,22 @@ def _build_system_prompt(
         lines.append(f"【本轮问句显式点名项目】{named_desc}")
     if pending_question:
         lines.append(f"【待澄清原始问题】上一轮正在等待用户明确项目以回答：{pending_question}")
+        if pending_clarify_turns:
+            clarify_lines = []
+            for idx, cturn in enumerate(pending_clarify_turns[-3:], 1):
+                u_msg = (cturn.get("user") or "").strip()
+                a_msg = (cturn.get("assistant") or "").strip()
+                cand_ids = cturn.get("candidate_project_ids") or ()
+                cand_desc = "、".join(
+                    f"{catalog_by_id[pid]['name']} (id={pid})"
+                    for pid in cand_ids
+                    if pid in catalog_by_id
+                )
+                cand_tag = f" [候选: {cand_desc}]" if cand_desc else ""
+                if u_msg or a_msg:
+                    clarify_lines.append(f"{idx}. 用户：{u_msg} → 助手澄清：{a_msg}{cand_tag}")
+            if clarify_lines:
+                lines.extend(["【当前未决澄清对话（用于承接“是的/第一个/简称”等确认回复）】", *clarify_lines])
     if scope_reset_reason:
         lines.append(f"【权限状态提示】此前会话关联项目的访问权限已变更或撤销（{scope_reset_reason}），严禁沿用或复述任何无权项目的历史内容。")
 
@@ -259,9 +390,9 @@ def _build_system_prompt(
         "1. 只回答用户的**最新一条提问**，绝不重复回答历史已答问题。",
         "2. 显式终态协议：",
         "   - 纯寒暄、致谢、确认收到或取消提问 → 直接调用 `reply_conversational` 结束，严禁检索；",
-        "   - 缺少项目归属且无活跃范围、或历史时间含糊无法落到具体日期 → 直接调用 `ask_clarification` 反问确认，禁止盲搜；",
+        "   - 缺少项目归属且无活跃范围、或历史时间含糊无法落到具体日期 → 直接调用 `ask_clarification` 反问确认，禁止盲搜；若当前处于澄清上下文中，且用户回复确认了上一轮提出的唯一候选项目（如“是的/对”）或给出了在授权目录中唯一对应的简称，直接锁定该项目并检索回答【待澄清原始问题】，禁止二次反问确认；",
         "   - 检索后授权范围内确无足够依据 → 必须调用 `report_insufficient_evidence` 说明缺失内容并传入实际目标 `project_ids`，严禁编造；",
-        "   - 有充分实时证据可作答 → 直接自然语言作答，并在**每条事实断言句末标注 `[E1]`、`[E2]`**（精确复制证据卡片的 `ref`）。",
+        "   - 有充分实时证据可作答 → 直接自然语言作答：按要点分段输出（空行分隔，每段独立陈述一个事实/维度，不写“## 结论”等冗余标题和手工“1./-”序号，前端会自动生成顶部加粗总览与分点编号；仅表格/代码保留 Markdown），并在**每段事实句末精确标注 `[E1]`、`[E2]`**（精确复制证据卡片的 `ref`）。",
         "3. 实时取证与范围铁律：凡涉及数字、条款、指标、评分或规则的实质提问，本轮必须先调用查询工具获取实时证据；范围优先级为【已确定锁定目标项目】>【显式点名/别称对应项目】>【待澄清合并】>【活跃项目代词延续】；非显式多项目对比时仅检索本轮新问题涉及的项目，单项目查无结果直接报缺失不盲扩。",
         "4. 权威与时态底线：优先采信已生效正式发布（`rule_publication`）与已核验 Owner 决策；`superseded`/`expired_ttl`/`rejected` 严禁当作现行口径；`pending`/`unclassified_chat` 属于尚未正式生效内容；`stale_recheck` 须提示下游复核；若指定具体历史日期可向检索工具传 `as_of`。",
     ])
@@ -317,6 +448,7 @@ class BoundedAgentLoop:
         named_projects: list[dict] | None = None,
         confirmed_projects: list[dict] | None = None,
         pending_question: str | None = None,
+        pending_clarify_turns: list[dict] | None = None,
         scope_reset_reason: str | None = None,
         evidence_mode: Literal["governed", "records"] = "records",
         extra_instructions: str | None = None,
@@ -337,6 +469,7 @@ class BoundedAgentLoop:
             named_projects=named_projects,
             confirmed_projects=confirmed_projects,
             pending_question=pending_question,
+            pending_clarify_turns=pending_clarify_turns,
             scope_reset_reason=scope_reset_reason,
             evidence_mode=evidence_mode,
             skill_registry=ctx.skill_registry,
@@ -426,14 +559,13 @@ class BoundedAgentLoop:
                 if not has_grounding and step_tools:
                     if not grounding_guard_fired and step < self.config.max_steps:
                         grounding_guard_fired = True
-                        guard_event = {
+                        # Persist in backend audit steps (not emitted to user SSE stream; frontend also hides it).
+                        processing_steps.append({
                             "stage": "grounding_guard",
                             "status": "triggered",
                             "step": step,
                             "reason": "zero_tool_step1_reply",
-                        }
-                        processing_steps.append(guard_event)
-                        emit_progress(guard_event)
+                        })
                         messages.append({
                             "role": "user",
                             "content": (
@@ -461,14 +593,16 @@ class BoundedAgentLoop:
 
             messages.append(_assistant_tool_message(result))
 
-            # Emit running events for frontend visibility.
+            # Emit running events only for user-visible tools (keep internal control/skill tools in tool_trace).
             for tc in result.tool_calls:
-                emit_progress({
-                    "stage": f"tool:{tc.name}",
-                    "status": "running",
-                    "tool_name": tc.name,
-                    "step": step,
-                })
+                spec = self.registry.get(tc.name)
+                if spec is None or spec.user_visible:
+                    emit_progress({
+                        "stage": f"tool:{tc.name}",
+                        "status": "running",
+                        "tool_name": tc.name,
+                        "step": step,
+                    })
 
             records = self.executor.execute_batch(result.tool_calls, ctx, allowed_names=allowed_tool_names)
             step_new_evidence = 0
@@ -493,18 +627,19 @@ class BoundedAgentLoop:
 
                 trace_entry = {"step": step, **rec.to_trace_dict()}
                 tool_trace.append(trace_entry)
-                step_event = {
-                    "stage": f"tool:{rec.tool_name}",
-                    "status": "completed" if rec.ok else "failed",
-                    "tool_name": rec.tool_name,
-                    "step": step,
-                    "ok": rec.ok,
-                    "elapsed_ms": round(rec.elapsed_ms, 1),
-                    "evidence_count": rec.new_evidence_count,
-                    **({"error_code": rec.error_code} if rec.error_code else {}),
-                }
-                processing_steps.append(step_event)
-                emit_progress(step_event)
+                if spec is None or spec.user_visible:
+                    step_event = {
+                        "stage": f"tool:{rec.tool_name}",
+                        "status": "completed" if rec.ok else "failed",
+                        "tool_name": rec.tool_name,
+                        "step": step,
+                        "ok": rec.ok,
+                        "elapsed_ms": round(rec.elapsed_ms, 1),
+                        "evidence_count": rec.new_evidence_count,
+                        **({"error_code": rec.error_code} if rec.error_code else {}),
+                    }
+                    processing_steps.append(step_event)
+                    emit_progress(step_event)
 
                 obs_content = rec.observation_text
                 if not rec.ok and tool_error_counts[rec.tool_name] >= 2:
@@ -525,11 +660,19 @@ class BoundedAgentLoop:
                 stop_reason = f"terminal:{terminal_event['status']}"
                 break
 
-            if not reading_emitted and ctx.evidence_pool and on_event is not None:
+            if not reading_emitted and ctx.evidence_pool:
                 reading_emitted = True
-                source_ids = list(dict.fromkeys(ev["source_id"] for ev in ctx.evidence_pool.values() if ev.get("source_id")))
+                source_ids = list(dict.fromkeys(
+                    ev["source_id"] for ev in ctx.evidence_pool.values() if ev.get("source_id")
+                ))[:4]
                 if source_ids:
-                    on_event("reading", {"source_ids": source_ids})
+                    processing_steps.append({
+                        "stage": "reading_sources",
+                        "status": "completed",
+                        "source_ids": source_ids,
+                    })
+                    if on_event is not None:
+                        on_event("reading", {"source_ids": source_ids})
 
             if step_new_evidence == 0 and not any_retryable_fix:
                 consecutive_empty_steps += 1
@@ -636,6 +779,36 @@ class BoundedAgentLoop:
 
         if not answer and status == "insufficient_evidence":
             answer = "当前授权范围内未找到足够依据回答该问题。"
+
+        # Ensure persisted reading_sources prioritizes actually cited documents (up to 4)
+        # and append a clean user-facing answer_generation milestone for answered turns.
+        if ctx.evidence_pool:
+            cited_source_ids = [
+                ctx.evidence_pool[cid]["source_id"]
+                for cid in citation_ids
+                if cid in ctx.evidence_pool and ctx.evidence_pool[cid].get("source_id")
+            ]
+            all_source_ids = list(dict.fromkeys([
+                *cited_source_ids,
+                *(ev["source_id"] for ev in ctx.evidence_pool.values() if ev.get("source_id")),
+            ]))[:4]
+            if all_source_ids:
+                existing_reading = next(
+                    (s for s in processing_steps if s.get("stage") == "reading_sources"),
+                    None,
+                )
+                if existing_reading is not None:
+                    existing_reading["source_ids"] = all_source_ids
+                else:
+                    processing_steps.append({
+                        "stage": "reading_sources",
+                        "status": "completed",
+                        "source_ids": all_source_ids,
+                    })
+        if status == "answered" and answer:
+            gen_step = {"stage": "answer_generation", "status": "completed"}
+            processing_steps.append(gen_step)
+            emit_progress(gen_step)
 
         return AgentLoopResult(
             status=status,

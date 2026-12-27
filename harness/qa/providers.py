@@ -108,6 +108,18 @@ class LocalBGE:
         except Exception as error:
             raise EmbeddingUnavailable(type(error).__name__) from error
 
+    def warmup(self):
+        if self._model is not None:
+            return True
+        if not self.is_available():
+            return False
+        try:
+            self.embed(["warmup"])
+            return True
+        except EmbeddingUnavailable as error:
+            logger.debug("Local embedding warmup skipped: %s", error)
+            return False
+
 
 class LocalEnglishBGE(LocalBGE):
     """Explicit English benchmark baseline; reuse FastEmbed without changing its model code."""
@@ -228,6 +240,18 @@ class LocalReranker:
             raise
         except Exception as error:
             raise RerankingUnavailable(type(error).__name__) from error
+
+    def warmup(self):
+        if self._model is not None:
+            return True
+        if not self.is_available():
+            return False
+        try:
+            self.rerank("warmup", ["warmup"])
+            return True
+        except RerankingUnavailable as error:
+            logger.debug("Local reranker warmup skipped: %s", error)
+            return False
 
 
 def configured_embedder(cache_dir, *, download=False):

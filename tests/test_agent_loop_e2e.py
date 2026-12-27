@@ -862,6 +862,199 @@ class AgentLoopE2ETests(unittest.TestCase):
         self.assertEqual(reply["citations"], [])
         self.assertIn("未找到海外KOL特批", reply["answer"])
 
+    def test_structured_points_presentation_roles_and_clean_user_progress(self):
+        # Verify single-newline numbered output + decorative heading is normalized into atomic cited
+        # `point` parts, `chat.py` promotes concise lead summary without duplication, `reading_sources`
+        # resolves to document names, and `load_skill` stays hidden from user processing_steps.
+        self.model.summarize_answer = lambda q, a: "2025年618方案总预算为10000元，分四项科目分配。"
+
+        def script(idx, task, messages, tools, cancel_token):
+            if idx == 0:
+                return ToolTurnResult(
+                    "",
+                    (
+                        ToolCallItem("sk_1", "load_skill", json.dumps({"name": "table-evidence-verify"})),
+                        ToolCallItem("sr_1", "search_knowledge", json.dumps({"query": "618 预算", "project_ids": [self.proj_id]})),
+                    ),
+                    "tool_calls",
+                    {"total_tokens": 50},
+                )
+            return ToolTurnResult(
+                content=(
+                    "## 结论\n"
+                    "本次方案总预算为10000元。\n\n"
+                    "### 详情\n"
+                    "1. 奖品成本5000元，包含会员时长与实物周边 [E1]。\n"
+                    "2. 广告投放3000元、设计制作1000元、应急备用1000元，合计10000元 [E1]。"
+                ),
+                tool_calls=(),
+                finish_reason="stop",
+                usage={"total_tokens": 60},
+            )
+
+        self.model._script_fn = script
+        with patch.dict(os.environ, {"HARNESS_AGENT_LOOP": "1", "HARNESS_AGENT_SKILLS": "1"}):
+            reply = self.chat.ask(self.member, self.team_id, "sess-layout", "618的预算怎么分配的？", "req-lay-1")
+
+        self.assertEqual(reply["status"], "answered")
+        # Concise uncited lead sentence (whose numbers all appear in cited body) promoted into top bold summary
+        # and removed from body to prevent duplicate conclusions.
+        self.assertEqual(reply["summary"], "本次方案总预算为10000元。")
+        self.assertNotIn("## 结论", reply["answer"])
+        self.assertNotIn("### 详情", reply["answer"])
+        self.assertEqual(len(reply["answer_parts"]), 2)
+        self.assertEqual([p.get("presentation_role") for p in reply["answer_parts"]], ["point", "point"])
+        self.assertFalse(reply["answer_parts"][0]["text"].startswith("1."))
+        self.assertTrue(all(p["citation_ids"] for p in reply["answer_parts"]))
+
+        # User-facing processing_steps: clean milestones + resolved reading_sources, NO load_skill!
+        stages = [step["stage"] for step in reply["processing_steps"]]
+        self.assertIn("authorization_scope", stages)
+        self.assertIn("context_selection", stages)
+        self.assertIn("tool:search_knowledge", stages)
+        self.assertIn("reading_sources", stages)
+        self.assertIn("answer_generation", stages)
+        self.assertIn("summarizing", stages)
+        self.assertNotIn("tool:load_skill", stages)
+        reading = next(step for step in reply["processing_steps"] if step["stage"] == "reading_sources")
+        self.assertIn("2025年618活动方案.md", reading["source_names"])
+
+        # Engineering audit record still retains load_skill in tool_trace and loaded_skills!
+        record = self.qa.run(self.member, reply["run_id"])
+        self.assertEqual(record["loaded_skills"], ["table-evidence-verify"])
+        self.assertTrue(any(t["tool_name"] == "load_skill" for t in record["tool_trace"]))
+
+    def test_clarify_short_name_fast_path_and_multi_turn_clarify_memory(self):
+        # Add a second project so T1 clarify has multiple candidates.
+        p2 = self.client.post(
+            f"/api/v1/teams/{self.team_id}/projects",
+            headers={"Authorization": f"Bearer {self.owner_token}"},
+            json={
+                "name": "旗舰店季度推广",
+                "bound_group_ids": ["grp_flag_cl"],
+                "new_external_groups": [{
+                    "id": "grp_flag_cl", "platform": "internal", "platformLabel": "内部",
+                    "groupName": "旗舰店群", "isMultiProject": False,
+                }],
+            },
+        ).json()
+        p2_id = p2["id"]
+        with self.store.database.connect(write=True) as conn:
+            conn.execute("INSERT OR REPLACE INTO memberships VALUES (?, ?, 'member')", (self.member["id"], p2_id))
+        self.store.cache.invalidate()
+
+        # Case A: T1 clarify -> T2 replies short name "618" -> deterministic fast-path locks 618大促上线!
+        def script_t1(idx, task, messages, tools, cancel_token):
+            return ToolTurnResult(
+                "",
+                (ToolCallItem("cl1", "ask_clarification", json.dumps({
+                    "message": "请告诉我是哪个项目：618大促上线 还是 旗舰店季度推广？",
+                    "candidate_project_ids": [self.proj_id, p2_id],
+                    "reason": "scope_unresolved",
+                })),),
+                "tool_calls",
+                {"total_tokens": 20},
+            )
+
+        self.model._script_fn = script_t1
+        with patch.dict(os.environ, {"HARNESS_AGENT_LOOP": "1"}):
+            r1 = self.chat.ask(self.member, self.team_id, "sess-cl-short", "这个项目的预算是多少？", "req-cls-1")
+        self.assertEqual(r1["status"], "clarify")
+
+        seen_sys = []
+        t2_step = {"n": 0}
+
+        def script_t2(idx, task, messages, tools, cancel_token):
+            seen_sys.append(messages[0]["content"])
+            step = t2_step["n"]
+            t2_step["n"] += 1
+            if step == 0:
+                return ToolTurnResult(
+                    "",
+                    (ToolCallItem("sr_618", "search_knowledge", json.dumps({"query": "预算", "project_ids": [self.proj_id]})),),
+                    "tool_calls",
+                    {"total_tokens": 30},
+                )
+            return ToolTurnResult("2025年618方案总预算为10000元 [E1]。", (), "stop", {"total_tokens": 30})
+
+        self.model._script_fn = script_t2
+        with patch.dict(os.environ, {"HARNESS_AGENT_LOOP": "1"}):
+            r2 = self.chat.ask(self.member, self.team_id, "sess-cl-short", "618", "req-cls-2")
+        self.assertEqual(r2["status"], "answered")
+        self.assertIn("【本轮已确定锁定的目标项目】618大促上线", seen_sys[0])
+
+        # Case B: Multi-turn clarify retains clarify_turns so replying "是的" sees the prior confirmation prompt.
+        def script_b1(idx, task, messages, tools, cancel_token):
+            return ToolTurnResult(
+                "",
+                (ToolCallItem("clb1", "ask_clarification", json.dumps({
+                    "message": "您是想问「618大促上线」的预算吗？请确认。",
+                    "candidate_project_ids": [self.proj_id],
+                    "reason": "scope_unresolved",
+                })),),
+                "tool_calls",
+                {"total_tokens": 20},
+            )
+
+        self.model._script_fn = script_b1
+        with patch.dict(os.environ, {"HARNESS_AGENT_LOOP": "1"}):
+            self.chat.ask(self.member, self.team_id, "sess-cl-yes", "那个大促项目的预算是多少？", "req-cly-1")
+
+        seen_yes_sys = []
+        b2_step = {"n": 0}
+
+        def script_b2(idx, task, messages, tools, cancel_token):
+            seen_yes_sys.append(messages[0]["content"])
+            step = b2_step["n"]
+            b2_step["n"] += 1
+            if step == 0:
+                return ToolTurnResult(
+                    "",
+                    (ToolCallItem("sr_yes", "search_knowledge", json.dumps({"query": "618 预算", "project_ids": [self.proj_id]})),),
+                    "tool_calls",
+                    {"total_tokens": 30},
+                )
+            return ToolTurnResult("618大促上线总预算为10000元 [E1]。", (), "stop", {"total_tokens": 30})
+
+        self.model._script_fn = script_b2
+        with patch.dict(os.environ, {"HARNESS_AGENT_LOOP": "1"}):
+            ry = self.chat.ask(self.member, self.team_id, "sess-cl-yes", "是的", "req-cly-2")
+        self.assertEqual(ry["status"], "answered")
+        self.assertIn("【当前未决澄清对话", seen_yes_sys[0])
+        self.assertIn("您是想问「618大促上线」的预算吗", seen_yes_sys[0])
+        self.assertIn(self.proj_id, seen_yes_sys[0])
+
+    def test_retriever_warmup_invokes_embedder_reranker_and_tokenizer(self):
+        called = {"embedder": 0, "reranker": 0}
+
+        class _WarmEmbedder:
+            name = "warm-embedder"
+
+            def embed(self, texts):
+                return [[1.0, 0.0] for _ in texts]
+
+            def warmup(self):
+                called["embedder"] += 1
+                return True
+
+        class _WarmReranker:
+            def warmup(self):
+                called["reranker"] += 1
+                return True
+
+        old_embedder, old_reranker = self.qa.retriever.embedder, self.qa.retriever.reranker
+        self.qa.retriever.embedder = _WarmEmbedder()
+        self.qa.retriever.reranker = _WarmReranker()
+        try:
+            stats = self.qa.retriever.warmup()
+        finally:
+            self.qa.retriever.embedder = old_embedder
+            self.qa.retriever.reranker = old_reranker
+        self.assertTrue(stats["tokenizer"])
+        self.assertTrue(stats["embedder"])
+        self.assertTrue(stats["reranker"])
+        self.assertEqual(called, {"embedder": 1, "reranker": 1})
+
 
 if __name__ == "__main__":
     unittest.main()

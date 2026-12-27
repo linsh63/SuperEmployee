@@ -29,6 +29,7 @@ from .session_state import (
     RECENT_VERBATIM_TURNS,
     build_rolling_summary,
     compact_text,
+    extract_named_projects,
     format_resumed_question,
     match_project_selection,
     next_session_state,
@@ -1061,24 +1062,7 @@ class AnswerService:
 
     @staticmethod
     def _named_projects(question, catalog):
-        project_names = {}
-        for project in catalog:
-            for name in [project["name"], *project["aliases"]]:
-                name = name.strip().casefold()
-                if len(name) >= 2:
-                    project_names.setdefault(name, set()).add(project["id"])
-        matches = []
-        for name, owners in project_names.items():
-            if len(owners) != 1:
-                continue
-            prefix = r"(?<![a-z0-9])" if name[0].isascii() and name[0].isalnum() else ""
-            suffix = r"(?![a-z0-9])" if name[-1].isascii() and name[-1].isalnum() else ""
-            matches.extend((m.start(), m.end(), next(iter(owners)))
-                           for m in re.finditer(prefix + re.escape(name) + suffix, question.casefold()))
-        return {project for start, end, project in matches if not any(
-            other_start <= start and end <= other_end and (other_end - other_start) > (end - start)
-            for other_start, other_end, _ in matches
-        )}
+        return extract_named_projects(question, catalog)
 
     def _contextualize_question(self, state):
         pending = state.get("pending_project")
@@ -2142,6 +2126,7 @@ class AnswerService:
         active_projects_ctx: list[dict] = []
         confirmed_projects_ctx: list[dict] = []
         pending_question: str | None = None
+        pending_clarify_turns: list[dict] = []
         pending_obj: dict | None = None
         effective_question = question
         continued_from_run_id: str | None = None
@@ -2178,15 +2163,17 @@ class AnswerService:
                 pending_obj = pending_intake
                 pending_question = str(pending_intake.get("original_question") or pending_intake.get("question"))
 
-            # Deterministic Clarify Fast-Path: when the user replies with exact single/multi project
-            # selection matching a pending clarification, merge original_question, lock target projects,
-            # and restore any pending historical knowledge_at timestamp without extra LLM routing.
+            # Deterministic Clarify Fast-Path: when the user replies with exact/ordinal/unique-short-name
+            # single or multi project selection matching a pending clarification, merge original_question,
+            # lock target projects, and restore any pending historical knowledge_at timestamp without extra LLM routing.
             if pending_obj is not None and pending_question:
                 candidates = [pid for pid in (pending_obj.get("candidate_project_ids") or ()) if pid in selected]
                 matched = match_project_selection(question, catalog, candidate_project_ids=candidates or None)
-                if matched and all(
-                    item["id"] in selected and (not candidates or item["id"] in candidates) for item in matched
-                ):
+                if not matched and candidates and pending_obj.get("reason") != "evidence_conflict":
+                    # When scope_unresolved only showed 2-4 illustrative examples, allow matching any other
+                    # authorized project the user explicitly typed by exact name or unique short name.
+                    matched = match_project_selection(question, catalog, candidate_project_ids=None)
+                if matched and all(item["id"] in selected for item in matched):
                     compare = len(matched) > 1 and bool(PROJECT_COMPARISON.search(question))
                     effective_question = format_resumed_question(matched, pending_question, compare=compare)
                     confirmed_projects_ctx = [catalog_by_id[item["id"]] for item in matched if item["id"] in catalog_by_id]
@@ -2200,9 +2187,40 @@ class AnswerService:
                             pass
                     # Original question is already merged into effective_question.
                     pending_question = None
+                else:
+                    raw_cturns = pending_obj.get("clarify_turns")
+                    if isinstance(raw_cturns, list):
+                        pending_clarify_turns = [t for t in raw_cturns if isinstance(t, dict)]
+                    elif pending_obj.get("last_prompt"):
+                        pending_clarify_turns = [{
+                            "user": pending_question,
+                            "assistant": str(pending_obj["last_prompt"]),
+                            "candidate_project_ids": candidates,
+                        }]
 
         named_ids = self._named_projects(effective_question, catalog)
         named_projects_ctx = [catalog_by_id[pid] for pid in selected if pid in named_ids and pid in catalog_by_id]
+
+        initial_steps: list[dict] = []
+        if include_steps or on_event is not None:
+            auth_step = {
+                "stage": "authorization_scope",
+                "status": "completed",
+                "project_count": len(selected),
+            }
+            initial_steps.append(auth_step)
+            if on_event is not None:
+                on_event("progress", auth_step)
+            initial_target = confirmed_projects_ctx or named_projects_ctx or active_projects_ctx
+            if initial_target:
+                scope_step = {
+                    "stage": "context_selection",
+                    "status": "completed",
+                    "project_count": len(initial_target),
+                }
+                initial_steps.append(scope_step)
+                if on_event is not None:
+                    on_event("progress", scope_step)
 
         skill_registry = build_default_skill_registry() if agent_skills_enabled() else None
         ctx = ToolContext(
@@ -2222,7 +2240,7 @@ class AnswerService:
             skill_registry=skill_registry,
         )
         loop = BoundedAgentLoop(self.model, build_default_tool_registry())
-        partial_stats = {"calls": 0, "usage": {}, "tool_trace": [], "processing_steps": []}
+        partial_stats = {"calls": 0, "usage": {}, "tool_trace": [], "processing_steps": initial_steps}
         try:
             turn_client_cm = (
                 self.model.turn_client(cancel_token)
@@ -2239,6 +2257,7 @@ class AnswerService:
                 named_projects=named_projects_ctx,
                 confirmed_projects=confirmed_projects_ctx,
                 pending_question=pending_question,
+                pending_clarify_turns=pending_clarify_turns,
                 scope_reset_reason=scope_reset_reason,
                 evidence_mode=evidence_mode,
                 on_event=on_event,
@@ -2450,6 +2469,8 @@ class AnswerService:
                     citations=citations,
                     revision=effective_snapshot[0],
                     rolling_summary=computed_summary or rolling_summary,
+                    clarify_message=loop_result.answer if loop_result.status == "clarify" else None,
+                    user_message=question,
                 )
                 connection.execute(
                     "UPDATE chat_sessions SET session_state = ? WHERE conversation_id = ? AND actor_id = ?",

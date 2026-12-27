@@ -309,6 +309,7 @@ class ToolSpec:
     requires_prior_tool_call: bool = False
     satisfies_grounding: bool = True
     requires_skill_registry: bool = False
+    user_visible: bool = True
 
     def parameters_schema(self) -> dict[str, Any]:
         if self.raw_parameters_schema is not None:
@@ -1325,10 +1326,11 @@ def build_default_tool_registry() -> ToolRegistry:
         mcp_exposed=False,
         terminal_status="conversational",
         first_step_only=True,
+        user_visible=False,
     ))
     registry.register(ToolSpec(
         name="ask_clarification",
-        description="当问句缺少项目范围且当前会话无活跃项目、存在多个等价候选项目无法判断，或历史时间表述含糊无法落到具体日期时，调用此工具直接向用户反问澄清（不要盲目检索多个项目）。",
+        description="当问句缺少项目范围且当前会话无活跃项目、存在多个等价候选项目无法判断，或历史时间表述含糊无法落到具体日期时，调用此工具直接向用户反问澄清（不要盲目检索多个项目）。若用户回复的简称在授权目录中唯一对应某个项目，或用户确认了上一轮提出的唯一候选项目，请直接锁定并检索，禁止二次反问确认。",
         args_model=AskClarificationArgs,
         handler=_handle_ask_clarification,
         concurrency_safe=False,
@@ -1337,6 +1339,7 @@ def build_default_tool_registry() -> ToolRegistry:
         max_output_chars=1200,
         mcp_exposed=False,
         terminal_status="clarify",
+        user_visible=False,
     ))
     registry.register(ToolSpec(
         name="report_insufficient_evidence",
@@ -1350,6 +1353,7 @@ def build_default_tool_registry() -> ToolRegistry:
         mcp_exposed=False,
         terminal_status="insufficient_evidence",
         requires_prior_tool_call=True,
+        user_visible=False,
     ))
     registry.register(ToolSpec(
         name="report_pending_confirmation",
@@ -1364,6 +1368,7 @@ def build_default_tool_registry() -> ToolRegistry:
         terminal_status="pending_confirmation",
         governed_only=True,
         requires_prior_tool_call=True,
+        user_visible=False,
     ))
     registry.register(ToolSpec(
         name="load_skill",
@@ -1377,5 +1382,6 @@ def build_default_tool_registry() -> ToolRegistry:
         mcp_exposed=False,
         satisfies_grounding=False,
         requires_skill_registry=True,
+        user_visible=False,
     ))
     return registry
