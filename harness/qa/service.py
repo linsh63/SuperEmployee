@@ -14,11 +14,14 @@ from uuid import uuid4
 
 from pydantic import AwareDatetime, BaseModel, BeforeValidator, Field, ValidationError, field_validator
 
+from harness.agent.cancellation import TurnCancelledError
+from harness.agent.loop import BoundedAgentLoop, agent_loop_enabled, agent_write_tools_enabled
+from harness.agent.tools import ToolContext, build_default_tool_registry
 from harness.backend.knowledge import iso_time
 from harness.backend.runtime import measure, request_started_at, timings
 from harness.backend.store import SHARED_PROJECT, StoreError
 from .memory_slot import filter_memory_items, memory_context_enabled
-from .providers import PROMPT_VERSION, AnswerOutputError, ModelRequestError, RunFailure
+from .providers import PROMPT_VERSION, AnswerOutputError, ChatModel, ModelRequestError, RunFailure
 from .retrieval import RETRIEVAL_STAGE_ID_FIELDS, SQLiteRetriever
 from .session_state import (
     MAX_HISTORY_ANSWER_CHARS,
@@ -341,6 +344,7 @@ def _progress_source_ids(evidence):
 
 class Turn(TypedDict, total=False):
     on_event: Callable[[str, dict], None]
+    cancel_token: object
     allowed_projects: frozenset[str]
     actor: dict
     mode: str
@@ -617,20 +621,26 @@ class AnswerService:
         ]
 
     def _complete(self, state, task, payload, *, on_delta=None, on_part=None):
+        cancel_token = state.get("cancel_token")
+        if cancel_token is not None:
+            cancel_token.raise_if_cancelled()
         metrics = state["model_metrics"]
         metrics["calls"] += 1
         complete_with_usage = getattr(self.model, "complete_with_usage", None)
         stream = getattr(self.model, "stream_answer_with_usage", None)
         stream_parts = getattr(self.model, "stream_answer_parts_with_usage", None)
+        extra = {"cancel_token": cancel_token} if cancel_token is not None and isinstance(self.model, ChatModel) else {}
         if on_part is not None and callable(stream_parts):
-            response, usage = stream_parts(task, payload, on_part)
+            response, usage = stream_parts(task, payload, on_part, **extra)
         elif on_delta is not None and callable(stream):
-            response, usage = stream(task, payload, on_delta)
+            response, usage = stream(task, payload, on_delta, **extra)
         elif callable(complete_with_usage):
-            response, usage = complete_with_usage(task, payload)
+            response, usage = complete_with_usage(task, payload, **extra)
         else:
             with measure("llm"):
                 return self.model.complete(task, payload)
+        if cancel_token is not None:
+            cancel_token.raise_if_cancelled()
         if isinstance(usage, dict):
             for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
                 count = usage.get(key)
@@ -1978,7 +1988,8 @@ class AnswerService:
     def answer(self, actor, question, scope, *, conversation_id=None, mode="harness", request_id=None,
                knowledge_at=None, snapshot_revision=None, search_first=False,
                evidence_mode: Literal["governed", "records"] = "governed", include_steps=False,
-               include_timeline=False, allowed_projects=None, initial_turn=False, on_event=None, lease_token=None):
+               include_timeline=False, allowed_projects=None, initial_turn=False, on_event=None, lease_token=None,
+               cancel_token=None, team_id=None, use_agent_loop=None):
         if conversation_id and conversation_id.startswith("chat:") and allowed_projects is None:
             raise StoreError(404, "not_found")
         started = request_started_at.get()
@@ -1988,7 +1999,8 @@ class AnswerService:
         try:
             return self._answer(actor, question, scope, conversation_id, mode, request_id,
                                 knowledge_at, snapshot_revision, started, search_first, evidence_mode, include_steps,
-                                include_timeline, allowed_projects, initial_turn, on_event, lease_token)
+                                include_timeline, allowed_projects, initial_turn, on_event, lease_token,
+                                cancel_token=cancel_token, team_id=team_id, use_agent_loop=use_agent_loop)
         finally:
             if token is not None:
                 timings.reset(token)
@@ -2018,18 +2030,312 @@ class AnswerService:
                 "selected": selected, "projects": selected,
                 "role_ceiling": {item["id"]: item["role"] for item in catalog}}
 
+    def _persist_cancelled_run(
+        self,
+        *,
+        actor,
+        question,
+        conversation,
+        selected,
+        mode,
+        request_id,
+        snapshot,
+        requested_time,
+        metrics,
+        started,
+        reason,
+        tool_trace=(),
+        processing_steps=(),
+    ):
+        """Record an audit trail for cancelled turns without modifying session_state."""
+        run_id = uuid4().hex
+        collected = timings.get() or {}
+        collected["total"] = (perf_counter() - started) * 1_000
+        record = {
+            "status": "cancelled",
+            "cancel_reason": reason,
+            "answer": "",
+            "scope": public_scope(selected),
+            "scope_issue": None,
+            "citations": [],
+            "conversation_id": conversation,
+            "run_id": run_id,
+            "knowledge_at": iso_time(snapshot[1]),
+            "question": question,
+            "selected_projects": list(selected),
+            "projects": [],
+            "context_refs": [],
+            "retrieval": [],
+            "mode": mode,
+            "model": self.model.name,
+            "request_id": request_id,
+            "knowledge_revision": snapshot[0],
+            "requested_time": requested_time,
+            "prompt_version": PROMPT_VERSION,
+            "llm_calls": metrics["calls"],
+            "usage": metrics["usage"],
+            "timings_ms": {key: round(collected.get(key, 0.0), 3)
+                           for key in ("auth", "db", "fts", "embed", "vector", "rerank", "llm", "total")},
+        }
+        if tool_trace:
+            record["tool_trace"] = list(tool_trace)
+        if processing_steps:
+            record["processing_steps"] = list(processing_steps)
+        with self.store.database.connect(write=True) as connection:
+            connection.execute(
+                "INSERT INTO qa_runs VALUES (?, ?, ?, ?, ?)",
+                (run_id, conversation, actor["id"], time(), json.dumps(record, ensure_ascii=False)),
+            )
+
+    def _run_agent_loop_turn(
+        self,
+        *,
+        actor,
+        question,
+        scope,
+        conversation,
+        request_id,
+        snapshot,
+        now,
+        requested_time,
+        started,
+        include_steps,
+        include_timeline,
+        allowed_projects,
+        initial_turn,
+        on_event,
+        lease_token,
+        cancel_token,
+        team_id,
+    ):
+        if cancel_token is not None:
+            cancel_token.raise_if_cancelled()
+        with measure("auth"):
+            catalog, selected = self._authorized_scope(
+                actor, scope, search_first=True, allowed_projects=allowed_projects
+            )
+        role_ceiling = {item["id"]: item["role"] for item in catalog}
+        recent_turns: list[dict] = []
+        rolling_summary = None
+        summary_refs = None
+        raw_session_state = None
+
+        if conversation.startswith("chat:") and not initial_turn:
+            _followup, recent_messages, _pending, raw_session_state = self._conversation_intake(actor, conversation)
+            recent_turns, live_summary = self._contextual_window(
+                actor, conversation, selected, snapshot, role_ceiling=role_ceiling
+            )
+            if not recent_turns and recent_messages:
+                recent_turns = [
+                    {"question": m.get("question", ""), "answer": m.get("answer", "")}
+                    for m in recent_messages[-4:]
+                ]
+            if live_summary is not None:
+                rolling_summary = live_summary
+                summary_refs = {
+                    "project_ids": list(live_summary.get("project_ids") or ()),
+                    "source_ids": list(live_summary.get("source_ids") or ()),
+                }
+
+        ctx = ToolContext(
+            store=self.store,
+            retriever=self.retriever,
+            actor=actor,
+            snapshot=snapshot,
+            qa=self,
+            team_id=team_id,
+            allowed_projects=frozenset(allowed_projects) if allowed_projects is not None else None,
+            role_ceiling=role_ceiling,
+            cancel_token=cancel_token,
+            allow_write_tools=agent_write_tools_enabled(),
+        )
+        loop = BoundedAgentLoop(self.model, build_default_tool_registry())
+        partial_stats = {"calls": 0, "usage": {}, "tool_trace": [], "processing_steps": []}
+        try:
+            turn_client_cm = (
+                self.model.turn_client(cancel_token)
+                if hasattr(self.model, "turn_client")
+                else None
+            )
+            if turn_client_cm is not None:
+                with turn_client_cm as http_client:
+                    loop_result = loop.run(
+                        ctx,
+                        question,
+                        catalog=catalog,
+                        server_time_cst=_cst_time(now),
+                        knowledge_at_cst=_cst_time(snapshot[1]) if requested_time else None,
+                        recent_turns=recent_turns,
+                        rolling_summary=rolling_summary,
+                        on_event=on_event,
+                        http_client=http_client,
+                        partial_stats=partial_stats,
+                    )
+            else:
+                loop_result = loop.run(
+                    ctx,
+                    question,
+                    catalog=catalog,
+                    server_time_cst=_cst_time(now),
+                    knowledge_at_cst=_cst_time(snapshot[1]) if requested_time else None,
+                    recent_turns=recent_turns,
+                    rolling_summary=rolling_summary,
+                    on_event=on_event,
+                    partial_stats=partial_stats,
+                )
+        except TurnCancelledError as error:
+            self._persist_cancelled_run(
+                actor=actor,
+                question=question,
+                conversation=conversation,
+                selected=selected,
+                mode="harness",
+                request_id=request_id,
+                snapshot=snapshot,
+                requested_time=requested_time,
+                metrics={"calls": partial_stats["calls"], "usage": partial_stats["usage"]},
+                started=started,
+                reason=error.reason,
+                tool_trace=partial_stats["tool_trace"],
+                processing_steps=partial_stats["processing_steps"],
+            )
+            raise
+
+        evidence_by_id = {item["id"]: item for item in loop_result.evidence}
+        fields = ("source_id", "project_id", "locator", "applicable_project_ids", "knowledge_version_id")
+        citations = [
+            {
+                "id": cid,
+                **{key: evidence_by_id[cid][key] for key in fields},
+                **({"source_review_state": evidence_by_id[cid]["source_review_state"]}
+                   if "source_review_state" in evidence_by_id[cid] else {}),
+                **({"change_evidence": evidence_by_id[cid]["change_evidence"]}
+                   if "change_evidence" in evidence_by_id[cid] else {}),
+            }
+            for cid in dict.fromkeys(loop_result.citation_ids)
+            if cid in evidence_by_id
+        ]
+        refs = {
+            item["id"]: {key: item[key] for key in ("id", "source_id", "applicable_project_ids")}
+            for item in evidence_by_id.values()
+        }
+        projects_used = loop_result.projects_touched or (
+            list(dict.fromkeys(item["project_id"] for item in evidence_by_id.values() if item.get("project_id")))
+        )
+        for sid in loop_result.memory_sources:
+            ref_id = f"memory_tool:{sid}"
+            refs.setdefault(ref_id, {
+                "id": ref_id,
+                "source_id": sid,
+                "applicable_project_ids": projects_used or selected,
+            })
+
+        run_id = uuid4().hex
+        scope_issue = (
+            {"reason": "scope_unresolved", "candidate_project_ids": []}
+            if loop_result.status == "clarify"
+            else None
+        )
+        response = {
+            "status": loop_result.status,
+            "answer": loop_result.answer,
+            "scope": public_scope(projects_used or selected),
+            "scope_issue": scope_issue,
+            "citations": citations,
+            "conversation_id": conversation,
+            "run_id": run_id,
+            "knowledge_at": iso_time(snapshot[1]),
+        }
+        if include_steps or on_event is not None:
+            response["processing_steps"] = loop_result.processing_steps
+
+        record = {
+            **response,
+            "question": question,
+            "selected_projects": selected,
+            "projects": projects_used,
+            "context_refs": list(refs.values()),
+            "retrieval": loop_result.retrieval,
+            "mode": "harness",
+            "agent_loop": True,
+            "tool_trace": loop_result.tool_trace,
+            "stop_reason": loop_result.stop_reason,
+            "loop_steps": loop_result.steps,
+            "model": self.model.name,
+            "request_id": request_id,
+            "knowledge_revision": snapshot[0],
+            "requested_time": requested_time,
+            "prompt_version": PROMPT_VERSION,
+            "llm_calls": loop_result.llm_calls,
+            "usage": loop_result.usage,
+            "search_first": True,
+            "intent": "current",
+        }
+        if loop_result.answer_parts:
+            record["answer_parts"] = loop_result.answer_parts
+        if summary_refs:
+            record["summary_refs"] = summary_refs
+        if loop_result.status == "clarify":
+            record["pending_project_question"] = question
+
+        db_started = perf_counter()
+        with self.store.database.connect(write=True) as connection:
+            if conversation.startswith("chat:") and lease_token is not None:
+                owned = connection.execute(
+                    """SELECT 1 FROM chat_sessions WHERE conversation_id=? AND actor_id=?
+                    AND deleted_at IS NULL AND lease_token=? AND lease_until>?""",
+                    (conversation, actor["id"], lease_token, time()),
+                ).fetchone()
+                if owned is None:
+                    raise StoreError(409, "chat_lease_lost")
+            with measure("auth"):
+                self._validate_record(connection, actor, record, role_ceiling=role_ceiling)
+            collected = timings.get() or {}
+            finished = perf_counter()
+            collected["total"] = (finished - started) * 1_000
+            record["timings_ms"] = {key: round(collected.get(key, 0.0), 3)
+                                    for key in ("auth", "db", "fts", "embed", "vector", "rerank", "llm", "total")}
+            record["timings_ms"]["db"] = round(collected.get("db", 0.0) + (finished - db_started) * 1_000, 3)
+            connection.execute(
+                "INSERT INTO qa_runs VALUES (?, ?, ?, ?, ?)",
+                (run_id, conversation, actor["id"], time(), json.dumps(record, ensure_ascii=False)),
+            )
+            if conversation.startswith("chat:"):
+                _recent_after, computed_summary = self._contextual_window(
+                    actor, conversation, selected, snapshot,
+                    role_ceiling=role_ceiling, connection=connection,
+                )
+                updated_state = next_session_state(
+                    raw_session_state if isinstance(raw_session_state, dict) else None,
+                    status=loop_result.status,
+                    request_type="reply" if loop_result.status == "conversational" else "work",
+                    scope_issue=scope_issue,
+                    projects=projects_used,
+                    selected=selected,
+                    pending_question=question,
+                    run_id=run_id,
+                    knowledge_at=iso_time(snapshot[1]) if requested_time else None,
+                    citations=citations,
+                    revision=snapshot[0],
+                    rolling_summary=computed_summary or rolling_summary,
+                )
+                connection.execute(
+                    "UPDATE chat_sessions SET session_state = ? WHERE conversation_id = ? AND actor_id = ?",
+                    (serialize_session_state(updated_state), conversation, actor["id"]),
+                )
+        return response
+
     def _answer(self, actor, question, scope, conversation_id, mode, request_id,
                 knowledge_at, snapshot_revision, started, search_first, evidence_mode, include_steps, include_timeline,
-                allowed_projects, initial_turn, on_event, lease_token=None):
+                allowed_projects, initial_turn, on_event, lease_token=None,
+                *, cancel_token=None, team_id=None, use_agent_loop=None):
+        if cancel_token is not None:
+            cancel_token.raise_if_cancelled()
         question = question.strip()
         if not question or len(question) > 4000:
             raise StoreError(422, "invalid_question")
         if mode not in {"direct", "rag", "harness"}:
             raise StoreError(422, "invalid_answer_mode")
-        classify = mode == "harness" and search_first and evidence_mode == "records" and scope is None
-        catalog, selected = ([], []) if classify else self._authorized_scope(
-            actor, scope, search_first, allowed_projects=allowed_projects,
-        )
         if self.model is None:
             raise StoreError(503, "model_not_configured")
         now = self.knowledge_clock().timestamp() if self.knowledge_clock else time()
@@ -2038,6 +2344,39 @@ class AnswerService:
         except (ValueError, OverflowError, OSError):
             raise StoreError(422, "invalid_knowledge_at") from None
         conversation = conversation_id or uuid4().hex
+
+        loop_requested = agent_loop_enabled() if use_agent_loop is None else bool(use_agent_loop)
+        if (
+            loop_requested
+            and mode == "harness"
+            and callable(getattr(self.model, "complete_with_tools", None))
+        ):
+            with self.store.database.connect() as connection:
+                revision = self.store.database.revision(connection) if snapshot_revision is None else snapshot_revision
+            return self._run_agent_loop_turn(
+                actor=actor,
+                question=question,
+                scope=scope,
+                conversation=conversation,
+                request_id=request_id,
+                snapshot=(revision, applies_at),
+                now=now,
+                requested_time=knowledge_at is not None,
+                started=started,
+                include_steps=include_steps,
+                include_timeline=include_timeline,
+                allowed_projects=allowed_projects,
+                initial_turn=initial_turn,
+                on_event=on_event,
+                lease_token=lease_token,
+                cancel_token=cancel_token,
+                team_id=team_id,
+            )
+
+        classify = mode == "harness" and search_first and evidence_mode == "records" and scope is None
+        catalog, selected = ([], []) if classify else self._authorized_scope(
+            actor, scope, search_first, allowed_projects=allowed_projects,
+        )
         state: Turn = {
             "actor": actor, "mode": mode, "question": question, "catalog": catalog, "selected": selected,
             "projects": selected, "history": [], "query": question, "scope_issue": None,
@@ -2046,6 +2385,8 @@ class AnswerService:
             "model_metrics": {"calls": 0, "usage": {}},
             "search_first": search_first, "evidence_mode": evidence_mode, "intent": "current", "required_status": None,
         }
+        if cancel_token is not None:
+            state["cancel_token"] = cancel_token
         if allowed_projects is not None:
             state["allowed_projects"] = allowed_projects
         if mode == "harness" and include_timeline:
@@ -2123,15 +2464,32 @@ class AnswerService:
             state.update(contextualize(state))
         if classify and work:
             state["project_first"] = state["requested_time"] or TIME_ANCHOR.search(state["question"]) is None
-        if work and mode == "harness":
-            from langsmith import tracing_context
+        try:
+            if work and mode == "harness":
+                from langsmith import tracing_context
 
-            with tracing_context(enabled=False):
-                state = self._workflow().invoke(state)
-        elif work:
-            if mode == "rag":
-                state.update(self._retrieve(state))
-            state.update(self._respond(state))
+                with tracing_context(enabled=False):
+                    state = self._workflow().invoke(state)
+            elif work:
+                if mode == "rag":
+                    state.update(self._retrieve(state))
+                state.update(self._respond(state))
+        except TurnCancelledError as error:
+            self._persist_cancelled_run(
+                actor=actor,
+                question=question,
+                conversation=conversation,
+                selected=selected,
+                mode=mode,
+                request_id=request_id,
+                snapshot=state["snapshot"],
+                requested_time=state["requested_time"],
+                metrics=state["model_metrics"],
+                started=started,
+                reason=error.reason,
+                processing_steps=state.get("processing_steps") or (),
+            )
+            raise
 
         failure = state.get("failure")
         draft = None if failure else state.get("draft")

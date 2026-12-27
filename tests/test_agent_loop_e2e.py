@@ -1,0 +1,380 @@
+import asyncio
+import json
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import threading
+import time
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from fastapi.testclient import TestClient
+
+from harness.agent.cancellation import CancellationToken, TurnCancelledError
+from harness.agent.loop import AgentLoopConfig, BoundedAgentLoop
+from harness.agent.tools import ToolContext, build_default_tool_registry
+from harness.backend import create_app
+from harness.backend.chat import Chat, _evidence_line
+from harness.backend.chat_api import Ask, chat_routes
+from harness.qa.providers import ToolCallItem, ToolTurnResult
+
+
+class _StubEmbedder:
+    name = "agent-loop-fixture"
+
+    def embed(self, texts):
+        return [[1.0, 0.0, 0.0] for _ in texts]
+
+
+class _ScriptedToolModel:
+    name = "scripted-tool-model"
+
+    def __init__(self, script_fn):
+        self._script_fn = script_fn
+        self.calls = []
+
+    def complete_with_tools(
+        self,
+        task,
+        messages,
+        tools=None,
+        *,
+        tool_choice="auto",
+        max_tokens=1800,
+        on_delta=None,
+        cancel_token=None,
+        client=None,
+        stream=True,
+    ) -> ToolTurnResult:
+        if cancel_token is not None:
+            cancel_token.raise_if_cancelled()
+        call_index = len(self.calls)
+        self.calls.append({"task": task, "messages": list(messages), "tools": tools})
+        return self._script_fn(call_index, task, messages, tools, cancel_token)
+
+
+class AgentLoopE2ETests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.model = _ScriptedToolModel(lambda *args: ToolTurnResult("你好！", (), "stop", {"total_tokens": 10}))
+        self.app = create_app(Path(self._tmp.name), qa_model=self.model, embedder=_StubEmbedder())
+        self.client = self.enterContext(TestClient(self.app))
+        self.store = self.app.state.store
+        self.qa = self.app.state.qa
+        self.chat = Chat(self.store, self.qa)
+
+        self.owner = self.store.bootstrap_admin("owner@loop.test", "StrongPass123!")
+        self.member = self.store.create_user("member@loop.test", "StrongPass123!")
+        self.owner_token = self.store.login("owner@loop.test", "StrongPass123!")
+        self.member_token = self.store.login("member@loop.test", "StrongPass123!")
+
+        res = self.client.post(
+            "/api/v1/teams",
+            headers={"Authorization": f"Bearer {self.owner_token}"},
+            json={"name": "研发协作团队"},
+        )
+        self.assertEqual(res.status_code, 201)
+        self.team = res.json()
+        self.team_id = self.team["id"]
+        self.client.post(
+            "/api/v1/teams/join",
+            headers={"Authorization": f"Bearer {self.member_token}"},
+            json={"invite_code": self.team["inviteCode"]},
+        )
+        proj = self.client.post(
+            f"/api/v1/teams/{self.team_id}/projects",
+            headers={"Authorization": f"Bearer {self.owner_token}"},
+            json={
+                "name": "618大促上线",
+                "bound_group_ids": ["grp_618"],
+                "new_external_groups": [{
+                    "id": "grp_618",
+                    "platform": "internal",
+                    "platformLabel": "内部",
+                    "groupName": "618专项群",
+                    "isMultiProject": False,
+                }],
+            },
+        )
+        self.assertEqual(proj.status_code, 201)
+        self.proj_id = proj.json()["id"]
+        with self.store.database.connect(write=True) as conn:
+            conn.execute("INSERT OR REPLACE INTO memberships VALUES (?, ?, 'owner')", (self.owner["id"], self.proj_id))
+            conn.execute("INSERT OR REPLACE INTO memberships VALUES (?, ?, 'member')", (self.member["id"], self.proj_id))
+        self.store.cache.invalidate()
+
+        self.doc_text = (
+            "# 2025年618活动方案\n\n"
+            "## 预算分配表\n"
+            "| 科目 | 金额 | 备注 |\n"
+            "| --- | --- | --- |\n"
+            "| 奖品成本 | 5000 | 会员时长、实物周边等 |\n"
+            "| 广告投放 | 3000 | 站内信息流投放 |\n"
+            "| 设计制作 | 1000 | 页面视觉设计 |\n"
+            "| 应急备用 | 1000 | 突发活动保障 |\n"
+            "| 总计 | 10000 | 2025年618方案总预算10000元 |\n"
+        )
+        self.src = self.store.queue_import(
+            self.owner, self.proj_id, "2025年618活动方案.md", self.doc_text, [], "project", "req-618"
+        )
+        while self.store.process_next():
+            pass
+        while self.qa.retriever.index_next():
+            pass
+
+    def test_bc16_evidence_line_prefers_conclusion_total_row_over_detail_row(self):
+        answer = "现有2025年618方案列明总预算10000元。\n\n1. 其中奖品成本5000元（会员时长、实物周边等），广告投放3000元。"
+        line = _evidence_line(self.doc_text, "这个项目的预算是多少？", answer)
+        self.assertIn("10000", line)
+        self.assertNotIn("5000", line)
+
+    def test_multihop_parallel_tools_grounded_citations_and_hallucination_strip(self):
+        captured_chunk_id = {}
+
+        def script(idx, task, messages, tools, cancel_token):
+            if idx == 0:
+                return ToolTurnResult(
+                    content="",
+                    tool_calls=(
+                        ToolCallItem("tc_1", "search_knowledge", json.dumps({"query": "618 总预算", "project_ids": [self.proj_id]})),
+                        ToolCallItem("tc_2", "lookup_entity_memory", json.dumps({"query": "618 预算", "project_ids": [self.proj_id]})),
+                    ),
+                    finish_reason="tool_calls",
+                    usage={"prompt_tokens": 100, "completion_tokens": 30, "total_tokens": 130},
+                )
+            if idx == 1:
+                # Inspect search_knowledge observation to grab real chunk_id and source_id.
+                obs = json.loads(messages[-2]["content"])
+                ev = obs["evidence"][0]
+                captured_chunk_id["id"] = ev["chunk_id"]
+                return ToolTurnResult(
+                    content="",
+                    tool_calls=(
+                        ToolCallItem("tc_3", "read_source_section", json.dumps({
+                            "source_id": ev["source_id"], "char_start": 0, "char_end": 600
+                        })),
+                    ),
+                    finish_reason="tool_calls",
+                    usage={"prompt_tokens": 180, "completion_tokens": 20, "total_tokens": 200},
+                )
+            # Emit one real citation and one hallucinated citation ID to verify strict whitelist.
+            real_cid = captured_chunk_id["id"]
+            return ToolTurnResult(
+                content=f"2025年618大促方案总预算为10000元 [{real_cid}]，其他未证实项 [fake_src:99]。",
+                tool_calls=(),
+                finish_reason="stop",
+                usage={"prompt_tokens": 220, "completion_tokens": 40, "total_tokens": 260},
+            )
+
+        self.model._script_fn = script
+        events = []
+        with patch.dict(os.environ, {"HARNESS_AGENT_LOOP": "1"}):
+            reply = self.chat.ask(
+                self.member,
+                self.team_id,
+                "sess-multihop",
+                "618大促总预算是多少？",
+                "req-mh-1",
+                on_event=lambda k, d: events.append((k, d)),
+            )
+
+        self.assertEqual(reply["status"], "answered")
+        self.assertIn("10000元", reply["answer"])
+        self.assertNotIn("fake_src:99", reply["answer"])
+        self.assertEqual([c["id"] for c in reply["citations"]], [captured_chunk_id["id"]])
+        self.assertIn("10000", reply["citations"][0]["snippet"])
+
+        # Verify persisted qa_runs audit record has tool_trace & stop_reason.
+        record = self.qa.run(self.member, reply["run_id"])
+        self.assertTrue(record["agent_loop"])
+        self.assertEqual(record["stop_reason"], "completed")
+        self.assertEqual(len(record["tool_trace"]), 3)
+        self.assertEqual(record["tool_trace"][0]["parallel_batch_size"], 2)
+        self.assertEqual(record["usage"]["total_tokens"], 590)
+        self.assertTrue(any(k == "progress" and d.get("tool_name") == "search_knowledge" for k, d in events))
+
+    def test_duplicate_tool_spin_triggers_force_finalize_without_tools(self):
+        def script(idx, task, messages, tools, cancel_token):
+            if idx in (0, 1):
+                # Identical tool call repeated on step 2 triggers duplicate_tool_loop!
+                return ToolTurnResult(
+                    content="",
+                    tool_calls=(ToolCallItem(f"dup_{idx}", "list_authorized_projects", "{}"),),
+                    finish_reason="tool_calls",
+                    usage={"total_tokens": 40},
+                )
+            self.assertEqual(task, "agent_finalize")
+            self.assertIsNone(tools)
+            return ToolTurnResult(
+                content="已列出您授权的项目：618大促上线。",
+                tool_calls=(),
+                finish_reason="stop",
+                usage={"total_tokens": 30},
+            )
+
+        self.model._script_fn = script
+        with patch.dict(os.environ, {"HARNESS_AGENT_LOOP": "1"}):
+            reply = self.chat.ask(self.member, self.team_id, "sess-spin", "我能看哪些项目？", "req-spin")
+        record = self.qa.run(self.member, reply["run_id"])
+        self.assertEqual(record["stop_reason"], "duplicate_tool_loop")
+        self.assertEqual(len(record["tool_trace"]), 1)  # Second duplicate call was blocked before executing!
+        self.assertIn("618大促上线", reply["answer"])
+
+    def test_self_healing_invalid_args_and_max_steps_finalize(self):
+        with self.store.database.connect() as conn:
+            rev = self.store.database.revision(conn)
+        ctx = ToolContext(
+            store=self.store,
+            retriever=self.qa.retriever,
+            actor=self.member,
+            snapshot=(rev, time.time()),
+            qa=self.qa,
+            team_id=self.team_id,
+        )
+
+        def script(idx, task, messages, tools, cancel_token):
+            if idx == 0:
+                # Bad arguments -> Executor returns retryable invalid_arguments observation.
+                return ToolTurnResult(
+                    content="",
+                    tool_calls=(ToolCallItem("bad_arg", "search_knowledge", '{"query":""}'),),
+                    finish_reason="tool_calls",
+                    usage={"total_tokens": 20},
+                )
+            if idx == 1:
+                obs = json.loads(messages[-1]["content"])
+                self.assertEqual(obs["error_code"], "invalid_arguments")
+                self.assertTrue(obs["retryable"])
+                return ToolTurnResult(
+                    content="",
+                    tool_calls=(ToolCallItem("ok_arg", "search_knowledge", json.dumps({"query": "预算", "project_ids": [self.proj_id]})),),
+                    finish_reason="tool_calls",
+                    usage={"total_tokens": 30},
+                )
+            self.assertEqual(task, "agent_finalize")
+            self.assertIsNone(tools)
+            cid = next(iter(ctx.evidence_pool.keys()))
+            return ToolTurnResult(
+                content=f"已根据证据确认预算为10000元 [{cid}]。",
+                tool_calls=(),
+                finish_reason="stop",
+                usage={"total_tokens": 25},
+            )
+
+        model = _ScriptedToolModel(script)
+        loop = BoundedAgentLoop(model, build_default_tool_registry(), config=AgentLoopConfig(max_steps=2))
+        res = loop.run(ctx, "查预算", catalog=[{"id": self.proj_id, "name": "618大促上线", "role": "member"}], server_time_cst="2026-12-27 14:00")
+        self.assertEqual(res.stop_reason, "max_steps")
+        self.assertEqual(res.status, "answered")
+        self.assertEqual(len(res.citation_ids), 1)
+        self.assertFalse(res.tool_trace[0]["ok"])
+        self.assertTrue(res.tool_trace[1]["ok"])
+
+    def test_explicit_cancel_releases_lease_immediately_and_preserves_session_integrity(self):
+        entered = threading.Event()
+
+        def blocking_script(idx, task, messages, tools, cancel_token):
+            if idx == 0:
+                entered.set()
+                # Wait until cancelled.
+                cancel_token.sleep(10.0)
+            return ToolTurnResult("第二问已正常回答。", (), "stop", {"total_tokens": 15})
+
+        self.model._script_fn = blocking_script
+        caught = []
+
+        def run_first():
+            try:
+                with patch.dict(os.environ, {"HARNESS_AGENT_LOOP": "1"}):
+                    self.chat.ask(self.member, self.team_id, "sess-cancel", "长耗时问题", "req-c1")
+            except TurnCancelledError as err:
+                caught.append(err.reason)
+
+        t = threading.Thread(target=run_first, daemon=True)
+        t.start()
+        self.assertTrue(entered.wait(timeout=3.0))
+
+        # Outsider/other user cannot cancel member's session.
+        resp_other = self.client.post(
+            f"/api/v1/chat/sessions/sess-cancel/cancel?team_id={self.team_id}",
+            headers={"Authorization": f"Bearer {self.owner_token}"},
+        )
+        self.assertEqual(resp_other.status_code, 404)
+
+        # Member cancels their own active turn cleanly.
+        started = time.perf_counter()
+        self.assertTrue(self.chat.cancel(self.member, self.team_id, "sess-cancel", request_id="req-c1"))
+        t.join(timeout=2.0)
+        self.assertFalse(t.is_alive())
+        self.assertLess(time.perf_counter() - started, 0.5)
+        self.assertEqual(caught, ["user_stopped"])
+
+        # Lease is released immediately -> follow-up question succeeds without 409!
+        self.model._script_fn = lambda *a: ToolTurnResult("你好，已恢复。", (), "stop", {"total_tokens": 15})
+        with patch.dict(os.environ, {"HARNESS_AGENT_LOOP": "1"}):
+            reply2 = self.chat.ask(self.member, self.team_id, "sess-cancel", "你好", "req-c2")
+        self.assertEqual(reply2["status"], "conversational")
+
+        # Audit table keeps cancelled run, while Chat.list() hides it from user-visible history.
+        with self.store.database.connect() as conn:
+            statuses = [
+                json.loads(r["record"])["status"]
+                for r in conn.execute("SELECT record FROM qa_runs WHERE actor_id = ? ORDER BY created_at", (self.member["id"],))
+            ]
+        self.assertIn("cancelled", statuses)
+        sessions = self.chat.list(self.member, self.team_id)
+        turns = next(s["turns"] for s in sessions if s["id"] == "sess-cancel")
+        self.assertEqual(len(turns), 1)
+        self.assertEqual(turns[0]["question"], "你好")
+
+    def test_sse_client_disconnect_propagates_cancellation_to_backend(self):
+        seen_token = {}
+        started = threading.Event()
+        exited = threading.Event()
+
+        def slow_ask(*_args, cancel_token, **_kwargs):
+            seen_token["token"] = cancel_token
+            started.set()
+            try:
+                cancel_token.sleep(10.0)
+            finally:
+                exited.set()
+
+        disconnected = False
+
+        async def is_disconnected():
+            return disconnected
+
+        router = chat_routes(SimpleNamespace(ask=slow_ask, cancel=lambda *a, **kw: False), lambda: None)
+        endpoint = next(route.endpoint for route in router.routes if route.path == "/chat/ask/stream")
+
+        async def check():
+            nonlocal disconnected
+            response = await endpoint(
+                Ask(team_id="t", session_id="s-disc", content="慢查询"),
+                SimpleNamespace(state=SimpleNamespace(request_id="req-disc"), is_disconnected=is_disconnected),
+                {},
+            )
+            frames = response.body_iterator
+
+            async def flip_disconnect():
+                while not started.is_set():
+                    await asyncio.sleep(0.01)
+                nonlocal disconnected
+                disconnected = True
+
+            trigger = asyncio.create_task(flip_disconnect())
+            collected = [frame async for frame in frames]
+            await trigger
+            return collected
+
+        asyncio.run(check())
+        self.assertTrue(seen_token["token"].is_cancelled())
+        self.assertEqual(seen_token["token"].reason, "client_disconnected")
+        self.assertTrue(exited.wait(timeout=1.0))
+
+
+if __name__ == "__main__":
+    unittest.main()

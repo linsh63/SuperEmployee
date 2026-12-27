@@ -783,14 +783,17 @@ class ChatModel:
     def complete(self, task, data):
         return self.complete_with_usage(task, data)[0]
 
-    def complete_with_usage(self, task, data):
-        return self.complete_json(task, PROMPTS[task], data, max_tokens=1500)
+    def complete_with_usage(self, task, data, *, cancel_token=None, client=None):
+        return self.complete_json(task, PROMPTS[task], data, max_tokens=1500,
+                                  cancel_token=cancel_token, client=client)
 
-    def stream_answer_with_usage(self, task, data, on_delta):
-        return self.complete_json(task, PROMPTS[task], data, max_tokens=1500, on_delta=on_delta)
+    def stream_answer_with_usage(self, task, data, on_delta, *, cancel_token=None, client=None):
+        return self.complete_json(task, PROMPTS[task], data, max_tokens=1500, on_delta=on_delta,
+                                  cancel_token=cancel_token, client=client)
 
-    def stream_answer_parts_with_usage(self, task, data, on_part):
-        return self.complete_json(task, PROMPTS[task], data, max_tokens=1500, on_part=on_part)
+    def stream_answer_parts_with_usage(self, task, data, on_part, *, cancel_token=None, client=None):
+        return self.complete_json(task, PROMPTS[task], data, max_tokens=1500, on_part=on_part,
+                                  cancel_token=cancel_token, client=client)
 
     def summarize_answer(self, question, answer):
         result, _ = self.complete_json("chat_summary", CHAT_SUMMARY_PROMPT,
