@@ -1,0 +1,832 @@
+"""Production Tool Registry wrapping SuperEmployee's ACL-governed retrieval, memory, and live-doc services."""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+import json
+from threading import Lock
+from time import time
+from typing import Any, Callable, Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from harness.backend.knowledge import iso_time
+from harness.backend.store import SHARED_PROJECT, StoreError
+from harness.operating_memory.catalog import CanonicalCatalog
+from harness.operating_memory.service import OperatingMemoryService
+from .cancellation import CancellationToken
+
+
+MAX_READ_SECTION_CHARS = 4000
+
+
+@dataclass
+class ToolContext:
+    """Per-turn execution context shared across tools with thread-safe evidence accumulation."""
+
+    store: Any
+    retriever: Any
+    actor: dict
+    snapshot: tuple[int, float]
+    qa: Any = None
+    team_id: str | None = None
+    allowed_projects: frozenset[str] | None = None
+    role_ceiling: dict[str, str] | None = None
+    cancel_token: CancellationToken | None = None
+    allow_write_tools: bool = False
+    evidence_pool: dict[str, dict] = field(default_factory=dict)
+    memory_sources: set[str] = field(default_factory=set)
+    retrieval_traces: list[dict] = field(default_factory=list)
+    _lock: Lock = field(default_factory=Lock, repr=False)
+
+    def raise_if_cancelled(self) -> None:
+        if self.cancel_token is not None:
+            self.cancel_token.raise_if_cancelled()
+
+    @contextmanager
+    def connect(self, *, write: bool = False):
+        """Open a SQLite connection wired to cancel_token via sqlite3 conn.interrupt()."""
+        self.raise_if_cancelled()
+        with self.store.database.connect(write=write) as connection:
+            if self.cancel_token is None:
+                yield connection
+            else:
+                def _interrupt() -> None:
+                    try:
+                        connection.interrupt()
+                    except Exception:
+                        pass
+
+                with self.cancel_token.register(_interrupt):
+                    self.raise_if_cancelled()
+                    yield connection
+
+    def register_evidence(self, items: list[dict]) -> list[str]:
+        """Thread-safely record retrieved evidence items and return newly added chunk IDs."""
+        new_ids: list[str] = []
+        with self._lock:
+            for item in items:
+                cid = item.get("id")
+                if not cid:
+                    continue
+                if cid not in self.evidence_pool:
+                    new_ids.append(cid)
+                self.evidence_pool[cid] = item
+        return new_ids
+
+    def register_memory_sources(self, source_ids: list[str] | set[str]) -> None:
+        with self._lock:
+            for sid in source_ids:
+                if isinstance(sid, str) and sid:
+                    self.memory_sources.add(sid)
+
+    def record_retrieval_trace(self, trace: dict) -> None:
+        with self._lock:
+            self.retrieval_traces.append(trace)
+
+    def effective_roles(self, connection) -> dict[str, str]:
+        roles = self.store._effective_project_roles(connection, self.actor, role_ceiling=self.role_ceiling)
+        if self.allowed_projects is not None:
+            roles = {pid: role for pid, role in roles.items() if pid in self.allowed_projects}
+        return roles
+
+    def actor_has_owner_role(self) -> bool:
+        with self.connect() as conn:
+            roles = self.effective_roles(conn)
+            return any(role == "owner" for role in roles.values())
+
+
+@dataclass(frozen=True)
+class ToolResult:
+    ok: bool
+    data: dict[str, Any] = field(default_factory=dict)
+    error_code: str | None = None
+    error_message: str | None = None
+    retryable: bool = False
+    new_evidence_ids: tuple[str, ...] = ()
+
+    def to_payload(self) -> dict[str, Any]:
+        if self.ok:
+            return {"ok": True, **self.data}
+        return {
+            "ok": False,
+            "error_code": self.error_code or "tool_failed",
+            "error": self.error_message or "工具执行失败",
+            "retryable": self.retryable,
+        }
+
+
+def _clean_json_schema(schema: dict[str, Any]) -> dict[str, Any]:
+    """Strip Pydantic title noise while preserving types, enums, descriptions, and bounds."""
+    cleaned = {k: v for k, v in schema.items() if k != "title"}
+    if "properties" in cleaned and isinstance(cleaned["properties"], dict):
+        cleaned["properties"] = {
+            prop: _clean_json_schema(val) if isinstance(val, dict) else val
+            for prop, val in cleaned["properties"].items()
+        }
+    if "items" in cleaned and isinstance(cleaned["items"], dict):
+        cleaned["items"] = _clean_json_schema(cleaned["items"])
+    return cleaned
+
+
+@dataclass(frozen=True)
+class ToolSpec:
+    name: str
+    description: str
+    args_model: type[BaseModel]
+    handler: Callable[[ToolContext, BaseModel], ToolResult]
+    concurrency_safe: bool = True
+    read_only: bool = True
+    requires_owner: bool = False
+    timeout_s: float = 15.0
+    max_output_chars: int = 3500
+
+    def to_openai_tool(self) -> dict[str, Any]:
+        parameters = _clean_json_schema(self.args_model.model_json_schema())
+        return {
+            "type": "function",
+            "function": {
+                "name": self.name,
+                "description": self.description,
+                "parameters": parameters,
+            },
+        }
+
+
+class ToolRegistry:
+    """Registry with two-layer authorization: list-time filtering and live execution verification."""
+
+    def __init__(self) -> None:
+        self._specs: dict[str, ToolSpec] = {}
+
+    def register(self, spec: ToolSpec) -> None:
+        self._specs[spec.name] = spec
+
+    def get(self, name: str) -> ToolSpec | None:
+        return self._specs.get(name)
+
+    def all_specs(self) -> list[ToolSpec]:
+        return list(self._specs.values())
+
+    def list_specs(self, ctx: ToolContext, *, allowed_names: set[str] | None = None) -> list[ToolSpec]:
+        """Layer 1 ACL: filter visible tool declarations before sending schemas to the LLM."""
+        has_owner = None
+        visible: list[ToolSpec] = []
+        for spec in self._specs.values():
+            if allowed_names is not None and spec.name not in allowed_names:
+                continue
+            if not spec.read_only and not ctx.allow_write_tools:
+                continue
+            if spec.requires_owner:
+                if has_owner is None:
+                    has_owner = ctx.actor_has_owner_role()
+                if not has_owner:
+                    continue
+            visible.append(spec)
+        return visible
+
+    def to_openai_tools(self, ctx: ToolContext, *, allowed_names: set[str] | None = None) -> list[dict[str, Any]]:
+        return [spec.to_openai_tool() for spec in self.list_specs(ctx, allowed_names=allowed_names)]
+
+    def check_execution_permission(self, spec: ToolSpec, ctx: ToolContext) -> tuple[bool, str | None]:
+        """Layer 2 ACL: re-verify live authorization right before executing any tool call."""
+        if not spec.read_only and not ctx.allow_write_tools:
+            return False, "当前会话未开启写工具权限"
+        if spec.requires_owner and not ctx.actor_has_owner_role():
+            return False, "仅项目 Owner 可调用该治理写入工具"
+        return True, None
+
+
+# ---------------------------------------------------------------------------
+# Tool argument schemas (strict Pydantic validation for LLM self-healing)
+# ---------------------------------------------------------------------------
+
+class ListProjectsArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    keyword: str | None = Field(default=None, max_length=120, description="可选的项目名称关键词过滤")
+
+
+class SearchKnowledgeArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    query: str = Field(min_length=1, max_length=500, description="检索问题或关键词")
+    project_ids: list[str] = Field(min_length=1, max_length=20, description="目标项目 ID 列表（须来自授权目录）")
+    channel: Literal["all", "knowledge", "decisions", "pending_changes", "discussion"] = Field(
+        default="all",
+        description="检索通道：all(综合)、knowledge(正式文档)、decisions(已确认决策)、pending_changes(待审变更)、discussion(群聊讨论)",
+    )
+    limit: int = Field(default=8, ge=1, le=12, description="返回证据切片数量上限（1-12）")
+
+
+class LookupEntityMemoryArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    query: str = Field(min_length=1, max_length=300, description="要查询的规范实体名、规则或变更主题")
+    project_ids: list[str] = Field(min_length=1, max_length=20, description="限定查询的项目 ID 列表")
+    include_hops: int = Field(default=2, ge=0, le=2, description="因果依赖图扩展跳数（0-2）")
+    limit: int = Field(default=6, ge=1, le=10, description="最多返回的实体数（1-10）")
+
+
+class ReadSourceSectionArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    source_id: str = Field(min_length=1, max_length=128, description="资料 source_id")
+    char_start: int = Field(default=0, ge=0, description="起始字符偏移（含）")
+    char_end: int | None = Field(default=None, ge=1, description="结束字符偏移（不含），单次最多读取 4000 字符")
+
+
+class ListStaleDocsArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    project_id: str | None = Field(default=None, max_length=128, description="可选的项目 ID 过滤")
+    limit: int = Field(default=10, ge=1, le=20, description="返回过时文档数量上限")
+
+
+class ProposeDocRevisionArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    item_id: str = Field(min_length=1, max_length=128, description="待修订 Space 文档的 item_id 或 source_id")
+    reason: str = Field(default="", max_length=500, description="简短的修订背景说明")
+
+
+# ---------------------------------------------------------------------------
+# Tool handlers (wrapping real SuperEmployee production services + live ACL)
+# ---------------------------------------------------------------------------
+
+def _handle_list_projects(ctx: ToolContext, args: ListProjectsArgs) -> ToolResult:
+    ctx.raise_if_cancelled()
+    with ctx.connect() as conn:
+        roles = ctx.effective_roles(conn)
+        if not roles:
+            return ToolResult(ok=True, data={"projects": []})
+        ph = ", ".join("?" for _ in roles)
+        rows = conn.execute(
+            f"SELECT id, name FROM projects WHERE id IN ({ph}) ORDER BY name ASC, id ASC",
+            tuple(roles.keys()),
+        ).fetchall()
+    keyword = (args.keyword or "").strip().casefold()
+    projects = []
+    for row in rows:
+        item = {"id": row["id"], "name": row["name"], "role": roles[row["id"]]}
+        if keyword and keyword not in row["name"].casefold() and keyword not in row["id"].casefold():
+            continue
+        projects.append(item)
+    return ToolResult(ok=True, data={"projects": projects, "total": len(projects)})
+
+
+def _handle_search_knowledge(ctx: ToolContext, args: SearchKnowledgeArgs) -> ToolResult:
+    ctx.raise_if_cancelled()
+    requested = list(dict.fromkeys(args.project_ids))
+    with ctx.connect() as conn:
+        roles = ctx.effective_roles(conn)
+        unauthorized = [pid for pid in requested if pid not in roles]
+    if unauthorized:
+        return ToolResult(
+            ok=False,
+            error_code="permission_denied",
+            error_message="包含无权访问或不存在的项目 ID，请先调用 list_authorized_projects 核对授权项目列表。",
+            retryable=True,
+        )
+    ctx.raise_if_cancelled()
+    evidence, trace = ctx.retriever.search(
+        ctx.actor,
+        requested,
+        args.query,
+        limit=args.limit,
+        snapshot=ctx.snapshot,
+        channel=args.channel,
+        role_ceiling=ctx.role_ceiling,
+    )
+    ctx.raise_if_cancelled()
+    new_ids = ctx.register_evidence(evidence)
+    ctx.record_retrieval_trace(trace)
+    if trace.get("memory_sources"):
+        ctx.register_memory_sources(trace["memory_sources"])
+
+    # Attach character span info when available so Agent can follow up with read_source_section.
+    spans: dict[str, tuple[int | None, int | None]] = {}
+    if evidence:
+        chunk_ids = [item["id"] for item in evidence]
+        with ctx.connect() as conn:
+            ph = ", ".join("?" for _ in chunk_ids)
+            for row in conn.execute(
+                f"SELECT id, char_start, char_end FROM qa_chunks WHERE id IN ({ph})",
+                tuple(chunk_ids),
+            ).fetchall():
+                spans[row["id"]] = (row["char_start"], row["char_end"])
+
+    cards = []
+    for item in evidence:
+        char_start, char_end = spans.get(item["id"], (None, None))
+        card: dict[str, Any] = {
+            "chunk_id": item["id"],
+            "source_id": item["source_id"],
+            "project_id": item["project_id"],
+            "locator": item.get("locator") or "",
+            "text": (item.get("text") or "")[:900],
+        }
+        if char_start is not None and char_end is not None:
+            card["char_start"] = char_start
+            card["char_end"] = char_end
+        if item.get("governance"):
+            card["governance"] = item["governance"]
+        if item.get("source_review_state"):
+            card["source_review_state"] = item["source_review_state"]
+        cards.append(card)
+    return ToolResult(
+        ok=True,
+        data={
+            "project_ids": requested,
+            "channel": args.channel,
+            "count": len(cards),
+            "evidence": cards,
+        },
+        new_evidence_ids=tuple(new_ids),
+    )
+
+
+def _handle_lookup_entity_memory(ctx: ToolContext, args: LookupEntityMemoryArgs) -> ToolResult:
+    ctx.raise_if_cancelled()
+    requested = list(dict.fromkeys(args.project_ids))
+    snap_revision, snap_at = ctx.snapshot
+    service = OperatingMemoryService(ctx.store)
+    catalog = CanonicalCatalog(ctx.store, service)
+    embedder = getattr(ctx.retriever, "embedder", None)
+
+    entities_out: list[dict[str, Any]] = []
+    conflicts_out: list[dict[str, Any]] = []
+    impact_edges_out: list[dict[str, Any]] = []
+    disclosed_sources: set[str] = set()
+    seen_entity_ids: set[str] = set()
+    seen_conflict_ids: set[str] = set()
+
+    with ctx.connect() as conn:
+        roles = ctx.effective_roles(conn)
+        unauthorized = [pid for pid in requested if pid not in roles]
+        if unauthorized:
+            return ToolResult(
+                ok=False,
+                error_code="permission_denied",
+                error_message="包含无权访问的项目 ID，请先调用 list_authorized_projects 确认范围。",
+                retryable=True,
+            )
+
+        for pid in requested:
+            ctx.raise_if_cancelled()
+            role = roles[pid]
+            for vis in service._allowed_visibilities(role):
+                hits = catalog.search_entities(
+                    conn,
+                    ctx.actor,
+                    pid,
+                    vis,
+                    args.query,
+                    embedder=embedder,
+                    limit=args.limit,
+                    snapshot_at=snap_at,
+                    role_ceiling=ctx.role_ceiling,
+                    snapshot_revision=snap_revision,
+                )
+                for ent in hits:
+                    eid = ent["id"]
+                    if eid in seen_entity_ids:
+                        continue
+                    seen_entity_ids.add(eid)
+                    # Collect live + superseded history edges strictly visible at snapshot.
+                    edge_rows = conn.execute(
+                        """
+                        SELECT * FROM memory_edges
+                        WHERE project_id = ? AND visibility = ?
+                          AND (subject_entity_id = ? OR object_entity_id = ?)
+                          AND created_revision <= ?
+                          AND (expired_revision IS NULL OR expired_revision > ?)
+                        ORDER BY CASE authority_status WHEN 'approved' THEN 0 WHEN 'proposed' THEN 1 ELSE 2 END,
+                                 valid_at DESC, created_at DESC
+                        LIMIT 16
+                        """,
+                        (pid, vis, eid, eid, snap_revision, snap_revision),
+                    ).fetchall()
+                    states = []
+                    matched_edge_ids = []
+                    for edge in edge_rows:
+                        if edge["valid_at"] > snap_at:
+                            continue
+                        vis_sources = service._edge_sources_visible(
+                            conn, ctx.actor["id"], edge, snapshot_revision=snap_revision
+                        )
+                        if not vis_sources:
+                            continue
+                        src_ids = [s["source_id"] for s in vis_sources]
+                        chunk_ids: list[str] = []
+                        for s in vis_sources:
+                            chunk_ids.extend(json.loads(s.get("chunk_ids_json") or "[]"))
+                        disclosed_sources.update(src_ids)
+                        matched_edge_ids.append(edge["id"])
+                        effective = edge["authority_status"]
+                        if edge["valid_until"] is not None and snap_at >= edge["valid_until"]:
+                            effective = "expired_ttl"
+                        elif edge["invalid_at"] is not None and snap_at >= edge["invalid_at"]:
+                            effective = "superseded"
+                        elif edge["dependency_state"] == "stale_recheck":
+                            effective = "stale_recheck"
+                        state_entry: dict[str, Any] = {
+                            "edge_id": edge["id"],
+                            "relation": edge["relation"],
+                            "predicate_kind": edge["predicate_kind"],
+                            "value": edge["value_text"][:200],
+                            "status": effective,
+                            "valid_at": iso_time(edge["valid_at"]),
+                            "source_ids": list(dict.fromkeys(src_ids)),
+                            "chunk_ids": list(dict.fromkeys(chunk_ids))[:4],
+                        }
+                        if edge["condition_text"]:
+                            state_entry["condition"] = edge["condition_text"][:120]
+                        if edge["valid_until"] is not None:
+                            state_entry["valid_until"] = iso_time(edge["valid_until"])
+                        if edge["supersedes_edge_id"]:
+                            state_entry["supersedes_edge_id"] = edge["supersedes_edge_id"]
+                        states.append(state_entry)
+
+                    entities_out.append({
+                        "entity_id": eid,
+                        "project_id": pid,
+                        "name": ent["name"],
+                        "entity_type": ent["entity_type"],
+                        "lifecycle_status": ent.get("lifecycle_status", "active"),
+                        "aliases": ent.get("aliases", [])[:6],
+                        "states": states[:8],
+                    })
+
+                    # Pull open conflicts linked to these visible edges.
+                    if matched_edge_ids:
+                        ph = ", ".join("?" for _ in matched_edge_ids)
+                        crows = conn.execute(
+                            f"""
+                            SELECT * FROM memory_conflicts
+                            WHERE project_id = ? AND visibility = ? AND status = 'open'
+                              AND created_at <= ?
+                              AND (trigger_edge_id IN ({ph}) OR affected_edge_id IN ({ph}))
+                            ORDER BY hop_distance ASC, created_at DESC
+                            LIMIT 8
+                            """,
+                            (pid, vis, snap_at, *matched_edge_ids, *matched_edge_ids),
+                        ).fetchall()
+                        for crow in crows:
+                            if crow["id"] in seen_conflict_ids:
+                                continue
+                            pair = service._conflict_visible(
+                                conn, ctx.actor["id"], crow, snapshot_revision=snap_revision
+                            )
+                            if pair is None:
+                                continue
+                            trig_edge, _ = pair
+                            trig_srcs = service._edge_sources_visible(
+                                conn, ctx.actor["id"], trig_edge, snapshot_revision=snap_revision
+                            )
+                            if not trig_srcs:
+                                continue
+                            seen_conflict_ids.add(crow["id"])
+                            src_ids = list(dict.fromkeys([*(s["source_id"] for s in trig_srcs), crow["affected_source_id"]]))
+                            disclosed_sources.update(src_ids)
+                            conflicts_out.append({
+                                "conflict_id": crow["id"],
+                                "project_id": pid,
+                                "kind": crow["conflict_kind"],
+                                "hop_distance": crow["hop_distance"],
+                                "summary": crow["summary"][:240],
+                                "source_ids": src_ids,
+                            })
+
+                    # Optional 1-2 hop downstream dependency walk strictly inside same partition.
+                    if args.include_hops > 0:
+                        frontier = {eid}
+                        visited_hop = {eid}
+                        for hop in range(1, args.include_hops + 1):
+                            if not frontier:
+                                break
+                            fph = ", ".join("?" for _ in frontier)
+                            dep_rows = conn.execute(
+                                f"""
+                                SELECT e.*, subj.name AS subject_name, obj.name AS object_name
+                                FROM memory_edges e
+                                JOIN memory_entities subj ON subj.id = e.subject_entity_id
+                                LEFT JOIN memory_entities obj ON obj.id = e.object_entity_id
+                                WHERE e.project_id = ? AND e.visibility = ?
+                                  AND e.predicate_kind = 'depends_on'
+                                  AND e.authority_status IN ('approved', 'proposed')
+                                  AND e.created_revision <= ?
+                                  AND (e.expired_revision IS NULL OR e.expired_revision > ?)
+                                  AND e.object_entity_id IN ({fph})
+                                LIMIT 12
+                                """,
+                                (pid, vis, snap_revision, snap_revision, *frontier),
+                            ).fetchall()
+                            next_frontier = set()
+                            for dep in dep_rows:
+                                vis_srcs = service._edge_sources_visible(
+                                    conn, ctx.actor["id"], dep, snapshot_revision=snap_revision
+                                )
+                                if not vis_srcs:
+                                    continue
+                                src_ids = [s["source_id"] for s in vis_srcs]
+                                disclosed_sources.update(src_ids)
+                                impact_edges_out.append({
+                                    "hop": hop,
+                                    "project_id": pid,
+                                    "dependent_entity": dep["subject_name"],
+                                    "depends_on": dep["object_name"] or dep["value_text"][:80],
+                                    "dependency_state": dep["dependency_state"],
+                                    "value": dep["value_text"][:160],
+                                    "source_ids": list(dict.fromkeys(src_ids)),
+                                })
+                                if dep["subject_entity_id"] not in visited_hop:
+                                    visited_hop.add(dep["subject_entity_id"])
+                                    next_frontier.add(dep["subject_entity_id"])
+                            frontier = next_frontier
+                    if len(entities_out) >= args.limit:
+                        break
+            if len(entities_out) >= args.limit:
+                break
+
+    ctx.register_memory_sources(disclosed_sources)
+    marker_ids = tuple(f"memory_entity:{e['entity_id']}" for e in entities_out) + tuple(
+        f"memory_conflict:{c['conflict_id']}" for c in conflicts_out
+    )
+    return ToolResult(
+        ok=True,
+        data={
+            "entities": entities_out,
+            "open_conflicts": conflicts_out[:8],
+            "downstream_dependencies": impact_edges_out[:8],
+        },
+        new_evidence_ids=marker_ids,
+    )
+
+
+def _handle_read_source_section(ctx: ToolContext, args: ReadSourceSectionArgs) -> ToolResult:
+    ctx.raise_if_cancelled()
+    with ctx.connect() as conn:
+        roles = ctx.effective_roles(conn)
+        try:
+            source = ctx.store._source(conn, ctx.actor, args.source_id)
+        except StoreError as error:
+            if error.status in (403, 404):
+                return ToolResult(
+                    ok=False,
+                    error_code="not_found",
+                    error_message="资料不存在或无访问权限。",
+                    retryable=False,
+                )
+            raise
+        if source["status"] != "ready" or source["project_id"] not in roles:
+            return ToolResult(
+                ok=False,
+                error_code="permission_denied",
+                error_message="该资料当前不可访问或不在本会话授权范围内。",
+                retryable=False,
+            )
+        if source["visibility"] == "owners" and roles[source["project_id"]] != "owner":
+            return ToolResult(
+                ok=False,
+                error_code="permission_denied",
+                error_message="无权查看仅 Owner 可见资料。",
+                retryable=False,
+            )
+        try:
+            full_text = ctx.store.blobs.path(source["digest"]).read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            return ToolResult(
+                ok=False,
+                error_code="tool_failed",
+                error_message="无法读取该资料的文本内容。",
+                retryable=False,
+            )
+
+        total = len(full_text)
+        start = min(args.char_start, total)
+        requested_end = args.char_end if args.char_end is not None else start + MAX_READ_SECTION_CHARS
+        end = min(total, max(start, min(requested_end, start + MAX_READ_SECTION_CHARS)))
+        excerpt = full_text[start:end]
+
+        # Find overlapping chunks and register them into evidence_pool so citations remain grounded.
+        rows = conn.execute(
+            """
+            SELECT c.id, c.source_id, c.ordinal, c.body, c.char_start, c.char_end
+            FROM qa_chunks c
+            WHERE c.source_id = ?
+              AND ((c.char_start IS NOT NULL AND c.char_end IS NOT NULL AND c.char_start < ? AND c.char_end > ?)
+                   OR c.ordinal = 1)
+            ORDER BY c.ordinal ASC
+            LIMIT 6
+            """,
+            (source["id"], end, start),
+        ).fetchall()
+        app_rows = conn.execute(
+            "SELECT project_id FROM source_applicability WHERE source_id = ?",
+            (source["id"],),
+        ).fetchall()
+        applicable = [r["project_id"] for r in app_rows] or [source["project_id"]]
+        ver_row = conn.execute(
+            "SELECT version_id FROM knowledge_publications WHERE source_id = ? ORDER BY published_at DESC LIMIT 1",
+            (source["id"],),
+        ).fetchone()
+        kv_id = ver_row["version_id"] if ver_row else None
+
+    chunk_items = [
+        {
+            "id": row["id"],
+            "source_id": source["id"],
+            "project_id": source["project_id"],
+            "locator": f"{source['name']}#chunk-{row['ordinal']}",
+            "text": row["body"],
+            "applicable_project_ids": applicable,
+            "knowledge_version_id": kv_id,
+        }
+        for row in rows
+    ]
+    new_ids = ctx.register_evidence(chunk_items)
+    ctx.register_memory_sources({source["id"]})
+    return ToolResult(
+        ok=True,
+        data={
+            "source_id": source["id"],
+            "name": source["name"],
+            "project_id": source["project_id"],
+            "char_start": start,
+            "char_end": end,
+            "total_chars": total,
+            "has_more": end < total,
+            "next_char_start": end if end < total else None,
+            "chunk_ids": [item["id"] for item in chunk_items],
+            "content": excerpt,
+        },
+        new_evidence_ids=tuple(new_ids),
+    )
+
+
+def _handle_list_stale_docs(ctx: ToolContext, args: ListStaleDocsArgs) -> ToolResult:
+    ctx.raise_if_cancelled()
+    if not ctx.team_id or ctx.qa is None:
+        return ToolResult(
+            ok=False,
+            error_code="tool_failed",
+            error_message="当前上下文未绑定团队工作区，无法查询活文档治理队列。",
+            retryable=False,
+        )
+    from harness.governance.views import GovernanceViews
+
+    views = GovernanceViews(ctx.store, ctx.qa)
+    try:
+        queue = views.queue(ctx.actor, ctx.team_id, project_id=args.project_id, kind="docs")
+    except StoreError as error:
+        return ToolResult(
+            ok=False,
+            error_code="permission_denied" if error.status in (403, 404) else error.code,
+            error_message="无权查看指定项目的文档治理状态。",
+            retryable=False,
+        )
+
+    docs_out = []
+    disclosed: set[str] = set()
+    for doc in queue["docs"][: args.limit]:
+        disclosed.update(doc.get("source_ids") or ())
+        docs_out.append({
+            "item_id": doc["id"],
+            "title": doc["title"],
+            "project_ids": doc["project_ids"],
+            "severity": doc["severity"],
+            "issue_count": doc["issue_count"],
+            "superseded_count": len(doc.get("superseded") or ()),
+            "stale_recheck_count": len(doc.get("stale_recheck") or ()),
+            "conflict_count": doc.get("open_conflict_count", 0),
+            "draft_count": len(doc.get("drafts") or ()),
+            "can_edit": doc.get("can_edit", False),
+        })
+    ctx.register_memory_sources(disclosed)
+    return ToolResult(
+        ok=True,
+        data={"doc_count": queue["doc_count"], "docs": docs_out},
+        new_evidence_ids=tuple(f"stale_doc:{d['item_id']}" for d in docs_out),
+    )
+
+
+def _handle_propose_doc_revision(ctx: ToolContext, args: ProposeDocRevisionArgs) -> ToolResult:
+    """Controlled staged write tool: strictly owner-only, produces a staged Unified Diff draft."""
+    ctx.raise_if_cancelled()
+    if ctx.qa is None:
+        return ToolResult(
+            ok=False,
+            error_code="tool_failed",
+            error_message="活文档编译服务未初始化。",
+            retryable=False,
+        )
+    from harness.governance.live_docs import SpaceLiveDocService
+
+    # Live owner verification on every scope of the target document before compiling.
+    live_docs = SpaceLiveDocService(ctx.store, ctx.qa)
+    with ctx.connect() as conn:
+        roles = ctx.effective_roles(conn)
+        try:
+            doc, _item = live_docs.document(conn, ctx.actor, args.item_id, edit=True)
+        except StoreError as error:
+            return ToolResult(
+                ok=False,
+                error_code="permission_denied" if error.status in (403, 404) else error.code,
+                error_message=f"无法为该文档起草修订（{error.code}）。",
+                retryable=False,
+            )
+        if not doc["project_ids"] or any(roles.get(pid) != "owner" for pid in doc["project_ids"]):
+            return ToolResult(
+                ok=False,
+                error_code="permission_denied",
+                error_message="仅具备该文档全部归属项目 Owner 权限的用户才可起草活文档修订。",
+                retryable=False,
+            )
+
+    ctx.raise_if_cancelled()
+    try:
+        draft = live_docs.compile_revision_draft(ctx.actor, args.item_id, origin_mode="manual")
+    except StoreError as error:
+        return ToolResult(
+            ok=False,
+            error_code=error.code,
+            error_message=f"生成修订草案失败：{error.code}",
+            retryable=error.status in (502, 503),
+        )
+    return ToolResult(
+        ok=True,
+        data={
+            "draft_id": draft["id"],
+            "item_id": draft["item_id"],
+            "title": draft["title"],
+            "base_version": draft["base_version"],
+            "status": draft["status"],
+            "summary": draft["summary"],
+            "diff_preview": (draft.get("diff_text") or "")[:1500],
+            "note": "已生成暂存态修订草案，等待人工审核确认后才会升版生效。",
+        },
+        new_evidence_ids=(f"draft:{draft['id']}",),
+    )
+
+
+def build_default_tool_registry() -> ToolRegistry:
+    """Create the default 6-tool production registry for SuperEmployee."""
+    registry = ToolRegistry()
+    registry.register(ToolSpec(
+        name="list_authorized_projects",
+        description="列出当前用户有权限访问的所有项目 ID、名称及角色。当用户提到项目简称、不确定项目 ID 或需要确认范围时先调用。",
+        args_model=ListProjectsArgs,
+        handler=_handle_list_projects,
+        concurrency_safe=True,
+        read_only=True,
+        timeout_s=5.0,
+        max_output_chars=2000,
+    ))
+    registry.register(ToolSpec(
+        name="search_knowledge",
+        description="在授权项目范围内执行混合检索（BM25+向量+重排+过时口径治理装配），返回带 chunk_id、原文偏移与治理状态的证据切片。支持多跳补搜和按通道过滤。",
+        args_model=SearchKnowledgeArgs,
+        handler=_handle_search_knowledge,
+        concurrency_safe=True,
+        read_only=True,
+        timeout_s=15.0,
+        max_output_chars=4200,
+    ))
+    registry.register(ToolSpec(
+        name="lookup_entity_memory",
+        description="查询企业双时态语义记忆图谱：返回实体的当前生效口径、历史 superseded 覆盖链、TTL 有效期、未决冲突及 1-2 跳 depends_on 因果联动影响。",
+        args_model=LookupEntityMemoryArgs,
+        handler=_handle_lookup_entity_memory,
+        concurrency_safe=True,
+        read_only=True,
+        timeout_s=10.0,
+        max_output_chars=3600,
+    ))
+    registry.register(ToolSpec(
+        name="read_source_section",
+        description="按字符偏移分段精确读取指定资料 source_id 的原文上下文。当检索切片被截断、表格缺少表头/汇总行或需要核对完整条款时调用。",
+        args_model=ReadSourceSectionArgs,
+        handler=_handle_read_source_section,
+        concurrency_safe=True,
+        read_only=True,
+        timeout_s=8.0,
+        max_output_chars=4500,
+    ))
+    registry.register(ToolSpec(
+        name="list_stale_docs",
+        description="查询团队或指定项目下已过时、存在规则冲突或待治理的 Space 活文档队列。",
+        args_model=ListStaleDocsArgs,
+        handler=_handle_list_stale_docs,
+        concurrency_safe=True,
+        read_only=True,
+        timeout_s=10.0,
+        max_output_chars=3000,
+    ))
+    registry.register(ToolSpec(
+        name="propose_doc_revision",
+        description="【仅 Owner】为存在过时规则的 Space 文档生成暂存态 Unified Diff 修订草案（绝不直接覆盖正式文档，仍需人工审阅或合规门禁放行）。",
+        args_model=ProposeDocRevisionArgs,
+        handler=_handle_propose_doc_revision,
+        concurrency_safe=False,
+        read_only=False,
+        requires_owner=True,
+        timeout_s=45.0,
+        max_output_chars=3000,
+    ))
+    return registry
