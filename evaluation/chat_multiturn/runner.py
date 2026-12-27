@@ -48,9 +48,12 @@ def build_run_manifest(bundle):
         dirty=bool(subprocess.check_output(['git','diff','--name-only','HEAD'],cwd=root,text=True).strip())
     except (OSError,subprocess.CalledProcessError):
         git_sha=None;dirty=None
-    paths=sorted([*(root/'harness').rglob('*.py'),*(p for directory in ('evaluation/chat_multiturn',
-                                   'evaluation/m4','evaluation/m5_mixed')
-                 for p in (root/directory).glob('*.py'))])
+    paths=sorted([
+        *(root/'harness').rglob('*.py'),
+        *(root/'harness'/'agent'/'skills').rglob('*.md'),
+        *(p for directory in ('evaluation/chat_multiturn', 'evaluation/m4', 'evaluation/m5_mixed')
+          for p in (root/directory).glob('*.py')),
+    ])
     source={str(p.relative_to(root)):sha256(p.read_bytes()).hexdigest() for p in paths}
     data={str(p.relative_to(bundle)):sha256(p.read_bytes()).hexdigest() for p in sorted(bundle.rglob('*'))
           if p.is_file() and not p.is_symlink()}

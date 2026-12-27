@@ -156,6 +156,8 @@ class ToolContext:
     allowed_projects: frozenset[str] | None = None
     role_ceiling: dict[str, str] | None = None
     cancel_token: CancellationToken | None = None
+    conversation_id: str | None = None
+    lease_token: str | None = None
     allow_write_tools: bool = False
     now: float = field(default_factory=time)
     requested_time: bool = False
@@ -524,6 +526,12 @@ class ListProjectsArgs(BaseModel):
     keyword: str | None = Field(default=None, max_length=120, description="可选的项目名称关键词过滤")
 
 
+class LocateRelevantProjectsArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    query: str = Field(min_length=2, max_length=300, description="包含具体业务对象、活动玩法或制度关键词的探针查询")
+    limit_projects: int = Field(default=5, ge=1, le=8, description="最多返回的候选项目数量（1-8）")
+
+
 class SearchKnowledgeArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
     query: str = Field(min_length=1, max_length=500, description="检索问题或关键词")
@@ -659,6 +667,110 @@ def _handle_list_projects(ctx: ToolContext, args: ListProjectsArgs) -> ToolResul
             continue
         projects.append(item)
     return ToolResult(ok=True, data={"projects": projects, "total": len(projects)})
+
+
+def _handle_locate_relevant_projects(ctx: ToolContext, args: LocateRelevantProjectsArgs) -> ToolResult:
+    """Lightweight cross-project scope probe with global relevance filtering (titles/metadata only, never leaks body text)."""
+    ctx.raise_if_cancelled()
+    with ctx.connect() as conn:
+        roles = ctx.effective_roles(conn)
+        if not roles:
+            return ToolResult(ok=True, data={"matched_projects": [], "total_matched": 0})
+        ph = ", ".join("?" for _ in roles)
+        name_map = {
+            row["id"]: row["name"]
+            for row in conn.execute(f"SELECT id, name FROM projects WHERE id IN ({ph})", tuple(roles.keys())).fetchall()
+        }
+    prepared = ctx.retriever.prepare_query(args.query)
+    per_project: dict[str, dict[str, Any]] = {}
+    pool_candidates: list[dict[str, Any]] = []
+    base_scores: dict[str, float] = {}
+    seen_cids: set[str] = set()
+
+    for pid in sorted(roles.keys(), key=lambda p: (p == SHARED_PROJECT, name_map.get(p, p))):
+        ctx.raise_if_cancelled()
+        evidence, trace = ctx.retriever.search(
+            ctx.actor,
+            [pid],
+            args.query,
+            limit=2,
+            snapshot=ctx.snapshot,
+            channel="all",
+            prepared=prepared,
+            probe=True,
+            role_ceiling=ctx.role_ceiling,
+        )
+        # Only attribute direct hits owned by `pid` (never let inherited shared clauses falsely claim a specific project).
+        direct = [item for item in evidence if item.get("project_id") == pid]
+        if not direct:
+            continue
+        lexical_set = set(trace.get("lexical_ids") or ())
+        lex_hits = [item for item in direct if item["id"] in lexical_set]
+        per_project[pid] = {
+            "project_id": pid,
+            "project_name": name_map.get(pid, pid),
+            "direct": direct,
+            "lexical_hits": len(lex_hits),
+        }
+        for item in direct:
+            cid = item["id"]
+            if cid not in seen_cids:
+                seen_cids.add(cid)
+                pool_candidates.append(item)
+                base_scores[cid] = 1.0 if cid in lexical_set else 0.2
+
+    if not per_project:
+        return ToolResult(ok=True, data={"query": args.query, "total_matched": 0, "matched_projects": []})
+
+    # Globally rank candidate chunks across projects so irrelevant projects with weak dense hits are dropped.
+    # Prioritize lexical hits if total probe candidates exceed 28.
+    pool_candidates.sort(key=lambda item: (-base_scores[item["id"]], item["id"]))
+    rerank_slice = pool_candidates[:28]
+    _ranked, scores, reranked = ctx.retriever._rerank(args.query, rerank_slice, base_scores)
+
+    scored_projects: list[dict[str, Any]] = []
+    any_lexical = any(entry["lexical_hits"] > 0 for entry in per_project.values())
+    for pid, entry in per_project.items():
+        if not reranked and any_lexical and entry["lexical_hits"] == 0:
+            continue
+        best_score = max((scores.get(item["id"], base_scores.get(item["id"], 0.0)) for item in entry["direct"]), default=0.0)
+        if reranked and best_score < 0.45 and entry["lexical_hits"] == 0:
+            continue
+        ordered_direct = sorted(
+            entry["direct"],
+            key=lambda item: (-scores.get(item["id"], base_scores.get(item["id"], 0.0)), item["id"]),
+        )
+        titles = list(dict.fromkeys(
+            (item.get("name") or item.get("locator") or "").split("#", 1)[0].strip()
+            for item in ordered_direct
+            if (item.get("name") or item.get("locator"))
+        ))[:2]
+        scored_projects.append({
+            "project_id": pid,
+            "project_name": entry["project_name"],
+            "hit_count": len(entry["direct"]),
+            "lexical_hits": entry["lexical_hits"],
+            "relevance_score": round(best_score, 3),
+            "matched_titles": titles,
+        })
+
+    scored_projects.sort(
+        key=lambda item: (-item["relevance_score"], -item["lexical_hits"], item["project_id"] == SHARED_PROJECT, item["project_name"])
+    )
+    if reranked and len(scored_projects) > 1 and scored_projects[0]["relevance_score"] >= 0.65:
+        floor = max(0.45, scored_projects[0]["relevance_score"] - 0.30)
+        scored_projects = [item for item in scored_projects if item["relevance_score"] >= floor]
+
+    top_hits = scored_projects[: args.limit_projects]
+    return ToolResult(
+        ok=True,
+        data={
+            "query": args.query,
+            "total_matched": len(scored_projects),
+            "matched_projects": top_hits,
+            "note": "此探针仅用于定位项目范围，未加载正文证据；锁定唯一项目后请调用 search_knowledge 检索取证，若多个具体项目均相关请调用 ask_clarification。",
+        },
+    )
 
 
 def _format_governance_for_agent(gov: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
@@ -1407,8 +1519,30 @@ def _handle_propose_doc_revision(ctx: ToolContext, args: ProposeDocRevisionArgs)
             )
 
     ctx.raise_if_cancelled()
+
+    def _chat_lease_and_owner_fence(conn) -> None:
+        live_roles = ctx.effective_roles(conn)
+        if not doc["project_ids"] or any(live_roles.get(pid) != "owner" for pid in doc["project_ids"]):
+            raise StoreError(403, "owner_required")
+        if ctx.conversation_id and ctx.conversation_id.startswith("chat:") and ctx.lease_token:
+            owned = conn.execute(
+                """SELECT 1 FROM chat_sessions WHERE conversation_id = ? AND actor_id = ?
+                   AND deleted_at IS NULL AND lease_token = ? AND lease_until > ?""",
+                (ctx.conversation_id, ctx.actor["id"], ctx.lease_token, time()),
+            ).fetchone()
+            if owned is None:
+                raise StoreError(409, "chat_lease_lost")
+
     try:
-        draft = live_docs.compile_revision_draft(ctx.actor, args.item_id, origin_mode="manual")
+        draft = live_docs.compile_revision_draft(
+            ctx.actor,
+            args.item_id,
+            origin_mode="manual",
+            cancel_token=ctx.cancel_token,
+            allowed_projects=frozenset(roles.keys()),
+            role_ceiling=ctx.role_ceiling,
+            chat_fence=_chat_lease_and_owner_fence,
+        )
     except StoreError as error:
         return ToolResult(
             ok=False,
@@ -1561,6 +1695,18 @@ def build_default_tool_registry() -> ToolRegistry:
         satisfies_grounding=False,
         timeout_s=5.0,
         max_output_chars=2000,
+    ))
+    registry.register(ToolSpec(
+        name="locate_relevant_projects",
+        description="【轻量跨项目范围探针】当用户未点名项目名但问到具体业务对象、活动玩法或公司通用制度（如“满减券几点发？”“差旅报销标准？”）时，在授权范围内快速探测命中了哪些项目及文档标题（不返回正文、不提供事实证据）。若仅唯一 1 个具体项目或 shared 命中则继续对该项目调 search_knowledge；若多个具体项目均相关则将真实候选交给 ask_clarification。",
+        args_model=LocateRelevantProjectsArgs,
+        handler=_handle_locate_relevant_projects,
+        concurrency_safe=True,
+        read_only=True,
+        direct_answer_capable=False,
+        satisfies_grounding=False,
+        timeout_s=10.0,
+        max_output_chars=1600,
     ))
     registry.register(ToolSpec(
         name="search_knowledge",

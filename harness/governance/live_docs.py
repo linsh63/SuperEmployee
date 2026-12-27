@@ -6,6 +6,7 @@ from time import time
 from uuid import uuid4
 
 from pydantic import ValidationError
+from harness.agent.cancellation import TurnCancelledError
 from harness.backend.store import StoreError, identifier
 from harness.backend.teams import team_role
 from harness.autonomy.gate import bot_automation_enabled
@@ -23,8 +24,8 @@ class SpaceLiveDocService(GovernanceViews):
         super().__init__(store,qa,clock=clock)
         self.model=model if model is not None else qa.model
 
-    def _context(self,c,actor,key):
-        doc,item=self.document(c,actor,key,edit=True)
+    def _context(self,c,actor,key,*,allowed_projects=None,role_ceiling=None):
+        doc,item=self.document(c,actor,key,edit=True,allowed_projects=allowed_projects,role_ceiling=role_ceiling)
         updates=[*doc['superseded'],*doc['stale_recheck'],*doc['expired_ttl']]
         if not updates:raise StoreError(422,'no_governance_updates')
         edge_ids=set()
@@ -42,7 +43,8 @@ class SpaceLiveDocService(GovernanceViews):
             if not provenance:raise StoreError(409,'governance_proof_stale')
             for ref in provenance:refs[ref['source_id']]={'source_id':ref['source_id'],'digest':ref['source_digest']}
         refs=[refs[k] for k in sorted(refs)]
-        if not self.proofs_visible(c,actor,refs):raise StoreError(409,'governance_proof_stale')
+        roles=self._effective_roles(c,actor,allowed_projects=allowed_projects,role_ceiling=role_ceiling)
+        if not self.proofs_visible(c,actor,refs,roles=roles):raise StoreError(409,'governance_proof_stale')
         # Space always writes project-visible content. Never compile owners input
         # into such a document, even on an Owner's manual request.
         for ref in refs:
@@ -68,18 +70,30 @@ class SpaceLiveDocService(GovernanceViews):
         result.pop('context_json',None)
         return result
 
-    def compile_revision_draft(self,actor,key,*,origin_mode='manual',lease_token=None):
+    def compile_revision_draft(
+        self,actor,key,*,origin_mode='manual',lease_token=None,
+        cancel_token=None,allowed_projects=None,role_ceiling=None,chat_fence=None,
+    ):
         if origin_mode not in ('manual','auto_draft','auto_applied'):raise StoreError(422,'invalid_origin_mode')
+        if cancel_token is not None:cancel_token.raise_if_cancelled()
         with self.store.database.connect() as c:
             actor=self.store.actor_by_id(c,actor['id'])
-            doc,item,context=self._context(c,actor,key)
+            doc,item,context=self._context(c,actor,key,allowed_projects=allowed_projects,role_ceiling=role_ceiling)
             original=self.space._read_text(doc['base_digest'])
         if self.model is None:raise StoreError(503,'revision_model_unavailable')
+        if cancel_token is not None:cancel_token.raise_if_cancelled()
         payload={'original_title':doc['title'],'original_content':original,'updates':context['updates']}
+        model_kwargs={'max_tokens':8192}
+        if cancel_token is not None:model_kwargs['cancel_token']=cancel_token
         try:
-            output,_usage=self.model.complete_json('compile_space_revision',COMPILE_PROMPT,payload,max_tokens=8192)
+            output,_usage=self.model.complete_json('compile_space_revision',COMPILE_PROMPT,payload,**model_kwargs)
+        except TurnCancelledError:
+            raise
         except Exception:
+            if cancel_token is not None and cancel_token.is_cancelled():
+                cancel_token.raise_if_cancelled()
             raise StoreError(503,'revision_model_unavailable') from None
+        if cancel_token is not None:cancel_token.raise_if_cancelled()
         try:
             parsed=CompiledRevision.model_validate(output)
             valid={u['edge_id'] for u in context['updates']}
@@ -94,8 +108,12 @@ class SpaceLiveDocService(GovernanceViews):
                                          fromfile=f"v{doc['active_version']}/{doc['title']}",tofile=f"draft/{doc['title']}",lineterm=''))+'\n'
         now=self.clock();draft_id=identifier()
         with self.store.database.connect(write=True) as c:
+            if cancel_token is not None:cancel_token.raise_if_cancelled()
+            if callable(chat_fence):chat_fence(c)
             self._fence(c,doc['id'],lease_token)
-            try:current,current_item,fresh=self._context(c,actor,key)
+            try:current,current_item,fresh=self._context(
+                c,actor,key,allowed_projects=allowed_projects,role_ceiling=role_ceiling,
+            )
             except StoreError as error:
                 if error.status in (403,404):raise
                 raise StoreError(409,'governance_proof_stale') from None

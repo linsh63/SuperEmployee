@@ -24,6 +24,7 @@ class Ask(BaseModel):
     session_id: SessionId
     content: Annotated[str, Field(min_length=1, max_length=4000)]
     include_timeline: bool = False
+    request_id: str | None = Field(default=None, min_length=1, max_length=128)
 
 
 class Rename(BaseModel):
@@ -48,12 +49,13 @@ def chat_routes(chat, current_user):
 
     @router.post("/ask")
     def ask(body: Ask, request: Request, actor: Actor):
-        return chat.ask(actor, body.team_id, body.session_id, body.content, request.state.request_id,
+        request_id = body.request_id or request.state.request_id
+        return chat.ask(actor, body.team_id, body.session_id, body.content, request_id,
                         include_timeline=body.include_timeline)
 
     @router.post("/ask/stream")
     async def ask_stream(body: Ask, request: Request, actor: Actor):
-        request_id = request.state.request_id
+        request_id = body.request_id or request.state.request_id
         cancel_token = CancellationToken()
 
         async def events():

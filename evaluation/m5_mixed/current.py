@@ -14,7 +14,7 @@ from harness.backend import create_app
 from harness.backend.group_answers import GROUP_PRIVATE_NOTICE
 
 from .contract import Container
-from .replay import SHARED, _anchors, _render_raw, _source_title
+from .replay import SHARED, _anchors, _render_raw, _source_title, extract_observed_tool_context
 from .write_acceptance import Sample, _http
 from .write_scoring import _positions, _span
 
@@ -51,13 +51,17 @@ class ObservedProvider:
     def reset(self):
         self.tasks = []
         self.context = {}
+        self.observed_sources = set()
         self.focus = {}
 
     def complete_with_usage(self, task, payload):
         self.tasks.append(task)
         if task in {"select_projects", "respond"}:
             stage = self.focus if task == "select_projects" else self.context
-            stage.update({item["id"]: item for item in payload.get("evidence", ())})
+            for item in payload.get("evidence", ()):
+                stage[item["id"]] = item
+                if task == "respond" and item.get("source_id"):
+                    self.observed_sources.add(item["source_id"])
         complete = getattr(self.model, "complete_with_usage", None)
         return complete(task, payload) if complete else (self.model.complete(task, payload), {})
 
@@ -66,21 +70,9 @@ class ObservedProvider:
 
     def complete_with_tools(self, task, messages, tools=None, **kwargs):
         self.tasks.append(task)
-        for msg in messages:
-            if msg.get("role") == "tool" and isinstance(msg.get("content"), str):
-                try:
-                    obs = json.loads(msg["content"])
-                except ValueError:
-                    continue
-                if isinstance(obs, dict):
-                    for ev in obs.get("evidence") or ():
-                        if isinstance(ev, dict) and ev.get("chunk_id"):
-                            self.context[ev["chunk_id"]] = {
-                                "id": ev["chunk_id"],
-                                "source_id": ev.get("source_id"),
-                                "project_id": ev.get("project_id"),
-                                "text": ev.get("text", ""),
-                            }
+        chunks, sources = extract_observed_tool_context(messages)
+        self.context.update(chunks)
+        self.observed_sources.update(sources)
         return self.model.complete_with_tools(task, messages, tools=tools, **kwargs)
 
     def turn_client(self, cancel_token=None):
@@ -444,17 +436,24 @@ class ChainReplay:
                   for chunk in trace["evidence_ids"]}
         cited = {item["id"] for item in answer.get("citations", [])}
         contexts = [{
-            "chunk_id": key, "project_id": self.project_keys[item["project_id"]], "cited": key in cited,
-            "text": item["text"], "container_id": self.source_containers.get(item["source_id"]),
-            "record_ids": self.chunk_anchors.get(key, []),
+            "chunk_id": key,
+            "project_id": self.project_keys.get(item.get("project_id"), item.get("project_id")),
+            "cited": key in cited,
+            "text": item.get("text", ""),
+            "container_id": self.source_containers.get(item.get("source_id")),
+            "record_ids": self.chunk_anchors.get(key) or self.source_records.get(item.get("source_id"), []),
         } for key, item in self.observed.context.items()]
+        observed_record_ids = sorted({
+            *_anchors(self.chunk_anchors, self.observed.context),
+            *(rec for sid in self.observed.observed_sources for rec in self.source_records.get(sid, ())),
+        })
         result = {
             "answer": answer, "failure": failure, "native_no_scope": None, "run_id": run_id,
             "model_tasks": list(self.observed.tasks), "retrieved_contexts": contexts,
             "retrieval_candidate_record_ids": _anchors(self.chunk_anchors, candidates),
             "project_probe_record_ids": _anchors(self.chunk_anchors, probes),
             "focus_context_record_ids": _anchors(self.chunk_anchors, self.observed.focus),
-            "model_context_record_ids": _anchors(self.chunk_anchors, self.observed.context),
+            "model_context_record_ids": observed_record_ids,
             "cited_record_ids": _anchors(self.chunk_anchors, cited),
             "routed_projects": sorted({self.project_keys[key] for trace in searches for key in trace["project_ids"]}),
             "retrieval_degraded": any(trace["degraded"] for trace in self.searches) if self.searches else None,

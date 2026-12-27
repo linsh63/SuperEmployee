@@ -1066,7 +1066,10 @@ class ChatModel:
                                     slot["args"].append(fn["arguments"])
             if cancel_token is not None:
                 cancel_token.raise_if_cancelled()
-            if finish_reason is None and not content_parts and not call_slots:
+            # R7: Reject truncated SSE streams lacking an explicit terminal finish_reason
+            # (never turn a mid-stream network EOF into finish_reason='stop' or run partial tool args).
+            valid_reasons = {"stop", "tool_calls", "length", "function_call", "content_filter"}
+            if finish_reason not in valid_reasons:
                 raise ModelRequestError(task, "incomplete stream", attempt)
             tool_calls = tuple(
                 ToolCallItem(
@@ -1077,11 +1080,10 @@ class ChatModel:
                 for idx, slot in sorted(call_slots.items())
                 if slot["name"]
             )
-            resolved_reason = finish_reason or ("tool_calls" if tool_calls else "stop")
             return ToolTurnResult(
                 content="".join(content_parts),
                 tool_calls=tool_calls,
-                finish_reason=resolved_reason,
+                finish_reason=finish_reason,
                 usage=usage,
             )
         except TurnCancelledError:

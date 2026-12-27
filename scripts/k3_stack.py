@@ -81,6 +81,7 @@ def check_port(port):
     if not 1 <= port <= 65535:
         raise RuntimeError('端口必须在 1–65535 之间。')
     with socket.socket() as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
             sock.bind(('127.0.0.1', port))
         except OSError:

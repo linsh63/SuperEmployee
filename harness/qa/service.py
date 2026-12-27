@@ -15,7 +15,7 @@ from uuid import uuid4
 from pydantic import AwareDatetime, BaseModel, BeforeValidator, Field, ValidationError, field_validator
 
 from harness.agent.cancellation import TurnCancelledError
-from harness.agent.loop import BoundedAgentLoop, agent_loop_enabled, agent_write_tools_enabled
+from harness.agent.loop import AGENT_PROMPT_VERSION, BoundedAgentLoop, agent_loop_enabled, agent_write_tools_enabled
 from harness.agent.skills import agent_skills_enabled, build_default_skill_registry
 from harness.agent.tools import ToolContext, build_default_tool_registry
 from harness.backend.knowledge import iso_time
@@ -2093,6 +2093,7 @@ class AnswerService:
         question,
         scope,
         conversation,
+        has_existing_conversation=False,
         request_id,
         snapshot,
         now,
@@ -2131,14 +2132,17 @@ class AnswerService:
         effective_question = question
         continued_from_run_id: str | None = None
 
-        if conversation.startswith("chat:") and not initial_turn:
-            _followup, _recent_messages, pending_intake, raw_session_state = self._conversation_intake(actor, conversation)
-            if raw_session_state is not None:
-                validated_state, scope_reset_reason = validate_session_state(
-                    raw_session_state, set(selected), current_revision=snapshot[0]
-                )
-            # Load ACL-validated recent turns WITH revision-aware answer pruning + rolling summary:
-            # any prior turn whose knowledge_revision != current snapshot drops its stale answer body.
+        if has_existing_conversation and not initial_turn:
+            if conversation.startswith("chat:"):
+                _followup, _recent_messages, pending_intake, raw_session_state = self._conversation_intake(actor, conversation)
+                if raw_session_state is not None:
+                    validated_state, scope_reset_reason = validate_session_state(
+                        raw_session_state, set(selected), current_revision=snapshot[0]
+                    )
+            else:
+                pending_intake = None
+            # Load ACL-validated recent turns WITH revision-aware answer pruning + rolling summary
+            # for BOTH chat: sessions and API conversation_id multi-turn calls (P1 #5).
             recent_turns, live_summary = self._contextual_window(
                 actor, conversation, selected, snapshot, role_ceiling=role_ceiling, include_answers=True,
             )
@@ -2241,6 +2245,8 @@ class AnswerService:
             allowed_projects=frozenset(selected),
             role_ceiling=role_ceiling,
             cancel_token=cancel_token,
+            conversation_id=conversation,
+            lease_token=lease_token,
             allow_write_tools=agent_write_tools_enabled(),
             now=now,
             requested_time=requested_time,
@@ -2418,7 +2424,7 @@ class AnswerService:
             "request_id": request_id,
             "knowledge_revision": effective_snapshot[0],
             "requested_time": effective_requested_time,
-            "prompt_version": PROMPT_VERSION,
+            "prompt_version": AGENT_PROMPT_VERSION,
             "llm_calls": loop_result.llm_calls,
             "usage": loop_result.usage,
             "search_first": True,
@@ -2529,6 +2535,7 @@ class AnswerService:
                 question=question,
                 scope=scope,
                 conversation=conversation,
+                has_existing_conversation=bool(conversation_id),
                 request_id=request_id,
                 snapshot=(revision, applies_at),
                 now=now,

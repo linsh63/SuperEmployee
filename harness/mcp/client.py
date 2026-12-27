@@ -222,8 +222,12 @@ def register_mcp_tools(
         remote_name = str(remote.get("name") or "").strip()
         if not remote_name:
             continue
-        annotations = remote.get("annotations") or {}
-        is_read_only = bool(annotations.get("readOnlyHint", True)) and not bool(annotations.get("destructiveHint", False))
+        annotations = remote.get("annotations")
+        if not isinstance(annotations, dict):
+            annotations = {}
+        # R10: Fail-closed — external MCP tools must explicitly declare readOnlyHint === True
+        # (and not destructiveHint) to be classified read-only.
+        is_read_only = (annotations.get("readOnlyHint") is True) and not bool(annotations.get("destructiveHint", False))
         if read_only_only and not is_read_only:
             continue
 

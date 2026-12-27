@@ -18,6 +18,7 @@ from .skills import build_default_skill_registry
 from .tools import ToolContext, ToolRegistry, build_default_tool_registry
 
 
+AGENT_PROMPT_VERSION = "agent-runtime-v1-skills"
 _CITATION_BRACKET = re.compile(r"\[([^\[\]\n]{1,120})\]")
 _REF_TOKEN = re.compile(r"\bE(\d+)\b|([A-Za-z0-9._:-]+:\d+)")
 _LIST_ITEM_PREFIX = re.compile(r"^\s*(?:\d{1,2}[.、)）]|[-*•])\s+")
@@ -184,10 +185,27 @@ def _split_answer_blocks(raw_text: str) -> list[tuple[str, bool]]:
     return blocks
 
 
+def _scrub_internal_project_ids(text: str, project_ids: set[str] | None) -> str:
+    """Strip leaked internal project IDs/UUIDs (e.g. ' (2d62d530...)') from user-facing prose."""
+    if not text or not project_ids:
+        return text
+    cleaned = text
+    for pid in project_ids:
+        if not pid or pid == SHARED_PROJECT or len(pid) < 16 or pid not in cleaned:
+            continue
+        cleaned = re.sub(rf"\s*[（(]\s*(?:id\s*=\s*)?{re.escape(pid)}\s*[)）]", "", cleaned)
+        cleaned = re.sub(rf"(?<![A-Za-z0-9_-]){re.escape(pid)}(?![A-Za-z0-9_-])", "", cleaned)
+    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
+    cleaned = re.sub(r"[ \t]+([。！？，；：.,;:])", r"\1", cleaned)
+    return cleaned.strip()
+
+
 def _extract_grounded_parts(
     raw_text: str,
     evidence_pool: dict[str, dict],
     ref_to_chunk_id: dict[str, str] | None = None,
+    *,
+    internal_project_ids: set[str] | None = None,
 ) -> tuple[str, list[str], list[dict[str, Any]]]:
     """Validate [E1] aliases and [chunk_id] tags against evidence_pool and produce clean prose + answer_parts."""
     known = set(evidence_pool.keys())
@@ -226,11 +244,25 @@ def _extract_grounded_parts(
         else:
             clean_text = "\n".join(re.sub(r"[ \t]{2,}", " ", ln).rstrip() for ln in clean_text.split("\n")).strip()
         clean_text = re.sub(r"[ \t]+([。！？，；：.,;:])", r"\1", clean_text)
+        clean_text = _scrub_internal_project_ids(clean_text, internal_project_ids)
         if not clean_text:
             continue
         cleaned_paragraphs.append(clean_text)
         parts.append({"text": clean_text, "citation_ids": cited})
         plain_flags.append(is_plain)
+
+    # Strip hollow uncited colon lead-in phrases (e.g. "现行规则如下：") before cited points
+    # so they can never be promoted or rendered bold as a top conclusion.
+    if (
+        len(parts) >= 2
+        and plain_flags[0]
+        and not parts[0]["citation_ids"]
+        and parts[0]["text"].rstrip().endswith((":", "："))
+        and any(p["citation_ids"] for p in parts[1:])
+    ):
+        parts = parts[1:]
+        plain_flags = plain_flags[1:]
+        cleaned_paragraphs = cleaned_paragraphs[1:]
 
     final_answer = "\n\n".join(cleaned_paragraphs)
     # Assign explicit presentation roles consistently so CitedAnswer's
@@ -365,9 +397,9 @@ def _build_system_prompt(
         "1. 只回答用户的**最新一条提问**，绝不重复回答历史已答问题。",
         "2. 显式终态协议：",
         "   - 纯寒暄、致谢、确认收到或取消提问 → 直接调用 `reply_conversational` 结束，严禁检索；",
-        "   - 缺少项目归属且无活跃范围、或历史时间含糊无法落到具体日期 → 直接调用 `ask_clarification` 反问确认，禁止盲搜；若当前处于澄清上下文中，且用户回复确认了上一轮提出的唯一候选项目（如“是的/对”）或给出了在授权目录中唯一对应的简称，直接锁定该项目并检索回答【待澄清原始问题】，禁止二次反问确认；",
-        "   - 检索后授权范围内确无足够依据 → 必须调用 `report_insufficient_evidence` 说明缺失内容并传入实际目标 `project_ids`，严禁编造；",
-        "   - 有充分实时证据可作答 → 直接自然语言作答：按要点分段输出（空行分隔，每段独立陈述一个事实/维度，不写“## 结论”等冗余标题、不写“……分别是：”冒号过渡句、不写手工“1./-”序号，前端会自动生成顶部加粗总览与分点编号；仅表格/代码保留 Markdown），并在**每段事实句末精确标注 `[E1]`、`[E2]`**（精确复制证据卡片的 `ref`）。",
+        "   - 范围不确定时区分处理：若是纯泛指/代词且无活跃范围（如“这个项目的预算多少”“咱们这边怎么定”），或历史时间含糊无法落到具体日期 → 直接调用 `ask_clarification` 反问确认，禁止盲搜；若用户未点名项目但询问具体业务对象、活动玩法或公司通用制度（如“满减券几点发？”“差旅报销标准？”）→ 可先调用轻量探针 `locate_relevant_projects` 定位：唯一命中 1 个具体项目（或 `shared`）立即检索作答，命中多个具体项目则将真实命中的候选交给 `ask_clarification(reason=\"evidence_conflict\")`。若当前处于澄清上下文中，且用户回复确认了上一轮提出的唯一候选项目（如“是的/对”）或给出了在授权目录中唯一对应的简称，直接锁定该项目并检索回答【待澄清原始问题】，禁止二次反问确认；",
+        "   - 检索后授权范围内确无足够依据 → 必须调用 `report_insufficient_evidence` 传入实际目标 `project_ids` 并用 **1–2 句简明直白说明缺失的关键数据/规定**（不要把无关的计划书细节、渠道清单或指标堆成长段），严禁编造；",
+        "   - 有充分实时证据可作答 → 直接自然语言作答：按要点分段输出（空行分隔，每段独立陈述一个事实/维度，不写“## 结论”等冗余标题、不写“……分别是：”冒号过渡句、不写手工“1./-”序号，前端会自动生成顶部加粗总览与分点编号；仅表格/代码保留 Markdown），并在**每段事实句末精确标注 `[E1]`、`[E2]`**（精确复制证据卡片的 `ref`）；**严禁在回复正文中输出任何内部项目 ID / UUID（如 32 位十六进制 ID）或 chunk_id**，只使用人类可读的项目名和文档名。",
         "   - 紧扣提问、答完即止与精简引用：只回答用户明确问到的核心事实，答完立即结束；**严禁主动追加**未问到的其他字段/方法（如问新增删除却附带 PUT/GET）、文档出处介绍、未问及的待核实/待确认事项、泛泛建议或“如需……我可以再查”式客套；仅当冲突、过时或未定稿状态**直接影响当前所问结论**时才说明。同一事实在主文档与群聊复述中一致时仅引用主文档或最新权威依据，严禁引用与本轮问题无关的检索片段。",
         "3. 实时取证与范围铁律：凡涉及数字、条款、指标、评分或规则的实质提问，本轮必须先调用查询工具获取实时证据；范围优先级为【已确定锁定目标项目】>【显式点名/别称对应项目】>【待澄清合并】>【活跃项目代词延续】；非显式多项目对比时仅检索本轮新问题涉及的项目，单项目查无结果直接报缺失不盲扩。",
         "4. 权威与时态底线：优先采信已生效正式发布（`rule_publication`）与已核验 Owner 决策；`superseded`/`expired_ttl`/`rejected` 严禁当作现行口径；`pending`/`unclassified_chat` 属于尚未正式生效内容；`stale_recheck` 须提示下游复核；若指定具体历史日期可向检索工具传 `as_of`。",
@@ -759,8 +791,10 @@ class BoundedAgentLoop:
             if not final_text.strip():
                 final_text = final_turn.content or ""
 
+        catalog_ids = {item["id"] for item in catalog if item.get("id")}
         answer, citation_ids, answer_parts = _extract_grounded_parts(
-            final_text, ctx.evidence_pool, ctx.ref_to_chunk_id
+            final_text, ctx.evidence_pool, ctx.ref_to_chunk_id,
+            internal_project_ids=catalog_ids,
         )
         # Merge explicit citation_refs from terminal tools (e.g. pending_confirmation) via whitelist.
         if terminal_event is not None and isinstance(terminal_event.get("citation_refs"), list):

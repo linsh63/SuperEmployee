@@ -404,13 +404,15 @@ class Chat:
             summary = summarizer(record["question"], record["answer"])
         except StoreError:
             summary = None
+        allowed_numbers = _summary_numbers(record["answer"]) | _summary_numbers(record.get("question") or "")
         if isinstance(summary, str):
             summary = summary.strip()
             if (0 < len(summary) <= 72 and "\n" not in summary and "\r" not in summary
-                    and _summary_numbers(summary) <= _summary_numbers(record["answer"])):
+                    and _summary_numbers(summary) <= allowed_numbers):
                 return summary
         # An existing complete sentence can be reused verbatim when condensation fails.
-        first = re.match(r"[^\n。！？]+[。！？]", record["answer"].strip())
+        cleaned_answer = re.sub(r"^\*\*([^*]+)\*\*", r"\1", record["answer"].strip())
+        first = re.match(r"[^\n。！？]+[。！？]", cleaned_answer)
         if first and len(first[0]) <= 72 and not first[0].startswith(("#", "-", "*", ">")):
             return first[0]
         return None
