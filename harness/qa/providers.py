@@ -255,13 +255,14 @@ def configured_reranker(embedder):
     if provider == "none":
         return None
     if provider == "local":
-        return LocalReranker(embedder.cache_dir)
+        cache_dir = getattr(embedder, "cache_dir", None)
+        return LocalReranker(cache_dir) if cache_dir is not None else None
     if provider == "siliconflow":
         from .siliconflow import SiliconFlowReranker
         return SiliconFlowReranker(os.environ.get("SILICONFLOW_API_KEY", ""),
             model=os.environ.get("HARNESS_RERANK_MODEL", "BAAI/bge-reranker-v2-m3"),
             base_url=os.environ.get("SILICONFLOW_BASE_URL", "https://api.siliconflow.cn/v1"),
-            cache_dir=embedder.cache_dir)
+            cache_dir=getattr(embedder, "cache_dir", ""))
     raise ValueError("Unknown reranker provider")
 
 
