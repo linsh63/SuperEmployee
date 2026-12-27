@@ -57,7 +57,9 @@ def build_run_manifest(bundle):
     digest=lambda value:sha256(json.dumps(value,sort_keys=True).encode()).hexdigest()
     return {'git_sha':git_sha,'tracked_worktree_dirty':dirty,'source_sha256':digest(source),'source_files':source,
         'dataset_sha256':digest(data),'dataset_files':data,'switches':{
-            name:os.environ.get(name,'0') for name in ('HARNESS_CHAT_EVIDENCE_REUSE','HARNESS_CHAT_MEMORY_CONTEXT')}}
+            name:os.environ.get(name,'0') for name in ('HARNESS_CHAT_EVIDENCE_REUSE','HARNESS_CHAT_MEMORY_CONTEXT')},
+        'agent_switches':{name:os.environ.get(name,'0') for name in (
+            'HARNESS_GOVERNANCE_RAG','HARNESS_AGENT_LOOP','HARNESS_AGENT_WRITE_TOOLS')}}
 
 
 class ObservedChatModel:
@@ -89,6 +91,15 @@ class ObservedChatModel:
 
     def complete_json(self, task, instructions, data, *, max_tokens, **kwargs):
         return self.inner.complete_json(task, instructions, data, max_tokens=max_tokens, **kwargs)
+
+    def complete_with_tools(self, task, messages, tools=None, **kwargs):
+        self.tasks.append(task)
+        res = self.inner.complete_with_tools(task, messages, tools=tools, **kwargs)
+        self.usage.append({"task": task, **(res.usage or {})})
+        return res
+
+    def turn_client(self, cancel_token=None):
+        return self.inner.turn_client(cancel_token)
 
 
 def _source_publication_events(suite: dict):

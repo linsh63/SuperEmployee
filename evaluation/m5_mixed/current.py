@@ -64,6 +64,28 @@ class ObservedProvider:
     def complete_json(self, *args, **kwargs):
         return self.model.complete_json(*args, **kwargs)
 
+    def complete_with_tools(self, task, messages, tools=None, **kwargs):
+        self.tasks.append(task)
+        for msg in messages:
+            if msg.get("role") == "tool" and isinstance(msg.get("content"), str):
+                try:
+                    obs = json.loads(msg["content"])
+                except ValueError:
+                    continue
+                if isinstance(obs, dict):
+                    for ev in obs.get("evidence") or ():
+                        if isinstance(ev, dict) and ev.get("chunk_id"):
+                            self.context[ev["chunk_id"]] = {
+                                "id": ev["chunk_id"],
+                                "source_id": ev.get("source_id"),
+                                "project_id": ev.get("project_id"),
+                                "text": ev.get("text", ""),
+                            }
+        return self.model.complete_with_tools(task, messages, tools=tools, **kwargs)
+
+    def turn_client(self, cancel_token=None):
+        return self.model.turn_client(cancel_token)
+
 
 class CurrentReplay:
     """Each chain has its own SQLite state. Cached checkpoint results live in the outer runner."""
