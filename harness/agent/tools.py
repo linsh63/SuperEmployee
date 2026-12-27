@@ -152,6 +152,7 @@ class ToolSpec:
     timeout_s: float = 15.0
     max_output_chars: int = 3500
     raw_parameters_schema: dict[str, Any] | None = None
+    mcp_exposed: bool = True
 
     def parameters_schema(self) -> dict[str, Any]:
         if self.raw_parameters_schema is not None:
@@ -258,6 +259,14 @@ class ProposeDocRevisionArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
     item_id: str = Field(min_length=1, max_length=128, description="待修订 Space 文档的 item_id 或 source_id")
     reason: str = Field(default="", max_length=500, description="简短的修订背景说明")
+
+
+class AskClarificationArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    message: str = Field(min_length=1, max_length=800, description="向用户提出的简明澄清问题（可列出 2-4 个最可能的候选项目名）")
+    candidate_project_ids: list[str] = Field(
+        default_factory=list, max_length=10, description="最可能相关的候选项目 ID 列表（须来自授权目录）"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -782,6 +791,22 @@ def _handle_propose_doc_revision(ctx: ToolContext, args: ProposeDocRevisionArgs)
     )
 
 
+def _handle_ask_clarification(ctx: ToolContext, args: AskClarificationArgs) -> ToolResult:
+    """Control tool signaling an explicit clarification turn (does not run retrieval)."""
+    ctx.raise_if_cancelled()
+    with ctx.connect() as conn:
+        roles = ctx.effective_roles(conn)
+    valid_candidates = [pid for pid in dict.fromkeys(args.candidate_project_ids) if pid in roles]
+    return ToolResult(
+        ok=True,
+        data={
+            "clarify": True,
+            "message": args.message.strip(),
+            "candidate_project_ids": valid_candidates,
+        },
+    )
+
+
 def build_default_tool_registry() -> ToolRegistry:
     """Create the default 6-tool production registry for SuperEmployee."""
     registry = ToolRegistry()
@@ -845,5 +870,16 @@ def build_default_tool_registry() -> ToolRegistry:
         requires_owner=True,
         timeout_s=45.0,
         max_output_chars=3000,
+    ))
+    registry.register(ToolSpec(
+        name="ask_clarification",
+        description="当问句缺少项目范围且当前会话无活跃项目、存在多个等价候选项目无法判断时，调用此工具直接向用户反问澄清（不要盲目检索多个项目）。",
+        args_model=AskClarificationArgs,
+        handler=_handle_ask_clarification,
+        concurrency_safe=False,
+        read_only=True,
+        timeout_s=5.0,
+        max_output_chars=1200,
+        mcp_exposed=False,
     ))
     return registry

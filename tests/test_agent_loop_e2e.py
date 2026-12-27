@@ -474,6 +474,120 @@ class AgentLoopE2ETests(unittest.TestCase):
         ss = json.loads(raw_ss)
         self.assertIsNone(ss.get("active_scope"))
 
+    def test_multiturn_pairs_user_and_assistant_history_without_orphan_user_turns(self):
+        # T1 answered normally.
+        def script_t1(idx, task, messages, tools, cancel_token):
+            if idx == 0:
+                return ToolTurnResult(
+                    content="",
+                    tool_calls=(ToolCallItem("h1", "search_knowledge", json.dumps({"query": "总预算", "project_ids": [self.proj_id]})),),
+                    finish_reason="tool_calls",
+                    usage={"total_tokens": 30},
+                )
+            return ToolTurnResult("总预算为10000元 [E1]。", (), "stop", {"total_tokens": 20})
+
+        self.model._script_fn = script_t1
+        with patch.dict(os.environ, {"HARNESS_AGENT_LOOP": "1"}):
+            r1 = self.chat.ask(self.member, self.team_id, "sess-pair", "618大促总预算是多少？", "req-pair-1")
+        self.assertEqual(r1["status"], "answered")
+
+        # T2 inspects message roles sent to model: MUST alternate system -> user -> assistant -> user.
+        captured_messages = []
+        t2_step = {"n": 0}
+
+        def script_t2(idx, task, messages, tools, cancel_token):
+            step = t2_step["n"]
+            t2_step["n"] += 1
+            if step == 0:
+                captured_messages.extend(messages)
+                return ToolTurnResult(
+                    content="",
+                    tool_calls=(ToolCallItem("h2", "search_knowledge", json.dumps({"query": "广告投放", "project_ids": [self.proj_id]})),),
+                    finish_reason="tool_calls",
+                    usage={"total_tokens": 30},
+                )
+            return ToolTurnResult("广告投放预算为3000元 [E1]。", (), "stop", {"total_tokens": 20})
+
+        self.model._script_fn = script_t2
+        with patch.dict(os.environ, {"HARNESS_AGENT_LOOP": "1"}):
+            r2 = self.chat.ask(self.member, self.team_id, "sess-pair", "那广告投放是多少？", "req-pair-2")
+        self.assertEqual(r2["status"], "answered")
+        roles = [m["role"] for m in captured_messages]
+        self.assertEqual(roles, ["system", "user", "assistant", "user"])
+        self.assertIn("10000元", captured_messages[2]["content"])
+
+    def test_ask_clarification_tool_sets_pending_and_resumes_or_cancels_cleanly(self):
+        # T1 calls ask_clarification control tool -> deterministic clarify + pending state.
+        def script_clarify(idx, task, messages, tools, cancel_token):
+            return ToolTurnResult(
+                content="",
+                tool_calls=(ToolCallItem(
+                    "cl_1",
+                    "ask_clarification",
+                    json.dumps({"message": "请问您想查哪个项目的预算？", "candidate_project_ids": [self.proj_id]}),
+                ),),
+                finish_reason="tool_calls",
+                usage={"total_tokens": 35},
+            )
+
+        self.model._script_fn = script_clarify
+        with patch.dict(os.environ, {"HARNESS_AGENT_LOOP": "1"}):
+            r1 = self.chat.ask(self.member, self.team_id, "sess-clarify", "咱们这边预算批了多少？", "req-cl-1")
+        self.assertEqual(r1["status"], "clarify")
+        rec1 = self.qa.run(self.member, r1["run_id"])
+        self.assertEqual(rec1["scope_issue"]["candidate_project_ids"], [self.proj_id])
+
+        # Verify session_state stores pending original_question.
+        with self.store.database.connect() as conn:
+            ss1 = json.loads(conn.execute(
+                "SELECT session_state FROM chat_sessions WHERE id = ? AND actor_id = ?",
+                ("sess-clarify", self.member["id"]),
+            ).fetchone()["session_state"])
+        self.assertEqual(ss1["phase"], "awaiting_clarification")
+        self.assertEqual(ss1["pending"]["original_question"], "咱们这边预算批了多少？")
+
+        # T2 cancels ("算了先不查了") -> conversational & clears pending.
+        seen_sys = []
+
+        def script_cancel(idx, task, messages, tools, cancel_token):
+            seen_sys.append(messages[0]["content"])
+            return ToolTurnResult("好的，有需要随时告诉我。", (), "stop", {"total_tokens": 15})
+
+        self.model._script_fn = script_cancel
+        with patch.dict(os.environ, {"HARNESS_AGENT_LOOP": "1"}):
+            r2 = self.chat.ask(self.member, self.team_id, "sess-clarify", "算了先不查了", "req-cl-2")
+        self.assertEqual(r2["status"], "conversational")
+        self.assertIn("咱们这边预算批了多少？", seen_sys[0])
+        with self.store.database.connect() as conn:
+            ss2 = json.loads(conn.execute(
+                "SELECT session_state FROM chat_sessions WHERE id = ? AND actor_id = ?",
+                ("sess-clarify", self.member["id"]),
+            ).fetchone()["session_state"])
+        self.assertIsNone(ss2["pending"])
+        self.assertEqual(ss2["phase"], "idle")
+
+    def test_insufficient_lead_overrides_tangential_citation_tag(self):
+        def script(idx, task, messages, tools, cancel_token):
+            if idx == 0:
+                return ToolTurnResult(
+                    content="",
+                    tool_calls=(ToolCallItem("ins_1", "search_knowledge", json.dumps({"query": "抖音KOL特批", "project_ids": [self.proj_id]})),),
+                    finish_reason="tool_calls",
+                    usage={"total_tokens": 30},
+                )
+            return ToolTurnResult(
+                content="抱歉，授权知识库中没有找到关于抖音头部KOL直播是否需要总经理特批的任何规定。\n\n仅查到广告投放预算3000元 [E1]。",
+                tool_calls=(),
+                finish_reason="stop",
+                usage={"total_tokens": 25},
+            )
+
+        self.model._script_fn = script
+        with patch.dict(os.environ, {"HARNESS_AGENT_LOOP": "1"}):
+            reply = self.chat.ask(self.member, self.team_id, "sess-insuff", "618请抖音头部KOL要总经理特批吗？", "req-ins-1")
+        self.assertEqual(reply["status"], "insufficient_evidence")
+        self.assertEqual(reply["citations"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -169,7 +169,11 @@ class SuperEmployeeMCPServer:
                 )
             except StoreError as error:
                 return _jsonrpc_error(req_id, -32001, f"Authorization failed: {error.code}")
-            tools = [_tool_spec_to_mcp(spec) for spec in self.registry.list_specs(ctx)]
+            tools = [
+                _tool_spec_to_mcp(spec)
+                for spec in self.registry.list_specs(ctx)
+                if spec.mcp_exposed
+            ]
             return _jsonrpc_result(req_id, {"tools": tools})
 
         if method == "tools/call":
@@ -202,8 +206,9 @@ class SuperEmployeeMCPServer:
                 name=tool_name.strip(),
                 arguments=json.dumps(arguments, ensure_ascii=False),
             )
+            mcp_allowed = {spec.name for spec in self.registry.all_specs() if spec.mcp_exposed}
             try:
-                record = self.executor.execute_batch([call_item], ctx)[0]
+                record = self.executor.execute_batch([call_item], ctx, allowed_names=mcp_allowed)[0]
             except TurnCancelledError as error:
                 return _jsonrpc_error(req_id, -32000, f"Request cancelled: {error.reason}")
             except Exception as error:

@@ -19,8 +19,12 @@ from .tools import ToolContext, ToolRegistry, build_default_tool_registry
 
 _CITATION_BRACKET = re.compile(r"\[([^\[\]\n]{1,120})\]")
 _REF_TOKEN = re.compile(r"\bE(\d+)\b|([A-Za-z0-9._:-]+:\d+)")
-_CLARIFY_HINT = re.compile(r"(?:请确认|请问您问的是哪个项目|哪一个项目|请指定具体项目|请说明.*项目|具体指哪个项目|哪几个项目)")
-_INSUFFICIENT_HINT = re.compile(r"(?:证据不足|未找到相关|暂无.*记录|无法确认|没有找到.*依据|未查到|不包含.*信息)")
+_CLARIFY_HINT = re.compile(
+    r"(?:请确认|请问您.*哪|哪一个项目|哪几个项目|请指定具体项目|请说明.*项目|先跟您确认|你指的是.*哪|方便的话请告诉我.*哪|您看是指以下哪)"
+)
+_INSUFFICIENT_HINT = re.compile(
+    r"(?:证据不足|未找到(?:相关|对应|任何|关于)|没有找到(?:相关|对应|任何|关于)|暂无.*记录|无法确认|无法给出结论|未查到|不包含.*信息)"
+)
 
 
 def agent_loop_enabled() -> bool:
@@ -57,6 +61,7 @@ class AgentLoopResult:
     retrieval: list[dict[str, Any]]
     memory_sources: list[str]
     processing_steps: list[dict[str, Any]] = field(default_factory=list)
+    clarify_candidates: list[str] = field(default_factory=list)
 
 
 def _merge_usage(target: dict[str, int], usage: dict | None) -> None:
@@ -203,16 +208,17 @@ def _build_system_prompt(
     lines.extend([
         "",
         "【执行规则】",
-        "1. 纯寒暄、致谢、确认收到或放弃提问（如“好的谢谢”“我知道了”“算了先不查了”）：**严禁调用任何工具**，直接一句简短礼貌回复即可。",
-        "2. 待澄清防盲搜：若用户询问某项目内部预算/指标/制度，但问句**未指明项目**、且当前会话**尚未锁定活跃项目**、授权目录又存在多个可能相关的项目时，**禁止挨个项目盲搜**，直接礼貌反问请用户确认具体项目（可列出 2-4 个候选项目名），不调用检索工具。",
-        "3. 项目范围延续与切换：",
-        "   - 若有【待澄清原始问题】且本轮用户给出了项目名（单个或多个对比），直接将项目名与原始问题合并检索并作答；",
+        "1. 只回答用户的**最新一条提问**，绝不重复回答之前已经回答过的历史问题。",
+        "2. 纯寒暄、致谢、确认收到或放弃提问（如“好的谢谢”“我知道了”“算了先不查了”）：**严禁调用任何工具**，直接一句简短礼貌回复即可。",
+        "3. 项目范围定位（极其重要）：",
+        "   - 若问句包含明确业务对象、专项简称或领域词（例如“法务合同合规专项”→商业合同审批、印章与风控合规专项，“供应商/采购寻源投标”→供应商准入与年度考核专项，“618专项”→年中618促销与用户运营专项），**直接锁定最匹配的单个 project_id 检索，不要多余反问**；",
+        "   - 若有【待澄清原始问题】且本轮用户给出了项目名（单选或多选对比），直接将项目名与原始问题合并检索并作答；",
         "   - 若有【当前会话活跃项目范围】且用户使用代词追问（如“那这个方案里”“同一套标准里”），默认沿用当前活跃项目检索；",
-        "   - 若用户明确说“范围再加上/补充/同时对比某项目”，保留原活跃项目并将新项目一并纳入检索；若说“切到/只看某项目”，仅检索新项目；",
-        "   - 若用户提到项目简称（如“618专项”对应“年中618促销与用户运营专项”），直接对应目录中的精确 project_id。",
+        "   - **只检索本轮新问题真正涉及的项目**：若本轮问题明确要求同时对比/汇总多个项目，才并行检索这些项目；若本轮切换或新增项目后，具体提问只针对新项目（即使口头提到“范围再加上某项目”或“前一个先放一边”），**仅检索新项目，严禁重复检索上一轮已回答过的旧项目**；",
+        "   - 仅当问句是无明确项目归属的泛指（如“咱们这边广告投放预算总共批了多少？”）、且当前会话**尚未锁定活跃项目**、授权目录中多个项目同样可能命中时，**禁止挨个项目盲搜**，必须调用 `ask_clarification` 工具列出 2-4 个候选项目向用户确认。",
         "4. 查证企业知识时，可在一轮内并行调用只读工具（例如跨项目对比并行查 search_knowledge，涉及规则变更/覆盖/依赖时并行查 lookup_entity_memory）；若切片截断表格或条款，调用 read_source_section 按偏移补读完整内容。",
         "5. 严守双时态治理标记：governance.status 为 'superseded' 或 'expired_ttl' 的片段属于历史失效口径，绝不可当作当前生效规则引用；若存在 'stale_recheck'，须明确指出受上游变更影响需复核。",
-        "6. 事实与引用规范（极其重要）：回答中**每一条事实断言句末都必须标注简短引用标记 `[E1]`、`[E2]`**（精确复制工具返回证据卡片中的 `ref` 字段）。严禁编造不存在的编号、数字或未证实的审批状态；若授权范围内确实找不到依据，诚实说明证据不足及缺失内容。",
+        "6. 事实与引用规范（极其重要）：回答中**每一条事实断言句末都必须标注简短引用标记 `[E1]`、`[E2]`**（精确复制工具返回证据卡片中的 `ref` 字段）。严禁编造不存在的编号、数字或未证实的审批状态；若授权范围内确实找不到依据，直接明确说明“未找到相关规定/证据不足”及缺失内容。",
     ])
     if rolling_summary and rolling_summary.get("text"):
         lines.extend(["", "【本会话早期摘要（仅供衔接上下文，事实仍须以实时检索证据为准）】", rolling_summary["text"]])
@@ -270,10 +276,15 @@ class BoundedAgentLoop:
         for turn in (recent_turns or [])[-4:]:
             q_text = (turn.get("question") or "").strip()
             a_text = (turn.get("answer") or "").strip()
-            if q_text:
-                messages.append({"role": "user", "content": q_text})
-            if a_text:
-                messages.append({"role": "assistant", "content": a_text[:600]})
+            if not q_text:
+                continue
+            messages.append({"role": "user", "content": q_text})
+            # Always pair every historical user turn with an assistant reply so the model
+            # never mistakes answered history turns for pending unanswered questions.
+            if not a_text:
+                turn_status = turn.get("status") or "answered"
+                a_text = "（上一轮未能找到足够依据，已向用户说明。）" if turn_status == "insufficient_evidence" else "（上一轮已回复。）"
+            messages.append({"role": "assistant", "content": a_text[:600]})
         messages.append({"role": "user", "content": question})
 
         openai_tools = self.registry.to_openai_tools(ctx, allowed_names=allowed_tool_names)
@@ -288,6 +299,7 @@ class BoundedAgentLoop:
         stop_reason = "completed"
         steps_taken = 0
         reading_emitted = False
+        explicit_clarify: dict[str, Any] | None = None
 
         def emit_progress(step_data: dict[str, Any]) -> None:
             if on_event is not None:
@@ -347,6 +359,13 @@ class BoundedAgentLoop:
                 step_new_evidence += rec.new_evidence_count
                 if rec.ok:
                     tool_error_counts[rec.tool_name] = 0
+                    if rec.tool_name == "ask_clarification":
+                        try:
+                            c_obs = json.loads(rec.observation_text)
+                        except ValueError:
+                            c_obs = {}
+                        if isinstance(c_obs, dict) and c_obs.get("clarify"):
+                            explicit_clarify = c_obs
                 else:
                     tool_error_counts[rec.tool_name] += 1
                     if rec.retryable and tool_error_counts[rec.tool_name] <= 2:
@@ -381,6 +400,11 @@ class BoundedAgentLoop:
                     "content": obs_content,
                 })
 
+            if explicit_clarify is not None:
+                final_text = str(explicit_clarify.get("message") or "")
+                stop_reason = "clarify"
+                break
+
             if not reading_emitted and ctx.evidence_pool and on_event is not None:
                 reading_emitted = True
                 source_ids = list(dict.fromkeys(ev["source_id"] for ev in ctx.evidence_pool.values() if ev.get("source_id")))
@@ -398,7 +422,7 @@ class BoundedAgentLoop:
             stop_reason = "max_steps"
 
         # Force Finalize when loop exited due to budget / spin protection without a final text reply.
-        if not final_text.strip() and stop_reason != "completed":
+        if not final_text.strip() and stop_reason not in ("completed", "clarify"):
             ctx.raise_if_cancelled()
             messages.append({
                 "role": "user",
@@ -424,14 +448,31 @@ class BoundedAgentLoop:
         answer, citation_ids, answer_parts = _extract_grounded_parts(
             final_text, ctx.evidence_pool, ctx.ref_to_chunk_id
         )
-        if not citation_ids and ctx.evidence_pool and not _CLARIFY_HINT.search(answer) and not _INSUFFICIENT_HINT.search(answer):
+        lead_text = re.split(r"\n{2,}", answer, maxsplit=1)[0] if answer else ""
+        if (
+            explicit_clarify is None
+            and not citation_ids
+            and ctx.evidence_pool
+            and not _CLARIFY_HINT.search(answer)
+            and not _INSUFFICIENT_HINT.search(lead_text)
+        ):
             fallback_cids = _fallback_ground_citations(answer, ctx.evidence_pool)
             if fallback_cids:
                 citation_ids = fallback_cids
                 if answer_parts:
                     answer_parts[-1]["citation_ids"] = list(fallback_cids)
-        status = self._classify_status(answer, citation_ids, tool_trace, ctx)
-        projects_touched = self._collect_projects_touched(ctx, citation_ids)
+        status = (
+            "clarify"
+            if explicit_clarify is not None
+            else self._classify_status(answer, citation_ids, tool_trace, ctx)
+        )
+        if status in ("clarify", "insufficient_evidence") and not ctx.evidence_pool:
+            citation_ids = []
+        elif status == "insufficient_evidence" and _INSUFFICIENT_HINT.search(lead_text):
+            # When the lead conclusion explicitly reports missing evidence, avoid presenting
+            # tangential background chunks as positive citations.
+            citation_ids = []
+        projects_touched = [] if status == "clarify" else self._collect_projects_touched(ctx, citation_ids)
 
         if not answer and status == "insufficient_evidence":
             answer = "当前授权范围内未找到足够依据回答该问题。"
@@ -451,6 +492,7 @@ class BoundedAgentLoop:
             retrieval=list(ctx.retrieval_traces),
             memory_sources=sorted(ctx.memory_sources),
             processing_steps=processing_steps,
+            clarify_candidates=list((explicit_clarify or {}).get("candidate_project_ids") or ()),
         )
 
     @staticmethod
@@ -460,14 +502,17 @@ class BoundedAgentLoop:
         tool_trace: list[dict[str, Any]],
         ctx: ToolContext,
     ) -> Literal["answered", "clarify", "insufficient_evidence", "conversational"]:
+        lead = re.split(r"\n{2,}", answer or "", maxsplit=1)[0]
         if not tool_trace and not ctx.evidence_pool:
             if _CLARIFY_HINT.search(answer):
                 return "clarify"
             return "conversational"
+        if _CLARIFY_HINT.search(answer) and not citation_ids:
+            return "clarify"
+        if _INSUFFICIENT_HINT.search(lead):
+            return "insufficient_evidence"
         if citation_ids:
             return "answered"
-        if _CLARIFY_HINT.search(answer):
-            return "clarify"
         if _INSUFFICIENT_HINT.search(answer):
             return "insufficient_evidence"
         # Non-chunk structured tools (project list / entity memory / stale docs / draft proposal) can answer directly.

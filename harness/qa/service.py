@@ -555,7 +555,8 @@ class AnswerService:
                 })
         return history[-4:]
 
-    def _contextual_window(self, actor, conversation, projects, snapshot, *, role_ceiling=None, connection=None):
+    def _contextual_window(self, actor, conversation, projects, snapshot, *, role_ceiling=None, connection=None,
+                           include_answers=False):
         def _load(conn):
             rows = conn.execute("""
                 SELECT record FROM qa_runs WHERE conversation_id = ? AND actor_id = ?
@@ -591,8 +592,12 @@ class AnswerService:
                 turns.append(item)
             overflow = turns[:-RECENT_VERBATIM_TURNS] if len(turns) > RECENT_VERBATIM_TURNS else []
             recent = [
-                {"question": item["question"], "project_ids": item["project_ids"],
-                 **({"status": item["status"]} if "status" in item else {})}
+                {
+                    "question": item["question"],
+                    "project_ids": item["project_ids"],
+                    **({"answer": compact_text(item["answer"], MAX_HISTORY_ANSWER_CHARS)} if include_answers else {}),
+                    **({"status": item["status"]} if "status" in item else {}),
+                }
                 for item in turns[-RECENT_VERBATIM_TURNS:]
             ]
             summary = build_rolling_summary(overflow, revision=snapshot[0]) if overflow else None
@@ -2130,9 +2135,10 @@ class AnswerService:
                 validated_state, scope_reset_reason = validate_session_state(
                     raw_session_state, set(selected), current_revision=snapshot[0]
                 )
-            # Only use ACL-validated recent turns; never fall back to unfiltered intake messages.
+            # Load ACL-validated recent turns WITH assistant answers + rolling summary so historical
+            # user turns are always paired with assistant replies and revoked turns are strictly dropped.
             recent_turns, live_summary = self._contextual_window(
-                actor, conversation, selected, snapshot, role_ceiling=role_ceiling
+                actor, conversation, selected, snapshot, role_ceiling=role_ceiling, include_answers=True,
             )
             if live_summary is not None:
                 rolling_summary = live_summary
@@ -2281,7 +2287,7 @@ class AnswerService:
 
         run_id = uuid4().hex
         scope_issue = (
-            {"reason": "scope_unresolved", "candidate_project_ids": []}
+            {"reason": "scope_unresolved", "candidate_project_ids": list(loop_result.clarify_candidates)}
             if loop_result.status == "clarify"
             else None
         )

@@ -143,6 +143,8 @@ class MCPServerAndClientTests(unittest.TestCase):
         owner_names = {t["name"] for t in owner_tools}
         self.assertIn("search_knowledge", mem_names)
         self.assertNotIn("propose_doc_revision", mem_names)
+        self.assertNotIn("ask_clarification", mem_names)
+        self.assertNotIn("ask_clarification", owner_names)
         self.assertIn("propose_doc_revision", owner_names)
         self.assertTrue(next(t for t in mem_tools if t["name"] == "search_knowledge")["annotations"]["readOnlyHint"])
         self.assertFalse(next(t for t in owner_tools if t["name"] == "propose_doc_revision")["annotations"]["readOnlyHint"])
