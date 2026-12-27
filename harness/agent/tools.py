@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 import json
+import os
 from threading import Lock
 from time import time
 from typing import Any, Callable, Literal
@@ -20,23 +21,60 @@ from .cancellation import CancellationToken
 
 
 MAX_READ_SECTION_CHARS = 4000
-_UTC_PLUS_EIGHT = timezone(timedelta(hours=8))
 _PENDING_CHANGE_KINDS = frozenset({"proposal", "suspected_rule_change"})
 _RESOLVING_CHANGE_KINDS = frozenset({"owner_decision", "cancellation"})
 
 
-def _cst_time(timestamp: float) -> str:
-    return datetime.fromtimestamp(timestamp, _UTC_PLUS_EIGHT).isoformat()
+def _int_env(name: str, default: int, *, minimum: int | None = None, maximum: int | None = None) -> int:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        val = int(raw.strip())
+    except ValueError:
+        return default
+    if minimum is not None:
+        val = max(minimum, val)
+    if maximum is not None:
+        val = min(maximum, val)
+    return val
 
 
-def _parse_as_of_timestamp(as_of: str) -> float:
+@dataclass(frozen=True)
+class ToolRuntimeConfig:
+    """Configurable runtime limits and display timezone (defaults keep CST/4000/40)."""
+
+    display_tz_offset_hours: int = 8
+    max_read_section_chars: int = MAX_READ_SECTION_CHARS
+    max_catalog_items: int = 40
+
+    @property
+    def display_tz(self) -> timezone:
+        return timezone(timedelta(hours=self.display_tz_offset_hours))
+
+    @classmethod
+    def from_env(cls) -> "ToolRuntimeConfig":
+        return cls(
+            display_tz_offset_hours=_int_env("HARNESS_DISPLAY_TZ_OFFSET_HOURS", 8, minimum=-12, maximum=14),
+            max_read_section_chars=_int_env("HARNESS_MAX_READ_SECTION_CHARS", MAX_READ_SECTION_CHARS, minimum=500, maximum=16000),
+            max_catalog_items=_int_env("HARNESS_MAX_CATALOG_ITEMS", 40, minimum=5, maximum=200),
+        )
+
+
+def _display_time(timestamp: float, config: ToolRuntimeConfig | None = None) -> str:
+    tz = config.display_tz if config is not None else timezone(timedelta(hours=8))
+    return datetime.fromtimestamp(timestamp, tz).isoformat()
+
+
+def _parse_as_of_timestamp(as_of: str, config: ToolRuntimeConfig | None = None) -> float:
+    tz = config.display_tz if config is not None else timezone(timedelta(hours=8))
     raw = as_of.strip()
     dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
     if dt.utcoffset() is None:
-        dt = dt.replace(tzinfo=_UTC_PLUS_EIGHT)
+        dt = dt.replace(tzinfo=tz)
     ts = dt.timestamp()
     iso_time(ts)
-    _cst_time(ts)
+    _display_time(ts, config)
     return ts
 
 
@@ -47,7 +85,7 @@ def _resolve_tool_snapshot(ctx: "ToolContext", as_of: str | None) -> tuple[tuple
     if ctx.requested_time:
         return ctx.snapshot, None
     try:
-        ts = _parse_as_of_timestamp(as_of)
+        ts = _parse_as_of_timestamp(as_of, ctx.runtime_config)
     except (ValueError, OverflowError, OSError):
         return None, "as_of 时间格式无效，请使用 ISO 8601 格式（如 2025-03-01 或 2025-03-01T12:00:00+08:00）。"
     ctx.record_as_of(ts)
@@ -115,6 +153,7 @@ class ToolContext:
     now: float = field(default_factory=time)
     requested_time: bool = False
     evidence_mode: Literal["governed", "records"] = "records"
+    runtime_config: ToolRuntimeConfig = field(default_factory=ToolRuntimeConfig.from_env)
     requested_as_of: float | None = None
     evidence_pool: dict[str, dict] = field(default_factory=dict)
     ref_to_chunk_id: dict[str, str] = field(default_factory=dict)
@@ -248,6 +287,11 @@ class ToolSpec:
     max_output_chars: int = 3500
     raw_parameters_schema: dict[str, Any] | None = None
     mcp_exposed: bool = True
+    terminal_status: Literal["answered", "clarify", "insufficient_evidence", "conversational", "pending_confirmation"] | None = None
+    direct_answer_capable: bool = False
+    governed_only: bool = False
+    first_step_only: bool = False
+    requires_prior_tool_call: bool = False
 
     def parameters_schema(self) -> dict[str, Any]:
         if self.raw_parameters_schema is not None:
@@ -280,13 +324,26 @@ class ToolRegistry:
     def all_specs(self) -> list[ToolSpec]:
         return list(self._specs.values())
 
-    def list_specs(self, ctx: ToolContext, *, allowed_names: set[str] | None = None) -> list[ToolSpec]:
-        """Layer 1 ACL: filter visible tool declarations before sending schemas to the LLM."""
+    def list_specs(
+        self,
+        ctx: ToolContext,
+        *,
+        allowed_names: set[str] | None = None,
+        has_prior_tool_calls: bool | None = None,
+    ) -> list[ToolSpec]:
+        """Layer 1 ACL + protocol phase filtering before sending tool schemas to the LLM."""
         has_owner = None
         visible: list[ToolSpec] = []
         for spec in self._specs.values():
             if allowed_names is not None and spec.name not in allowed_names:
                 continue
+            if spec.governed_only and ctx.evidence_mode != "governed":
+                continue
+            if has_prior_tool_calls is not None:
+                if spec.first_step_only and has_prior_tool_calls:
+                    continue
+                if spec.requires_prior_tool_call and not has_prior_tool_calls:
+                    continue
             if not spec.read_only and not ctx.allow_write_tools:
                 continue
             if spec.requires_owner:
@@ -297,11 +354,26 @@ class ToolRegistry:
             visible.append(spec)
         return visible
 
-    def to_openai_tools(self, ctx: ToolContext, *, allowed_names: set[str] | None = None) -> list[dict[str, Any]]:
-        return [spec.to_openai_tool() for spec in self.list_specs(ctx, allowed_names=allowed_names)]
+    def to_openai_tools(
+        self,
+        ctx: ToolContext,
+        *,
+        allowed_names: set[str] | None = None,
+        has_prior_tool_calls: bool | None = None,
+    ) -> list[dict[str, Any]]:
+        return [
+            spec.to_openai_tool()
+            for spec in self.list_specs(
+                ctx,
+                allowed_names=allowed_names,
+                has_prior_tool_calls=has_prior_tool_calls,
+            )
+        ]
 
     def check_execution_permission(self, spec: ToolSpec, ctx: ToolContext) -> tuple[bool, str | None]:
         """Layer 2 ACL: re-verify live authorization right before executing any tool call."""
+        if spec.governed_only and ctx.evidence_mode != "governed":
+            return False, "该控制工具仅在 governed 模式下可用"
         if not spec.read_only and not ctx.allow_write_tools:
             return False, "当前会话未开启写工具权限"
         if spec.requires_owner and not ctx.actor_has_owner_role():
@@ -376,6 +448,24 @@ class AskClarificationArgs(BaseModel):
         default="scope_unresolved",
         description="澄清原因：scope_unresolved(缺少项目归属)、time_unresolved(历史时间表述含糊)、evidence_conflict(多个项目均命中冲突)",
     )
+
+
+class ReplyConversationalArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    message: str = Field(min_length=1, max_length=400, description="简短礼貌的寒暄、致谢或取消确认回复")
+
+
+class ReportInsufficientEvidenceArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    message: str = Field(min_length=1, max_length=1600, description="向用户明确说明已检索范围及缺失的关键依据（严禁编造结论）")
+    missing_points: list[str] = Field(default_factory=list, max_length=10, description="缺失的具体规则或数据项")
+    project_ids: list[str] = Field(default_factory=list, max_length=10, description="本次提问实际针对的目标项目 ID 列表（须来自授权目录）")
+
+
+class ReportPendingConfirmationArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    message: str = Field(min_length=1, max_length=1800, description="说明现行口径与待审/未决规则变更之间的冲突及双方依据（句末带 [E1]/[E2] 引用）")
+    citation_refs: list[str] = Field(default_factory=list, max_length=12, description="支撑双方依据的证据短编号列表（如 ['E1', 'E2']）")
 
 
 # ---------------------------------------------------------------------------
@@ -524,14 +614,14 @@ def _handle_search_knowledge(ctx: ToolContext, args: SearchKnowledgeArgs) -> Too
             or (item.get("change_evidence") or {}).get("occurred_at")
         )
         if occurred_ts is not None:
-            card["occurred_at_cst"] = _cst_time(occurred_ts)
+            card["occurred_at_cst"] = _display_time(occurred_ts, ctx.runtime_config)
         if item.get("knowledge_version_id"):
             card["rule_effective_status"] = rule_status
             if pub := item.get("rule_publication"):
                 pub_card: dict[str, Any] = {
                     "rule_key": pub["rule_key"],
-                    "published_at_cst": _cst_time(pub["published_at"]),
-                    "effective_at_cst": _cst_time(pub["effective_at"]),
+                    "published_at_cst": _display_time(pub["published_at"], ctx.runtime_config),
+                    "effective_at_cst": _display_time(pub["effective_at"], ctx.runtime_config),
                 }
                 if pub.get("authority") == "member_vote":
                     pub_card["authority"] = "member_vote"
@@ -556,7 +646,7 @@ def _handle_search_knowledge(ctx: ToolContext, args: SearchKnowledgeArgs) -> Too
                 "owner_verified": bool(ce.get("owner_verified")),
             }
             if ce.get("occurred_at") is not None:
-                ce_card["occurred_at_cst"] = _cst_time(ce["occurred_at"])
+                ce_card["occurred_at_cst"] = _display_time(ce["occurred_at"], ctx.runtime_config)
             if item.get("matter_state"):
                 ce_card["matter_state"] = item["matter_state"]
             card["change_evidence"] = ce_card
@@ -572,7 +662,7 @@ def _handle_search_knowledge(ctx: ToolContext, args: SearchKnowledgeArgs) -> Too
     payload: dict[str, Any] = {
         "project_ids": requested,
         "channel": args.channel,
-        "knowledge_at_cst": _cst_time(snapshot[1]),
+        "knowledge_at_cst": _display_time(snapshot[1], ctx.runtime_config),
         "count": len(cards),
         "evidence": cards,
     }
@@ -845,10 +935,11 @@ def _handle_read_source_section(ctx: ToolContext, args: ReadSourceSectionArgs) -
                 retryable=False,
             )
 
+        max_chars = ctx.runtime_config.max_read_section_chars
         total = len(full_text)
         start = min(args.char_start, total)
-        requested_end = args.char_end if args.char_end is not None else start + MAX_READ_SECTION_CHARS
-        end = min(total, max(start, min(requested_end, start + MAX_READ_SECTION_CHARS)))
+        requested_end = args.char_end if args.char_end is not None else start + max_chars
+        end = min(total, max(start, min(requested_end, start + max_chars)))
         excerpt = full_text[start:end]
 
         # Find overlapping chunks and register them into evidence_pool so citations remain grounded.
@@ -1014,7 +1105,7 @@ def _handle_propose_doc_revision(ctx: ToolContext, args: ProposeDocRevisionArgs)
 
 
 def _handle_ask_clarification(ctx: ToolContext, args: AskClarificationArgs) -> ToolResult:
-    """Control tool signaling an explicit clarification turn (does not run retrieval)."""
+    """Terminal control tool signaling an explicit clarification turn (does not run retrieval)."""
     ctx.raise_if_cancelled()
     with ctx.connect() as conn:
         roles = ctx.effective_roles(conn)
@@ -1022,7 +1113,8 @@ def _handle_ask_clarification(ctx: ToolContext, args: AskClarificationArgs) -> T
     return ToolResult(
         ok=True,
         data={
-            "clarify": True,
+            "terminal": True,
+            "status": "clarify",
             "reason": args.reason,
             "message": args.message.strip(),
             "candidate_project_ids": valid_candidates,
@@ -1030,22 +1122,68 @@ def _handle_ask_clarification(ctx: ToolContext, args: AskClarificationArgs) -> T
     )
 
 
+def _handle_reply_conversational(ctx: ToolContext, args: ReplyConversationalArgs) -> ToolResult:
+    """Terminal control tool for pure greetings, thanks, acknowledgements, or cancellations."""
+    ctx.raise_if_cancelled()
+    return ToolResult(
+        ok=True,
+        data={
+            "terminal": True,
+            "status": "conversational",
+            "message": args.message.strip(),
+        },
+    )
+
+
+def _handle_report_insufficient_evidence(ctx: ToolContext, args: ReportInsufficientEvidenceArgs) -> ToolResult:
+    """Terminal control tool reporting verified lack of evidence after authorized retrieval."""
+    ctx.raise_if_cancelled()
+    with ctx.connect() as conn:
+        roles = ctx.effective_roles(conn)
+    valid_projects = [pid for pid in dict.fromkeys(args.project_ids) if pid in roles]
+    return ToolResult(
+        ok=True,
+        data={
+            "terminal": True,
+            "status": "insufficient_evidence",
+            "message": args.message.strip(),
+            "missing_points": [p.strip() for p in args.missing_points if p.strip()],
+            "project_ids": valid_projects,
+        },
+    )
+
+
+def _handle_report_pending_confirmation(ctx: ToolContext, args: ReportPendingConfirmationArgs) -> ToolResult:
+    """Terminal control tool (governed mode) reporting an unresolved blocking rule conflict."""
+    ctx.raise_if_cancelled()
+    return ToolResult(
+        ok=True,
+        data={
+            "terminal": True,
+            "status": "pending_confirmation",
+            "message": args.message.strip(),
+            "citation_refs": [r.strip() for r in args.citation_refs if r.strip()],
+        },
+    )
+
+
 def build_default_tool_registry() -> ToolRegistry:
-    """Create the default 6-tool production registry for SuperEmployee."""
+    """Create the default production registry (6 enterprise MCP tools + loop terminal control tools)."""
     registry = ToolRegistry()
     registry.register(ToolSpec(
         name="list_authorized_projects",
-        description="列出当前用户有权限访问的所有项目 ID、名称及角色。当用户提到项目简称、不确定项目 ID 或需要确认范围时先调用。",
+        description="列出当前用户有权限访问的所有项目 ID、名称、别称及角色。当用户提到项目简称、不确定项目 ID 或需要确认范围时先调用。",
         args_model=ListProjectsArgs,
         handler=_handle_list_projects,
         concurrency_safe=True,
         read_only=True,
+        direct_answer_capable=True,
         timeout_s=5.0,
         max_output_chars=2000,
     ))
     registry.register(ToolSpec(
         name="search_knowledge",
-        description="在授权项目范围内执行混合检索（BM25+向量+重排+过时口径治理装配），返回带 chunk_id、原文偏移与治理状态的证据切片。支持多跳补搜和按通道过滤。",
+        description="在授权项目范围内执行混合检索（BM25+向量+重排+过时口径治理装配），返回带 chunk_id、原文偏移、发布/审核状态与治理状态的证据切片。支持多跳补搜、按通道过滤及 as_of 历史时点查询。",
         args_model=SearchKnowledgeArgs,
         handler=_handle_search_knowledge,
         concurrency_safe=True,
@@ -1060,6 +1198,7 @@ def build_default_tool_registry() -> ToolRegistry:
         handler=_handle_lookup_entity_memory,
         concurrency_safe=True,
         read_only=True,
+        direct_answer_capable=True,
         timeout_s=10.0,
         max_output_chars=3600,
     ))
@@ -1080,6 +1219,7 @@ def build_default_tool_registry() -> ToolRegistry:
         handler=_handle_list_stale_docs,
         concurrency_safe=True,
         read_only=True,
+        direct_answer_capable=True,
         timeout_s=10.0,
         max_output_chars=3000,
     ))
@@ -1091,12 +1231,26 @@ def build_default_tool_registry() -> ToolRegistry:
         concurrency_safe=False,
         read_only=False,
         requires_owner=True,
+        direct_answer_capable=True,
         timeout_s=45.0,
         max_output_chars=3000,
     ))
     registry.register(ToolSpec(
+        name="reply_conversational",
+        description="仅用于纯寒暄、致谢、确认收到或放弃/取消提问（如“好的谢谢，我知道了”“算了先不查了”），直接结束本轮。严禁用于回答任何业务事实、规则、指标或数字问题。",
+        args_model=ReplyConversationalArgs,
+        handler=_handle_reply_conversational,
+        concurrency_safe=False,
+        read_only=True,
+        timeout_s=5.0,
+        max_output_chars=800,
+        mcp_exposed=False,
+        terminal_status="conversational",
+        first_step_only=True,
+    ))
+    registry.register(ToolSpec(
         name="ask_clarification",
-        description="当问句缺少项目范围且当前会话无活跃项目、存在多个等价候选项目无法判断时，调用此工具直接向用户反问澄清（不要盲目检索多个项目）。",
+        description="当问句缺少项目范围且当前会话无活跃项目、存在多个等价候选项目无法判断，或历史时间表述含糊无法落到具体日期时，调用此工具直接向用户反问澄清（不要盲目检索多个项目）。",
         args_model=AskClarificationArgs,
         handler=_handle_ask_clarification,
         concurrency_safe=False,
@@ -1104,5 +1258,33 @@ def build_default_tool_registry() -> ToolRegistry:
         timeout_s=5.0,
         max_output_chars=1200,
         mcp_exposed=False,
+        terminal_status="clarify",
+    ))
+    registry.register(ToolSpec(
+        name="report_insufficient_evidence",
+        description="在授权范围内检索后，若仍未找到回答问题所需的关键规定、数据或审批标准，调用此工具明确告知用户缺失依据并结束本轮，严禁凭猜测或旁枝材料强行作答。",
+        args_model=ReportInsufficientEvidenceArgs,
+        handler=_handle_report_insufficient_evidence,
+        concurrency_safe=False,
+        read_only=True,
+        timeout_s=5.0,
+        max_output_chars=2000,
+        mcp_exposed=False,
+        terminal_status="insufficient_evidence",
+        requires_prior_tool_call=True,
+    ))
+    registry.register(ToolSpec(
+        name="report_pending_confirmation",
+        description="【仅 governed 模式】检索发现现行口径与未决规则变更存在阻塞性冲突（suspected_rule_change 且尚未消解）时，调用此工具说明冲突双方依据并标记为待确认。",
+        args_model=ReportPendingConfirmationArgs,
+        handler=_handle_report_pending_confirmation,
+        concurrency_safe=False,
+        read_only=True,
+        timeout_s=5.0,
+        max_output_chars=2200,
+        mcp_exposed=False,
+        terminal_status="pending_confirmation",
+        governed_only=True,
+        requires_prior_tool_call=True,
     ))
     return registry

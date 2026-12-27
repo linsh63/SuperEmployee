@@ -311,8 +311,13 @@ class AgentLoopE2ETests(unittest.TestCase):
         self.assertLess(time.perf_counter() - started, 0.5)
         self.assertEqual(caught, ["user_stopped"])
 
-        # Lease is released immediately -> follow-up question succeeds without 409!
-        self.model._script_fn = lambda *a: ToolTurnResult("你好，已恢复。", (), "stop", {"total_tokens": 15})
+        # Lease is released immediately -> follow-up greeting succeeds via reply_conversational without 409!
+        self.model._script_fn = lambda *a: ToolTurnResult(
+            "",
+            (ToolCallItem("rc_hi", "reply_conversational", json.dumps({"message": "你好，已恢复。"})),),
+            "tool_calls",
+            {"total_tokens": 15},
+        )
         with patch.dict(os.environ, {"HARNESS_AGENT_LOOP": "1"}):
             reply2 = self.chat.ask(self.member, self.team_id, "sess-cancel", "你好", "req-c2")
         self.assertEqual(reply2["status"], "conversational")
@@ -456,7 +461,12 @@ class AgentLoopE2ETests(unittest.TestCase):
 
         def script_t2(idx, task, messages, tools, cancel_token):
             seen_messages.extend(messages)
-            return ToolTurnResult("您当前无权访问该项目，请确认要查询的其他项目。", (), "stop", {"total_tokens": 20})
+            return ToolTurnResult(
+                "",
+                (ToolCallItem("cl_rev", "ask_clarification", json.dumps({"message": "您当前无权访问该项目，请确认要查询的其他项目。"})),),
+                "tool_calls",
+                {"total_tokens": 20},
+            )
 
         self.model._script_fn = script_t2
         with patch.dict(os.environ, {"HARNESS_AGENT_LOOP": "1"}):
@@ -716,18 +726,27 @@ class AgentLoopE2ETests(unittest.TestCase):
         self.assertEqual(ss1["phase"], "awaiting_clarification")
         self.assertEqual(ss1["pending"]["original_question"], "咱们这边预算批了多少？")
 
-        # T2 cancels ("算了先不查了") -> conversational & clears pending.
+        # T2 cancels ("算了先不查了") -> reply_conversational terminates cleanly & clears pending!
         seen_sys = []
+        seen_tools_step1 = []
 
         def script_cancel(idx, task, messages, tools, cancel_token):
             seen_sys.append(messages[0]["content"])
-            return ToolTurnResult("好的，有需要随时告诉我。", (), "stop", {"total_tokens": 15})
+            seen_tools_step1.extend(t["function"]["name"] for t in (tools or ()))
+            return ToolTurnResult(
+                "",
+                (ToolCallItem("rc_cancel", "reply_conversational", json.dumps({"message": "好的，有需要随时告诉我。"})),),
+                "tool_calls",
+                {"total_tokens": 15},
+            )
 
         self.model._script_fn = script_cancel
         with patch.dict(os.environ, {"HARNESS_AGENT_LOOP": "1"}):
             r2 = self.chat.ask(self.member, self.team_id, "sess-clarify", "算了先不查了", "req-cl-2")
         self.assertEqual(r2["status"], "conversational")
         self.assertIn("咱们这边预算批了多少？", seen_sys[0])
+        self.assertIn("reply_conversational", seen_tools_step1)
+        self.assertNotIn("report_insufficient_evidence", seen_tools_step1)
         with self.store.database.connect() as conn:
             ss2 = json.loads(conn.execute(
                 "SELECT session_state FROM chat_sessions WHERE id = ? AND actor_id = ?",
@@ -736,19 +755,33 @@ class AgentLoopE2ETests(unittest.TestCase):
         self.assertIsNone(ss2["pending"])
         self.assertEqual(ss2["phase"], "idle")
 
-    def test_insufficient_lead_overrides_tangential_citation_tag(self):
+    def test_report_insufficient_evidence_protocol_and_active_scope_focus(self):
+        step2_tools = []
+        step_n = {"n": 0}
+
         def script(idx, task, messages, tools, cancel_token):
-            if idx == 0:
+            s = step_n["n"]
+            step_n["n"] += 1
+            if s == 0:
                 return ToolTurnResult(
                     content="",
                     tool_calls=(ToolCallItem("ins_1", "search_knowledge", json.dumps({"query": "抖音KOL特批", "project_ids": [self.proj_id]})),),
                     finish_reason="tool_calls",
                     usage={"total_tokens": 30},
                 )
+            step2_tools.extend(t["function"]["name"] for t in (tools or ()))
             return ToolTurnResult(
-                content="抱歉，授权知识库中没有找到关于抖音头部KOL直播是否需要总经理特批的任何规定。\n\n仅查到广告投放预算3000元 [E1]。",
-                tool_calls=(),
-                finish_reason="stop",
+                content="",
+                tool_calls=(ToolCallItem(
+                    "ins_2",
+                    "report_insufficient_evidence",
+                    json.dumps({
+                        "message": "授权知识库中未检索到关于抖音头部KOL直播是否需要总经理特批的任何规定。",
+                        "missing_points": ["总经理特批规定", "单场费用上限"],
+                        "project_ids": [self.proj_id],
+                    }),
+                ),),
+                finish_reason="tool_calls",
                 usage={"total_tokens": 25},
             )
 
@@ -757,6 +790,15 @@ class AgentLoopE2ETests(unittest.TestCase):
             reply = self.chat.ask(self.member, self.team_id, "sess-insuff", "618请抖音头部KOL要总经理特批吗？", "req-ins-1")
         self.assertEqual(reply["status"], "insufficient_evidence")
         self.assertEqual(reply["citations"], [])
+        self.assertIn("report_insufficient_evidence", step2_tools)
+        self.assertNotIn("reply_conversational", step2_tools)
+        self.assertNotIn("report_pending_confirmation", step2_tools)
+        with self.store.database.connect() as conn:
+            ss = json.loads(conn.execute(
+                "SELECT session_state FROM chat_sessions WHERE id = ? AND actor_id = ?",
+                ("sess-insuff", self.member["id"]),
+            ).fetchone()["session_state"])
+        self.assertEqual(ss["active_scope"]["project_ids"], [self.proj_id])
 
 
 if __name__ == "__main__":

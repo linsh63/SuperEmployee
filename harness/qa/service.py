@@ -2424,12 +2424,20 @@ class AnswerService:
                     actor, conversation, selected, effective_snapshot,
                     role_ceiling=role_ceiling, connection=connection,
                 )
+                session_active_projects = projects_used
+                if loop_result.status == "insufficient_evidence":
+                    if loop_result.insufficient_project_ids:
+                        focused = [pid for pid in loop_result.insufficient_project_ids if pid in selected]
+                        if focused:
+                            session_active_projects = focused
+                    elif named_projects_ctx:
+                        session_active_projects = [p["id"] for p in named_projects_ctx]
                 updated_state = next_session_state(
                     validated_state if isinstance(validated_state, dict) else None,
                     status=loop_result.status,
                     request_type="reply" if loop_result.status == "conversational" else "work",
                     scope_issue=scope_issue,
-                    projects=projects_used,
+                    projects=session_active_projects,
                     selected=selected,
                     pending_question=record.get("pending_project_question") or question,
                     run_id=run_id,
