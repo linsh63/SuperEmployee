@@ -761,6 +761,25 @@ class AgentLoopE2ETests(unittest.TestCase):
         self.assertEqual(ss2["phase"], "idle")
 
     def test_report_insufficient_evidence_protocol_and_active_scope_focus(self):
+        # Add a second authorized project to verify deterministic named_projects takes priority over
+        # speculative multi-project IDs reported in report_insufficient_evidence.
+        extra_proj = self.client.post(
+            f"/api/v1/teams/{self.team_id}/projects",
+            headers={"Authorization": f"Bearer {self.owner_token}"},
+            json={
+                "name": "旗舰店季度推广",
+                "bound_group_ids": ["grp_flag"],
+                "new_external_groups": [{
+                    "id": "grp_flag", "platform": "internal", "platformLabel": "内部",
+                    "groupName": "旗舰店群", "isMultiProject": False,
+                }],
+            },
+        ).json()
+        extra_id = extra_proj["id"]
+        with self.store.database.connect(write=True) as conn:
+            conn.execute("INSERT OR REPLACE INTO memberships VALUES (?, ?, 'member')", (self.member["id"], extra_id))
+        self.store.cache.invalidate()
+
         step2_tools = []
         step_n = {"n": 0}
 
@@ -770,7 +789,7 @@ class AgentLoopE2ETests(unittest.TestCase):
             if s == 0:
                 return ToolTurnResult(
                     content="",
-                    tool_calls=(ToolCallItem("ins_1", "search_knowledge", json.dumps({"query": "抖音KOL特批", "project_ids": [self.proj_id]})),),
+                    tool_calls=(ToolCallItem("ins_1", "search_knowledge", json.dumps({"query": "抖音KOL特批", "project_ids": [self.proj_id, extra_id]})),),
                     finish_reason="tool_calls",
                     usage={"total_tokens": 30},
                 )
@@ -783,7 +802,7 @@ class AgentLoopE2ETests(unittest.TestCase):
                     json.dumps({
                         "message": "授权知识库中未检索到关于抖音头部KOL直播是否需要总经理特批的任何规定。",
                         "missing_points": ["总经理特批规定", "单场费用上限"],
-                        "project_ids": [self.proj_id],
+                        "project_ids": [self.proj_id, extra_id],
                     }),
                 ),),
                 finish_reason="tool_calls",
@@ -792,7 +811,7 @@ class AgentLoopE2ETests(unittest.TestCase):
 
         self.model._script_fn = script
         with patch.dict(os.environ, {"HARNESS_AGENT_LOOP": "1"}):
-            reply = self.chat.ask(self.member, self.team_id, "sess-insuff", "618请抖音头部KOL要总经理特批吗？", "req-ins-1")
+            reply = self.chat.ask(self.member, self.team_id, "sess-insuff", "618大促上线请抖音头部KOL要总经理特批吗？", "req-ins-1")
         self.assertEqual(reply["status"], "insufficient_evidence")
         self.assertEqual(reply["citations"], [])
         self.assertIn("report_insufficient_evidence", step2_tools)
@@ -803,6 +822,7 @@ class AgentLoopE2ETests(unittest.TestCase):
                 "SELECT session_state FROM chat_sessions WHERE id = ? AND actor_id = ?",
                 ("sess-insuff", self.member["id"]),
             ).fetchone()["session_state"])
+        # Deterministic named project (618大促上线) MUST prevent extra_id from polluting active_scope!
         self.assertEqual(ss["active_scope"]["project_ids"], [self.proj_id])
 
     def test_force_finalize_allows_report_insufficient_evidence_without_retrieval_tools(self):

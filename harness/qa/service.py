@@ -2431,12 +2431,12 @@ class AnswerService:
                 )
                 session_active_projects = projects_used
                 if loop_result.status == "insufficient_evidence":
-                    if loop_result.insufficient_project_ids:
+                    if named_projects_ctx:
+                        session_active_projects = [p["id"] for p in named_projects_ctx]
+                    elif loop_result.insufficient_project_ids:
                         focused = [pid for pid in loop_result.insufficient_project_ids if pid in selected]
                         if focused:
                             session_active_projects = focused
-                    elif named_projects_ctx:
-                        session_active_projects = [p["id"] for p in named_projects_ctx]
                 updated_state = next_session_state(
                     validated_state if isinstance(validated_state, dict) else None,
                     status=loop_result.status,
