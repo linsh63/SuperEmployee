@@ -375,6 +375,105 @@ class AgentLoopE2ETests(unittest.TestCase):
         self.assertEqual(seen_token["token"].reason, "client_disconnected")
         self.assertTrue(exited.wait(timeout=1.0))
 
+    def test_multi_project_memory_sources_pass_validate_record_and_e1_alias_grounds(self):
+        # Create a second project + source + memory edge to verify multi-project provenance does not 404.
+        proj2 = self.client.post(
+            f"/api/v1/teams/{self.team_id}/projects",
+            headers={"Authorization": f"Bearer {self.owner_token}"},
+            json={
+                "name": "法务合同合规专项",
+                "bound_group_ids": ["grp_law"],
+                "new_external_groups": [{
+                    "id": "grp_law", "platform": "internal", "platformLabel": "内部",
+                    "groupName": "法务群", "isMultiProject": False,
+                }],
+            },
+        ).json()
+        proj2_id = proj2["id"]
+        with self.store.database.connect(write=True) as conn:
+            conn.execute("INSERT OR REPLACE INTO memberships VALUES (?, ?, 'owner')", (self.owner["id"], proj2_id))
+            conn.execute("INSERT OR REPLACE INTO memberships VALUES (?, ?, 'member')", (self.member["id"], proj2_id))
+        self.store.cache.invalidate()
+        src2 = self.store.queue_import(
+            self.owner, proj2_id, "合同审批制度.md", "合同审批必须覆盖法务审阅环节，金额超5万需总监复核。", [], "project", "req-law"
+        )
+        while self.store.process_next():
+            pass
+        while self.qa.retriever.index_next():
+            pass
+
+        def script(idx, task, messages, tools, cancel_token):
+            if idx == 0:
+                return ToolTurnResult(
+                    content="",
+                    tool_calls=(
+                        ToolCallItem("m_a", "search_knowledge", json.dumps({"query": "618 总预算", "project_ids": [self.proj_id]})),
+                        ToolCallItem("m_b", "read_source_section", json.dumps({"source_id": src2["id"], "char_start": 0})),
+                    ),
+                    finish_reason="tool_calls",
+                    usage={"total_tokens": 80},
+                )
+            # Cite using compact [E1] and [E2] aliases!
+            return ToolTurnResult(
+                content="618方案总预算为10000元 [E1]；法务合同审批必须覆盖法务审阅环节 [E2]。",
+                tool_calls=(),
+                finish_reason="stop",
+                usage={"total_tokens": 50},
+            )
+
+        self.model._script_fn = script
+        with patch.dict(os.environ, {"HARNESS_AGENT_LOOP": "1"}):
+            reply = self.chat.ask(self.member, self.team_id, "sess-multi-proj", "对比618预算和法务审批", "req-mp-1")
+        self.assertEqual(reply["status"], "answered")
+        self.assertEqual(len(reply["citations"]), 2)
+        self.assertNotIn("[E1]", reply["answer"])
+        self.assertNotIn("[E2]", reply["answer"])
+
+    def test_revocation_clears_active_scope_and_never_leaks_prior_history(self):
+        # T1 answers inside proj_id.
+        def script_t1(idx, task, messages, tools, cancel_token):
+            if idx == 0:
+                return ToolTurnResult(
+                    content="",
+                    tool_calls=(ToolCallItem("s1", "search_knowledge", json.dumps({"query": "总预算", "project_ids": [self.proj_id]})),),
+                    finish_reason="tool_calls",
+                    usage={"total_tokens": 40},
+                )
+            return ToolTurnResult("总预算为10000元 [E1]。", (), "stop", {"total_tokens": 30})
+
+        self.model._script_fn = script_t1
+        with patch.dict(os.environ, {"HARNESS_AGENT_LOOP": "1"}):
+            r1 = self.chat.ask(self.member, self.team_id, "sess-revoke", "618大促总预算是多少？", "req-rev-1")
+        self.assertEqual(r1["status"], "answered")
+
+        # Revoke member's access to proj_id before T2!
+        with self.store.database.connect(write=True) as conn:
+            conn.execute("DELETE FROM memberships WHERE user_id = ? AND project_id = ?", (self.member["id"], self.proj_id))
+            self.store.database.bump_revision(conn)
+        self.store.cache.invalidate()
+
+        seen_messages = []
+
+        def script_t2(idx, task, messages, tools, cancel_token):
+            seen_messages.extend(messages)
+            return ToolTurnResult("您当前无权访问该项目，请确认要查询的其他项目。", (), "stop", {"total_tokens": 20})
+
+        self.model._script_fn = script_t2
+        with patch.dict(os.environ, {"HARNESS_AGENT_LOOP": "1"}):
+            r2 = self.chat.ask(self.member, self.team_id, "sess-revoke", "那明细项各是多少？", "req-rev-2")
+        self.assertEqual(r2["status"], "clarify")
+        # T1's revoked answer MUST NOT appear in T2's prompt messages!
+        prompt_blob = json.dumps(seen_messages, ensure_ascii=False)
+        self.assertNotIn("10000元", prompt_blob)
+        # Persisted session_state active_scope MUST NOT retain revoked proj_id!
+        with self.store.database.connect() as conn:
+            raw_ss = conn.execute(
+                "SELECT session_state FROM chat_sessions WHERE id = ? AND actor_id = ?",
+                ("sess-revoke", self.member["id"]),
+            ).fetchone()["session_state"]
+        ss = json.loads(raw_ss)
+        self.assertIsNone(ss.get("active_scope"))
+
 
 if __name__ == "__main__":
     unittest.main()

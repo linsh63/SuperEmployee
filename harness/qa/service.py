@@ -2115,27 +2115,43 @@ class AnswerService:
                 actor, scope, search_first=True, allowed_projects=allowed_projects
             )
         role_ceiling = {item["id"]: item["role"] for item in catalog}
+        catalog_by_id = {item["id"]: item for item in catalog}
         recent_turns: list[dict] = []
         rolling_summary = None
         summary_refs = None
-        raw_session_state = None
+        validated_state = None
+        scope_reset_reason = None
+        active_projects_ctx: list[dict] = []
+        pending_question: str | None = None
 
         if conversation.startswith("chat:") and not initial_turn:
-            _followup, recent_messages, _pending, raw_session_state = self._conversation_intake(actor, conversation)
+            _followup, _recent_messages, pending_intake, raw_session_state = self._conversation_intake(actor, conversation)
+            if raw_session_state is not None:
+                validated_state, scope_reset_reason = validate_session_state(
+                    raw_session_state, set(selected), current_revision=snapshot[0]
+                )
+            # Only use ACL-validated recent turns; never fall back to unfiltered intake messages.
             recent_turns, live_summary = self._contextual_window(
                 actor, conversation, selected, snapshot, role_ceiling=role_ceiling
             )
-            if not recent_turns and recent_messages:
-                recent_turns = [
-                    {"question": m.get("question", ""), "answer": m.get("answer", "")}
-                    for m in recent_messages[-4:]
-                ]
             if live_summary is not None:
                 rolling_summary = live_summary
                 summary_refs = {
                     "project_ids": list(live_summary.get("project_ids") or ()),
                     "source_ids": list(live_summary.get("source_ids") or ()),
                 }
+            if isinstance(validated_state, dict):
+                active_scope = validated_state.get("active_scope") or {}
+                for pid in active_scope.get("project_ids") or ():
+                    if pid in catalog_by_id:
+                        active_projects_ctx.append(catalog_by_id[pid])
+                pending_obj = validated_state.get("pending")
+                if isinstance(pending_obj, dict) and (pending_obj.get("original_question") or pending_obj.get("question")):
+                    pending_question = str(pending_obj.get("original_question") or pending_obj.get("question"))
+            if pending_question is None and isinstance(pending_intake, dict) and (
+                pending_intake.get("original_question") or pending_intake.get("question")
+            ):
+                pending_question = str(pending_intake.get("original_question") or pending_intake.get("question"))
 
         ctx = ToolContext(
             store=self.store,
@@ -2167,6 +2183,9 @@ class AnswerService:
                         knowledge_at_cst=_cst_time(snapshot[1]) if requested_time else None,
                         recent_turns=recent_turns,
                         rolling_summary=rolling_summary,
+                        active_projects=active_projects_ctx,
+                        pending_question=pending_question,
+                        scope_reset_reason=scope_reset_reason,
                         on_event=on_event,
                         http_client=http_client,
                         partial_stats=partial_stats,
@@ -2180,6 +2199,9 @@ class AnswerService:
                     knowledge_at_cst=_cst_time(snapshot[1]) if requested_time else None,
                     recent_turns=recent_turns,
                     rolling_summary=rolling_summary,
+                    active_projects=active_projects_ctx,
+                    pending_question=pending_question,
+                    scope_reset_reason=scope_reset_reason,
                     on_event=on_event,
                     partial_stats=partial_stats,
                 )
@@ -2219,16 +2241,43 @@ class AnswerService:
             item["id"]: {key: item[key] for key in ("id", "source_id", "applicable_project_ids")}
             for item in evidence_by_id.values()
         }
-        projects_used = loop_result.projects_touched or (
-            list(dict.fromkeys(item["project_id"] for item in evidence_by_id.values() if item.get("project_id")))
-        )
-        for sid in loop_result.memory_sources:
-            ref_id = f"memory_tool:{sid}"
-            refs.setdefault(ref_id, {
-                "id": ref_id,
-                "source_id": sid,
-                "applicable_project_ids": projects_used or selected,
-            })
+        projects_used = list(loop_result.projects_touched)
+        if not projects_used:
+            projects_used = list(dict.fromkeys(
+                item["project_id"] for item in evidence_by_id.values()
+                if item.get("project_id") and item["project_id"] != SHARED_PROJECT
+            ))
+        # Resolve exact real source project_ids for memory/read tool provenance so multi-project
+        # validation never tags a Project-A source as requiring Project-B applicability.
+        if loop_result.memory_sources:
+            with self.store.database.connect() as conn:
+                ph = ", ".join("?" for _ in loop_result.memory_sources)
+                src_rows = conn.execute(
+                    f"SELECT id, project_id FROM sources WHERE id IN ({ph})",
+                    tuple(loop_result.memory_sources),
+                ).fetchall()
+            src_proj = {row["id"]: row["project_id"] for row in src_rows}
+            for sid in loop_result.memory_sources:
+                pid = src_proj.get(sid)
+                if pid and pid != SHARED_PROJECT and pid not in projects_used:
+                    projects_used.append(pid)
+                ref_id = f"memory_tool:{sid}"
+                # Keep applicable_project_ids scoped strictly to this source's real project
+                # (or empty for shared so evidence_visible validates against combined scope).
+                refs.setdefault(ref_id, {
+                    "id": ref_id,
+                    "source_id": sid,
+                    "applicable_project_ids": [pid] if pid and pid != SHARED_PROJECT else [],
+                })
+        if not projects_used and refs:
+            # Shared-only evidence fallback when no non-shared project was touched.
+            for item in evidence_by_id.values():
+                if item.get("project_id") and item["project_id"] not in projects_used:
+                    projects_used.append(item["project_id"])
+            if not projects_used and SHARED_PROJECT in role_ceiling:
+                projects_used = [SHARED_PROJECT]
+        if len(projects_used) > 1 and SHARED_PROJECT in projects_used:
+            projects_used = [pid for pid in projects_used if pid != SHARED_PROJECT]
 
         run_id = uuid4().hex
         scope_issue = (
@@ -2306,7 +2355,7 @@ class AnswerService:
                     role_ceiling=role_ceiling, connection=connection,
                 )
                 updated_state = next_session_state(
-                    raw_session_state if isinstance(raw_session_state, dict) else None,
+                    validated_state if isinstance(validated_state, dict) else None,
                     status=loop_result.status,
                     request_type="reply" if loop_result.status == "conversational" else "work",
                     scope_issue=scope_issue,

@@ -36,6 +36,8 @@ class ToolContext:
     cancel_token: CancellationToken | None = None
     allow_write_tools: bool = False
     evidence_pool: dict[str, dict] = field(default_factory=dict)
+    ref_to_chunk_id: dict[str, str] = field(default_factory=dict)
+    chunk_id_to_ref: dict[str, str] = field(default_factory=dict)
     memory_sources: set[str] = field(default_factory=set)
     retrieval_traces: list[dict] = field(default_factory=list)
     _lock: Lock = field(default_factory=Lock, repr=False)
@@ -63,7 +65,7 @@ class ToolContext:
                     yield connection
 
     def register_evidence(self, items: list[dict]) -> list[str]:
-        """Thread-safely record retrieved evidence items and return newly added chunk IDs."""
+        """Thread-safely record retrieved evidence items and assign short [E1]..[En] citation refs."""
         new_ids: list[str] = []
         with self._lock:
             for item in items:
@@ -73,7 +75,15 @@ class ToolContext:
                 if cid not in self.evidence_pool:
                     new_ids.append(cid)
                 self.evidence_pool[cid] = item
+                if cid not in self.chunk_id_to_ref:
+                    ref = f"E{len(self.chunk_id_to_ref) + 1}"
+                    self.chunk_id_to_ref[cid] = ref
+                    self.ref_to_chunk_id[ref] = cid
         return new_ids
+
+    def ref_for(self, chunk_id: str) -> str | None:
+        with self._lock:
+            return self.chunk_id_to_ref.get(chunk_id)
 
     def register_memory_sources(self, source_ids: list[str] | set[str]) -> None:
         with self._lock:
@@ -320,6 +330,7 @@ def _handle_search_knowledge(ctx: ToolContext, args: SearchKnowledgeArgs) -> Too
     for item in evidence:
         char_start, char_end = spans.get(item["id"], (None, None))
         card: dict[str, Any] = {
+            "ref": ctx.ref_for(item["id"]) or item["id"],
             "chunk_id": item["id"],
             "source_id": item["source_id"],
             "project_id": item["project_id"],
@@ -658,6 +669,7 @@ def _handle_read_source_section(ctx: ToolContext, args: ReadSourceSectionArgs) -
             "total_chars": total,
             "has_more": end < total,
             "next_char_start": end if end < total else None,
+            "refs": [ctx.ref_for(item["id"]) or item["id"] for item in chunk_items],
             "chunk_ids": [item["id"] for item in chunk_items],
             "content": excerpt,
         },

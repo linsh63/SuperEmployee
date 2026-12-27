@@ -10,15 +10,17 @@ import re
 from typing import Any, Callable, Literal
 
 from harness.backend.knowledge import iso_time
+from harness.backend.store import SHARED_PROJECT
 from harness.qa.providers import ChatModel, ToolCallItem, ToolTurnResult
 from .cancellation import TurnCancelledError
 from .executor import ToolExecutionRecord, ToolExecutor, canonical_args_signature
 from .tools import ToolContext, ToolRegistry, build_default_tool_registry
 
 
-_CITATION_TAG = re.compile(r"\[([A-Za-z0-9._:-]+:\d+)\]")
-_CLARIFY_HINT = re.compile(r"(?:请确认|请问您问的是哪个项目|哪一个项目|请指定具体项目|请说明.*项目)")
-_INSUFFICIENT_HINT = re.compile(r"(?:证据不足|未找到相关|暂无.*记录|无法确认|没有找到.*依据)")
+_CITATION_BRACKET = re.compile(r"\[([^\[\]\n]{1,120})\]")
+_REF_TOKEN = re.compile(r"\bE(\d+)\b|([A-Za-z0-9._:-]+:\d+)")
+_CLARIFY_HINT = re.compile(r"(?:请确认|请问您问的是哪个项目|哪一个项目|请指定具体项目|请说明.*项目|具体指哪个项目|哪几个项目)")
+_INSUFFICIENT_HINT = re.compile(r"(?:证据不足|未找到相关|暂无.*记录|无法确认|没有找到.*依据|未查到|不包含.*信息)")
 
 
 def agent_loop_enabled() -> bool:
@@ -84,26 +86,42 @@ def _assistant_tool_message(result: ToolTurnResult) -> dict[str, Any]:
 
 
 def _extract_grounded_parts(
-    raw_text: str, evidence_pool: dict[str, dict]
+    raw_text: str,
+    evidence_pool: dict[str, dict],
+    ref_to_chunk_id: dict[str, str] | None = None,
 ) -> tuple[str, list[str], list[dict[str, Any]]]:
-    """Validate every [chunk_id] against ctx.evidence_pool and produce clean prose + answer_parts."""
+    """Validate [E1] aliases and [chunk_id] tags against evidence_pool and produce clean prose + answer_parts."""
     known = set(evidence_pool.keys())
+    ref_map = ref_to_chunk_id or {}
     all_citations: list[str] = []
     parts: list[dict[str, Any]] = []
     cleaned_paragraphs: list[str] = []
 
+    def _resolve_bracket(match: re.Match, cited_bucket: list[str]) -> str:
+        inner = match.group(1).strip()
+        tokens = list(_REF_TOKEN.finditer(inner))
+        if not tokens:
+            return match.group(0)
+        # Only treat bracket as a citation tag if its content consists solely of ref/chunk tokens and delimiters.
+        remainder = _REF_TOKEN.sub("", inner)
+        if re.sub(r"[\s,，、;；/]+", "", remainder):
+            return match.group(0)
+        for tok in tokens:
+            if tok.group(1) is not None:
+                cid = ref_map.get(f"E{tok.group(1)}")
+            else:
+                cid = tok.group(2)
+            if cid and cid in known:
+                if cid not in cited_bucket:
+                    cited_bucket.append(cid)
+                if cid not in all_citations:
+                    all_citations.append(cid)
+        return ""
+
     paragraphs = [p.strip() for p in re.split(r"\n{2,}", (raw_text or "").strip()) if p.strip()]
     for para in paragraphs:
         cited: list[str] = []
-        for match in _CITATION_TAG.finditer(para):
-            cid = match.group(1)
-            if cid in known:
-                if cid not in cited:
-                    cited.append(cid)
-                if cid not in all_citations:
-                    all_citations.append(cid)
-        # Strip valid and hallucinated [chunk_id] markers from displayed prose.
-        clean_text = _CITATION_TAG.sub("", para)
+        clean_text = _CITATION_BRACKET.sub(lambda m: _resolve_bracket(m, cited), para)
         clean_text = re.sub(r"[ \t]{2,}", " ", clean_text).strip()
         clean_text = re.sub(r"\s+([。！？，；：.,;:])", r"\1", clean_text)
         if not clean_text:
@@ -117,12 +135,40 @@ def _extract_grounded_parts(
     return final_answer, all_citations, parts
 
 
+def _fallback_ground_citations(answer: str, evidence_pool: dict[str, dict], limit: int = 3) -> list[str]:
+    """Deterministic fallback grounding when a grounded answer omits inline [E1] tags."""
+    if not answer or not evidence_pool:
+        return []
+    ans_nums = set(re.findall(r"\d+(?:\.\d+)?%?", answer))
+    ans_cjk = {w[i:i + 2] for w in re.findall(r"[\u4e00-\u9fff]+", answer) for i in range(max(0, len(w) - 1))}
+    ans_en = {w.casefold() for w in re.findall(r"[A-Za-z][A-Za-z0-9_-]{2,}", answer)}
+    scored: list[tuple[int, str]] = []
+    for cid, item in evidence_pool.items():
+        text = item.get("text") or ""
+        if not text:
+            continue
+        gov = item.get("governance") or {}
+        if gov.get("status") in {"superseded", "expired_ttl"}:
+            continue
+        ev_nums = set(re.findall(r"\d+(?:\.\d+)?%?", text))
+        ev_cjk = {w[i:i + 2] for w in re.findall(r"[\u4e00-\u9fff]+", text) for i in range(max(0, len(w) - 1))}
+        ev_en = {w.casefold() for w in re.findall(r"[A-Za-z][A-Za-z0-9_-]{2,}", text)}
+        score = 4 * len(ans_nums & ev_nums) + 3 * len(ans_en & ev_en) + len(ans_cjk & ev_cjk)
+        if score >= 6:
+            scored.append((score, cid))
+    scored.sort(key=lambda x: (-x[0], x[1]))
+    return [cid for _, cid in scored[:limit]]
+
+
 def _build_system_prompt(
     *,
     catalog: list[dict],
     server_time_cst: str,
     knowledge_at_cst: str | None,
     rolling_summary: dict | None,
+    active_projects: list[dict] | None = None,
+    pending_question: str | None = None,
+    scope_reset_reason: str | None = None,
     extra_instructions: str | None = None,
 ) -> str:
     catalog_lines = [
@@ -143,14 +189,30 @@ def _build_system_prompt(
         "",
         "【当前用户授权项目目录】",
         catalog_block,
+    ])
+    if active_projects:
+        active_desc = "、".join(f"{p['name']} (id={p['id']})" for p in active_projects)
+        lines.extend(["", f"【当前会话活跃项目范围】{active_desc}"])
+    else:
+        lines.extend(["", "【当前会话活跃项目范围】尚未锁定具体项目"])
+    if pending_question:
+        lines.append(f"【待澄清原始问题】上一轮正在等待用户明确项目以回答：{pending_question}")
+    if scope_reset_reason:
+        lines.append(f"【权限状态提示】此前会话关联项目的访问权限已变更或撤销（{scope_reset_reason}），严禁沿用或复述任何无权项目的历史内容。")
+
+    lines.extend([
         "",
         "【执行规则】",
-        "1. 纯寒暄/闲聊或无需查企业资料的问题，直接简短回复，不要调用工具。",
-        "2. 若用户提到项目简称（如“618大促”对应“618大促上线”）或上下文已明确项目范围，直接锁定对应项目 ID 检索，不要反复反问；仅当确实存在多个候选且无法判断时才向用户澄清。",
-        "3. 查证企业知识时，可在一轮内并行调用多个只读工具（例如跨项目对比并行查 search_knowledge，涉及规则变更/覆盖/依赖时并行查 lookup_entity_memory）。",
-        "4. 若检索切片被截断、表格缺少表头或总计行，必须调用 read_source_section 按偏移补读完整表格或条款后再作答。",
+        "1. 纯寒暄、致谢、确认收到或放弃提问（如“好的谢谢”“我知道了”“算了先不查了”）：**严禁调用任何工具**，直接一句简短礼貌回复即可。",
+        "2. 待澄清防盲搜：若用户询问某项目内部预算/指标/制度，但问句**未指明项目**、且当前会话**尚未锁定活跃项目**、授权目录又存在多个可能相关的项目时，**禁止挨个项目盲搜**，直接礼貌反问请用户确认具体项目（可列出 2-4 个候选项目名），不调用检索工具。",
+        "3. 项目范围延续与切换：",
+        "   - 若有【待澄清原始问题】且本轮用户给出了项目名（单个或多个对比），直接将项目名与原始问题合并检索并作答；",
+        "   - 若有【当前会话活跃项目范围】且用户使用代词追问（如“那这个方案里”“同一套标准里”），默认沿用当前活跃项目检索；",
+        "   - 若用户明确说“范围再加上/补充/同时对比某项目”，保留原活跃项目并将新项目一并纳入检索；若说“切到/只看某项目”，仅检索新项目；",
+        "   - 若用户提到项目简称（如“618专项”对应“年中618促销与用户运营专项”），直接对应目录中的精确 project_id。",
+        "4. 查证企业知识时，可在一轮内并行调用只读工具（例如跨项目对比并行查 search_knowledge，涉及规则变更/覆盖/依赖时并行查 lookup_entity_memory）；若切片截断表格或条款，调用 read_source_section 按偏移补读完整内容。",
         "5. 严守双时态治理标记：governance.status 为 'superseded' 或 'expired_ttl' 的片段属于历史失效口径，绝不可当作当前生效规则引用；若存在 'stale_recheck'，须明确指出受上游变更影响需复核。",
-        "6. 事实与引用规范：回答中的每一条事实断言都必须在句末标注来自工具结果的精确引用标记 [chunk_id]（例如 [src_abc:1]）。严禁编造不存在的 chunk_id、数字或未证实的审批状态；若证据不足，诚实说明缺失内容。",
+        "6. 事实与引用规范（极其重要）：回答中**每一条事实断言句末都必须标注简短引用标记 `[E1]`、`[E2]`**（精确复制工具返回证据卡片中的 `ref` 字段）。严禁编造不存在的编号、数字或未证实的审批状态；若授权范围内确实找不到依据，诚实说明证据不足及缺失内容。",
     ])
     if rolling_summary and rolling_summary.get("text"):
         lines.extend(["", "【本会话早期摘要（仅供衔接上下文，事实仍须以实时检索证据为准）】", rolling_summary["text"]])
@@ -184,6 +246,9 @@ class BoundedAgentLoop:
         knowledge_at_cst: str | None = None,
         recent_turns: list[dict] | None = None,
         rolling_summary: dict | None = None,
+        active_projects: list[dict] | None = None,
+        pending_question: str | None = None,
+        scope_reset_reason: str | None = None,
         extra_instructions: str | None = None,
         allowed_tool_names: set[str] | None = None,
         on_event: Callable[[str, dict], None] | None = None,
@@ -196,6 +261,9 @@ class BoundedAgentLoop:
             server_time_cst=server_time_cst,
             knowledge_at_cst=knowledge_at_cst,
             rolling_summary=rolling_summary,
+            active_projects=active_projects,
+            pending_question=pending_question,
+            scope_reset_reason=scope_reset_reason,
             extra_instructions=extra_instructions,
         )
         messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
@@ -335,7 +403,7 @@ class BoundedAgentLoop:
             messages.append({
                 "role": "user",
                 "content": (
-                    f"已触发循环保护（{stop_reason}），请立即停止调用工具，仅基于上述已获取的真实证据给出严谨、带 [chunk_id] 引用的最终答复；"
+                    f"已触发循环保护（{stop_reason}），请立即停止调用工具，仅基于上述已获取的真实证据给出严谨、带 [E1]/[E2] 引用的最终答复；"
                     "若证据不足请明确说明缺失内容，不要编造。"
                 ),
             })
@@ -353,7 +421,15 @@ class BoundedAgentLoop:
             _merge_usage(usage, final_turn.usage)
             final_text = final_turn.content or ""
 
-        answer, citation_ids, answer_parts = _extract_grounded_parts(final_text, ctx.evidence_pool)
+        answer, citation_ids, answer_parts = _extract_grounded_parts(
+            final_text, ctx.evidence_pool, ctx.ref_to_chunk_id
+        )
+        if not citation_ids and ctx.evidence_pool and not _CLARIFY_HINT.search(answer) and not _INSUFFICIENT_HINT.search(answer):
+            fallback_cids = _fallback_ground_citations(answer, ctx.evidence_pool)
+            if fallback_cids:
+                citation_ids = fallback_cids
+                if answer_parts:
+                    answer_parts[-1]["citation_ids"] = list(fallback_cids)
         status = self._classify_status(answer, citation_ids, tool_trace, ctx)
         projects_touched = self._collect_projects_touched(ctx, citation_ids)
 
@@ -407,12 +483,15 @@ class BoundedAgentLoop:
     @staticmethod
     def _collect_projects_touched(ctx: ToolContext, citation_ids: list[str]) -> list[str]:
         projects: list[str] = []
-        for cid in citation_ids:
-            item = ctx.evidence_pool.get(cid)
-            if item and item.get("project_id") and item["project_id"] not in projects:
-                projects.append(item["project_id"])
         for trace in ctx.retrieval_traces:
             for pid in trace.get("project_ids") or ():
                 if pid not in projects:
                     projects.append(pid)
+        for cid in citation_ids:
+            item = ctx.evidence_pool.get(cid)
+            pid = item.get("project_id") if item else None
+            if pid and pid != SHARED_PROJECT and pid not in projects:
+                projects.append(pid)
+        if len(projects) > 1 and SHARED_PROJECT in projects:
+            projects = [p for p in projects if p != SHARED_PROJECT]
         return projects

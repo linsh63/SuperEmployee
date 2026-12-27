@@ -224,6 +224,8 @@ class ToolExecutor:
             cancel_token=child_token,
             allow_write_tools=parent.allow_write_tools,
             evidence_pool=parent.evidence_pool,
+            ref_to_chunk_id=parent.ref_to_chunk_id,
+            chunk_id_to_ref=parent.chunk_id_to_ref,
             memory_sources=parent.memory_sources,
             retrieval_traces=parent.retrieval_traces,
             _lock=parent._lock,
