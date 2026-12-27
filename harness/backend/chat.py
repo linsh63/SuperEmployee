@@ -183,7 +183,14 @@ class Chat:
 
         # Recheck everything the answer model saw. Search candidates that never
         # entered its context remain protected by the separate run/audit API.
+        history_refs = record.get("history_refs")
+        validated_history = (
+            {**history_refs, "refs": [evidence(ref) for ref in history_refs.get("refs") or ()]}
+            if isinstance(history_refs, dict)
+            else history_refs
+        )
         validated = {**record, "context_refs": [evidence(ref) for ref in record["context_refs"]],
+                     **({"history_refs": validated_history} if validated_history is not None else {}),
                      "retrieval": []}
         try:
             self.qa._validate_record(conn, actor, validated)
@@ -360,10 +367,10 @@ class Chat:
                     )
                     remaining_parts = parts[1:] if has_uncited_lead else parts
                     remaining_answer = "\n\n".join(part["text"] for part in remaining_parts) if has_uncited_lead else record["answer"]
-                    lead_is_colon_intro = has_uncited_lead and parts[0]["text"].rstrip().endswith((":", "："))
+                    cited_parts = [part for part in parts if part.get("citation_ids")]
                     summary_source = (
-                        {**record, "answer": remaining_answer}
-                        if lead_is_colon_intro and remaining_answer
+                        {**record, "answer": "\n\n".join(part["text"] for part in cited_parts)}
+                        if cited_parts
                         else record
                     )
                     if on_event:

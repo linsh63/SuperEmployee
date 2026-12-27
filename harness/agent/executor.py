@@ -35,6 +35,7 @@ class ToolExecutionRecord:
     truncated: bool
     new_evidence_count: int
     observation_text: str
+    structured_answer: str | None = None
 
     def to_trace_dict(self) -> dict:
         return {
@@ -315,6 +316,7 @@ class ToolExecutor:
             truncated=truncated,
             new_evidence_count=len(result.new_evidence_ids),
             observation_text=obs,
+            structured_answer=result.structured_answer if result.ok else None,
         )
 
     @staticmethod

@@ -267,18 +267,12 @@ def _extract_grounded_parts(
     final_answer = "\n\n".join(cleaned_paragraphs)
     # Assign explicit presentation roles consistently so CitedAnswer's
     # `described ? part.role === 'point' : ...` contract never drops list numbering.
+    # Never exempt an uncited first paragraph as a top conclusion; top summaries are
+    # derived separately by Chat._summarize strictly from citation-verified prose.
     cited_plain_indices = [
         idx for idx, part in enumerate(parts)
         if plain_flags[idx] and part["citation_ids"]
     ]
-    has_uncited_lead = (
-        len(parts) >= 2
-        and plain_flags[0]
-        and not parts[0]["citation_ids"]
-        and bool(cited_plain_indices)
-    )
-    if has_uncited_lead:
-        parts[0]["presentation_role"] = "conclusion"
     if len(cited_plain_indices) >= 2:
         for idx in cited_plain_indices:
             parts[idx]["presentation_role"] = "point"
@@ -399,7 +393,7 @@ def _build_system_prompt(
         "   - 纯寒暄、致谢、确认收到或取消提问 → 直接调用 `reply_conversational` 结束，严禁检索；",
         "   - 范围不确定时区分处理：若是纯泛指/代词且无活跃范围（如“这个项目的预算多少”“咱们这边怎么定”），或历史时间含糊无法落到具体日期 → 直接调用 `ask_clarification` 反问确认，禁止盲搜；若用户未点名项目但询问具体业务对象、活动玩法或公司通用制度（如“满减券几点发？”“差旅报销标准？”）→ 可先调用轻量探针 `locate_relevant_projects` 定位：唯一命中 1 个具体项目（或 `shared`）立即检索作答，命中多个具体项目则将真实命中的候选交给 `ask_clarification(reason=\"evidence_conflict\")`。若当前处于澄清上下文中，且用户回复确认了上一轮提出的唯一候选项目（如“是的/对”）或给出了在授权目录中唯一对应的简称，直接锁定该项目并检索回答【待澄清原始问题】，禁止二次反问确认；",
         "   - 检索后授权范围内确无足够依据 → 必须调用 `report_insufficient_evidence` 传入实际目标 `project_ids` 并用 **1–2 句简明直白说明缺失的关键数据/规定**（不要把无关的计划书细节、渠道清单或指标堆成长段），严禁编造；",
-        "   - 有充分实时证据可作答 → 直接自然语言作答：按要点分段输出（空行分隔，每段独立陈述一个事实/维度，不写“## 结论”等冗余标题、不写“……分别是：”冒号过渡句、不写手工“1./-”序号，前端会自动生成顶部加粗总览与分点编号；仅表格/代码保留 Markdown），并在**每段事实句末精确标注 `[E1]`、`[E2]`**（精确复制证据卡片的 `ref`）；**严禁在回复正文中输出任何内部项目 ID / UUID（如 32 位十六进制 ID）或 chunk_id**，只使用人类可读的项目名和文档名。",
+        "   - 有充分实时证据可作答 → 直接自然语言作答：按要点分段输出（空行分隔，每段独立陈述一个事实/维度，严禁写无引用的开头总结段、“## 结论”等冗余标题、“……分别是：”冒号过渡句或手工“1./-”序号，前端会自动基于有据正文生成顶部加粗总览与分点编号；仅表格/代码保留 Markdown），并在**每一段正文句末精确标注 `[E1]`、`[E2]`**（精确复制证据卡片的 `ref`）；**严禁在回复正文中输出任何内部项目 ID / UUID（如 32 位十六进制 ID）或 chunk_id**，只使用人类可读的项目名和文档名。",
         "   - 紧扣提问、答完即止与精简引用：只回答用户明确问到的核心事实，答完立即结束；**严禁主动追加**未问到的其他字段/方法（如问新增删除却附带 PUT/GET）、文档出处介绍、未问及的待核实/待确认事项、泛泛建议或“如需……我可以再查”式客套；仅当冲突、过时或未定稿状态**直接影响当前所问结论**时才说明。同一事实在主文档与群聊复述中一致时仅引用主文档或最新权威依据，严禁引用与本轮问题无关的检索片段。",
         "3. 实时取证与范围铁律：凡涉及数字、条款、指标、评分或规则的实质提问，本轮必须先调用查询工具获取实时证据；范围优先级为【已确定锁定目标项目】>【显式点名/别称对应项目】>【待澄清合并】>【活跃项目代词延续】；非显式多项目对比时仅检索本轮新问题涉及的项目，单项目查无结果直接报缺失不盲扩。",
         "4. 权威与时态底线：优先采信已生效正式发布（`rule_publication`）与已核验 Owner 决策；`superseded`/`expired_ttl`/`rejected` 严禁当作现行口径；`pending`/`unclassified_chat` 属于尚未正式生效内容；`stale_recheck` 须提示下游复核；若指定具体历史日期可向检索工具传 `as_of`。",
@@ -459,6 +453,7 @@ class BoundedAgentLoop:
         pending_clarify_turns: list[dict] | None = None,
         scope_reset_reason: str | None = None,
         summary_refs: dict | None = None,
+        history_refs: dict | list[dict] | None = None,
         evidence_mode: Literal["governed", "records"] = "records",
         extra_instructions: str | None = None,
         allowed_tool_names: set[str] | None = None,
@@ -503,6 +498,7 @@ class BoundedAgentLoop:
         steps_taken = 0
         reading_emitted = False
         terminal_event: dict[str, Any] | None = None
+        direct_tool_answers: list[str] = []
         grounding_guard_fired = False
         citation_repair_fired = False
 
@@ -528,9 +524,10 @@ class BoundedAgentLoop:
 
         for step in range(1, self.config.max_steps + 1):
             ctx.raise_if_cancelled()
-            # R3: Re-verify live ACL visibility of all accumulated evidence/memory/summary refs
-            # BEFORE every LLM request so mid-turn revocation immediately aborts before model call.
-            ctx.verify_live_context(summary_refs=summary_refs)
+            # R3: Re-verify live ACL visibility of all accumulated evidence, memory, governance,
+            # rolling_summary, and recent_turns history_refs BEFORE every LLM request so mid-turn
+            # revocation immediately aborts before model invocation.
+            ctx.verify_live_context(summary_refs=summary_refs, history_refs=history_refs)
             steps_taken = step
             if usage.get("total_tokens", 0) >= self.config.max_total_tokens:
                 stop_reason = "token_budget"
@@ -665,6 +662,13 @@ class BoundedAgentLoop:
                             obs_payload = {}
                         if isinstance(obs_payload, dict) and obs_payload.get("terminal"):
                             terminal_event = {"status": spec.terminal_status, **obs_payload}
+                    if (
+                        spec is not None
+                        and spec.direct_answer_capable
+                        and rec.structured_answer
+                        and rec.structured_answer not in direct_tool_answers
+                    ):
+                        direct_tool_answers.append(rec.structured_answer)
                 else:
                     tool_error_counts[rec.tool_name] += 1
                     if rec.retryable and tool_error_counts[rec.tool_name] <= 2:
@@ -738,8 +742,8 @@ class BoundedAgentLoop:
             and stop_reason not in ("completed", "grounding_guard_blocked")
         ):
             ctx.raise_if_cancelled()
-            # R3: Also enforce live ACL re-verification before Force Finalize.
-            ctx.verify_live_context(summary_refs=summary_refs)
+            # R3: Also enforce live ACL re-verification (including recent history_refs) before Force Finalize.
+            ctx.verify_live_context(summary_refs=summary_refs, history_refs=history_refs)
             has_grounding = _has_grounding_call()
             terminal_specs = [
                 spec
@@ -808,27 +812,37 @@ class BoundedAgentLoop:
         elif stop_reason == "grounding_guard_blocked":
             status = "insufficient_evidence"
         else:
-            status = self._classify_status(citation_ids, tool_trace, ctx)
+            status = self._classify_status(citation_ids, tool_trace, ctx, direct_tool_answers=direct_tool_answers)
 
         if status in ("clarify", "conversational", "insufficient_evidence"):
             citation_ids = []
 
-        # R1 strictness: never persist unverified model prose when downgraded to insufficient_evidence
-        # without an explicit report_insufficient_evidence terminal tool call.
+        # R1 strictness:
+        # 1) Never persist unverified model prose when downgraded to insufficient_evidence without an
+        #    explicit report_insufficient_evidence terminal tool call.
+        # 2) For zero-citation direct_answer_capable tools (e.g. governance queue/draft tools), bind the
+        #    answer strictly to the tool's deterministic structured_answer — never accept free-form LLM
+        #    prose that could smuggle ungrounded business assertions.
+        # 3) For chunk-grounded answers, require verified citations on EVERY persisted part (never exempt
+        #    an uncited first paragraph as a top conclusion; Chat._summarize derives top summaries strictly
+        #    from citation-verified prose).
         if status == "insufficient_evidence" and terminal_event is None:
             answer = "当前授权范围内未找到足够依据回答该问题。"
             answer_parts = []
+        elif status == "answered" and not citation_ids and terminal_event is None:
+            if direct_tool_answers:
+                answer = "\n\n".join(direct_tool_answers)
+                answer_parts = [{"text": block, "citation_ids": []} for block in direct_tool_answers]
+            else:
+                status = "insufficient_evidence"
+                answer = "当前授权范围内未找到足够依据回答该问题。"
+                answer_parts = []
         elif status == "answered" and citation_ids and answer_parts:
-            # Enforce per-part citation discipline on chunk-grounded answers: keep an optional uncited
-            # lead conclusion (handled/deduplicated by chat.py), drop uncited body/trailing filler parts.
-            kept_parts = [
-                part for idx, part in enumerate(answer_parts)
-                if part["citation_ids"] or (idx == 0 and part.get("presentation_role") == "conclusion")
-            ]
+            kept_parts = [part for part in answer_parts if part["citation_ids"]]
             if kept_parts and len(kept_parts) != len(answer_parts):
                 answer_parts = kept_parts
-                cited_body = [p for p in answer_parts if p["citation_ids"]]
-                if len(cited_body) < 2:
+                cited_points = [p for p in answer_parts if p.get("presentation_role") == "point"]
+                if len(cited_points) < 2:
                     for p in answer_parts:
                         if p.get("presentation_role") == "point":
                             p.pop("presentation_role", None)
@@ -896,18 +910,16 @@ class BoundedAgentLoop:
         citation_ids: list[str],
         tool_trace: list[dict[str, Any]],
         ctx: ToolContext,
+        *,
+        direct_tool_answers: list[str] | None = None,
     ) -> Literal["answered", "clarify", "insufficient_evidence", "conversational", "pending_confirmation"]:
         if not tool_trace and not ctx.evidence_pool:
             return "conversational"
         if citation_ids:
             return "answered"
-        # Non-chunk structured tools declare direct_answer_capable=True on ToolSpec (zero hardcoded names).
-        if any(
-            t["ok"]
-            and (spec := self.registry.get(t["tool_name"])) is not None
-            and spec.direct_answer_capable
-            for t in tool_trace
-        ):
+        # Non-chunk structured tools may answer without document citations ONLY via their deterministic
+        # structured_answer contract (never arbitrary unverified LLM prose).
+        if direct_tool_answers:
             return "answered"
         return "insufficient_evidence"
 

@@ -273,12 +273,12 @@ class ToolContext:
         self,
         *,
         summary_refs: dict | None = None,
-        history_refs: list[dict] | None = None,
+        history_refs: dict | list[dict] | None = None,
     ) -> None:
-        """Re-verify live ACL visibility of all accumulated tool evidence, memory, governance, and summary refs.
+        """Re-verify live ACL visibility of all accumulated tool evidence, memory, governance, summary, and history refs.
 
-        Called before every subsequent LLM step and before Force Finalize so mid-turn revocation
-        immediately halts model invocation instead of passing revoked context to the next step.
+        Called before every LLM step (when prior context exists) and before Force Finalize so mid-turn
+        revocation immediately halts model invocation instead of passing revoked context to the next step.
         """
         self.raise_if_cancelled()
         with self._lock:
@@ -306,12 +306,24 @@ class ToolContext:
                 ):
                     raise StoreError(404, "not_found")
             if history_refs:
-                h_projects = [pid for pid in roles]
-                if not h_projects or not self.retriever.evidence_visible(
-                    conn, self.actor, h_projects, history_refs,
-                    snapshot=self.snapshot, role_ceiling=self.role_ceiling,
-                ):
+                if isinstance(history_refs, dict):
+                    h_projects = list(history_refs.get("project_ids") or ())
+                    h_items = list(history_refs.get("refs") or ())
+                else:
+                    h_projects = []
+                    h_items = list(history_refs)
+                if h_projects and any(pid not in roles for pid in h_projects):
                     raise StoreError(404, "not_found")
+                if h_items:
+                    vis_projects = list(dict.fromkeys([
+                        *(h_projects or list(roles.keys())),
+                        *([SHARED_PROJECT] if SHARED_PROJECT in roles else []),
+                    ]))
+                    if not vis_projects or not self.retriever.evidence_visible(
+                        conn, self.actor, vis_projects, h_items,
+                        snapshot=self.snapshot, role_ceiling=self.role_ceiling,
+                    ):
+                        raise StoreError(404, "not_found")
             for item in ev_items:
                 pid = item.get("project_id")
                 if not pid or pid not in roles:
@@ -332,17 +344,45 @@ class ToolContext:
                     tuple(all_sids),
                 ).fetchall()
                 by_id = {row["id"]: row["project_id"] for row in rows}
+                app_rows = conn.execute(
+                    f"SELECT source_id, project_id FROM source_applicability WHERE source_id IN ({ph})",
+                    tuple(all_sids),
+                ).fetchall()
+                app_by_id: dict[str, list[str]] = {}
+                for arow in app_rows:
+                    app_by_id.setdefault(arow["source_id"], []).append(arow["project_id"])
+                avail_rows = conn.execute(
+                    f"SELECT source_id, revision FROM qa_index_availability WHERE source_id IN ({ph})",
+                    tuple(all_sids),
+                ).fetchall()
+                avail_by_id = {row["source_id"]: row["revision"] for row in avail_rows}
                 for sid in all_sids:
                     pid = by_id.get(sid)
                     if not pid or pid not in roles:
                         raise StoreError(404, "not_found")
+                    if sid in avail_by_id and avail_by_id[sid] > self.snapshot[0]:
+                        raise StoreError(404, "not_found")
+                    if pid == SHARED_PROJECT:
+                        raw_app = app_by_id.get(sid) or []
+                        if raw_app:
+                            app_pids = [p for p in raw_app if p in roles]
+                            if not app_pids:
+                                raise StoreError(404, "not_found")
+                            check_projects = app_pids
+                        else:
+                            check_projects = [SHARED_PROJECT]
+                    else:
+                        check_projects = [pid]
                     gov = gov_refs.get(sid)
                     ref_item = {"source_id": sid}
                     if isinstance(gov, dict) and gov.get("source_digest"):
                         ref_item["source_digest"] = gov["source_digest"]
+                    # Verify live ACL, status='ready', PROJECTION_ACCESS (recall/retire/Space version),
+                    # and source_digest without rejecting superseded/historical versions legitimately
+                    # disclosed by lookup_entity_memory or read_source_section(as_of=...).
                     if not self.retriever.evidence_visible(
-                        conn, self.actor, [pid], [ref_item],
-                        snapshot=self.snapshot, role_ceiling=self.role_ceiling,
+                        conn, self.actor, check_projects, [ref_item],
+                        snapshot=None, role_ceiling=self.role_ceiling,
                     ):
                         raise StoreError(404, "not_found")
 
@@ -378,6 +418,7 @@ class ToolResult:
     error_message: str | None = None
     retryable: bool = False
     new_evidence_ids: tuple[str, ...] = ()
+    structured_answer: str | None = None
 
     def to_payload(self) -> dict[str, Any]:
         if self.ok:
@@ -1425,8 +1466,19 @@ def _handle_list_stale_docs(ctx: ToolContext, args: ListStaleDocsArgs) -> ToolRe
         )
     with ctx.connect() as conn:
         roles = ctx.effective_roles(conn)
+        name_map: dict[str, str] = {}
+        if roles:
+            ph = ", ".join("?" for _ in roles)
+            name_map = {
+                row["id"]: row["name"]
+                for row in conn.execute(f"SELECT id, name FROM projects WHERE id IN ({ph})", tuple(roles.keys())).fetchall()
+            }
     if not roles:
-        return ToolResult(ok=True, data={"doc_count": 0, "docs": []})
+        return ToolResult(
+            ok=True,
+            data={"doc_count": 0, "docs": []},
+            structured_answer="当前授权范围内暂未发现待治理或存在规则冲突的文档。",
+        )
     if args.project_id and args.project_id not in roles:
         return ToolResult(
             ok=False,
@@ -1471,10 +1523,32 @@ def _handle_list_stale_docs(ctx: ToolContext, args: ListStaleDocsArgs) -> ToolRe
             "can_edit": doc.get("can_edit", False),
         })
     ctx.register_memory_sources(disclosed)
+    if not docs_out:
+        rendered = "当前授权范围内暂未发现待治理或存在规则冲突的文档。"
+    else:
+        lines = [f"当前授权范围内共发现 {queue['doc_count']} 份待治理文档："]
+        for doc in docs_out:
+            pnames = "、".join(name_map.get(pid, pid) for pid in (doc.get("project_ids") or ()))
+            details = []
+            if doc["superseded_count"]:
+                details.append(f"已替代条款 {doc['superseded_count']} 处")
+            if doc["stale_recheck_count"]:
+                details.append(f"待复核 {doc['stale_recheck_count']} 处")
+            if doc["conflict_count"]:
+                details.append(f"规则冲突 {doc['conflict_count']} 处")
+            if doc["draft_count"]:
+                details.append(f"已有待审草案 {doc['draft_count']} 份")
+            if not details and doc["issue_count"]:
+                details.append(f"治理事项 {doc['issue_count']} 项")
+            detail_text = "，".join(details) if details else "待检查"
+            proj_suffix = f"（所属项目：{pnames}）" if pnames else ""
+            lines.append(f"- 《{doc['title']}》{proj_suffix}：{detail_text}。")
+        rendered = "\n".join(lines)
     return ToolResult(
         ok=True,
         data={"doc_count": queue["doc_count"], "docs": docs_out},
         new_evidence_ids=tuple(f"stale_doc:{d['item_id']}" for d in docs_out),
+        structured_answer=rendered,
     )
 
 
@@ -1550,6 +1624,11 @@ def _handle_propose_doc_revision(ctx: ToolContext, args: ProposeDocRevisionArgs)
             error_message=f"生成修订草案失败：{error.code}",
             retryable=error.status in (502, 503),
         )
+    summary_line = f"\n修订摘要：{draft['summary']}" if (draft.get("summary") or "").strip() else ""
+    rendered_draft = (
+        f"已为文档《{draft['title']}》生成暂存态修订草案（草案编号：{draft['id']}，基线版本：v{draft['base_version']}，当前状态：{draft['status']}）。"
+        f"{summary_line}\n该草案不会自动覆盖正式文档，仍需人工审阅确认后才会升版生效。"
+    )
     return ToolResult(
         ok=True,
         data={
@@ -1563,6 +1642,7 @@ def _handle_propose_doc_revision(ctx: ToolContext, args: ProposeDocRevisionArgs)
             "note": "已生成暂存态修订草案，等待人工审核确认后才会升版生效。",
         },
         new_evidence_ids=(f"draft:{draft['id']}",),
+        structured_answer=rendered_draft,
     )
 
 

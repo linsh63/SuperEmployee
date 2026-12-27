@@ -558,7 +558,7 @@ class AnswerService:
         return history[-4:]
 
     def _contextual_window(self, actor, conversation, projects, snapshot, *, role_ceiling=None, connection=None,
-                           include_answers=False):
+                           include_answers=False, include_refs=False):
         def _load(conn):
             rows = conn.execute("""
                 SELECT record FROM qa_runs WHERE conversation_id = ? AND actor_id = ?
@@ -608,6 +608,7 @@ class AnswerService:
                         )
                     ),
                     **({"status": item["status"]} if "status" in item else {}),
+                    **({"_context_refs": item["context_refs"]} if include_refs else {}),
                 }
                 for item in turns[-RECENT_VERBATIM_TURNS:]
             ]
@@ -2122,6 +2123,7 @@ class AnswerService:
         recent_turns: list[dict] = []
         rolling_summary = None
         summary_refs = None
+        history_refs = None
         validated_state = None
         scope_reset_reason = None
         active_projects_ctx: list[dict] = []
@@ -2142,10 +2144,39 @@ class AnswerService:
             else:
                 pending_intake = None
             # Load ACL-validated recent turns WITH revision-aware answer pruning + rolling summary
-            # for BOTH chat: sessions and API conversation_id multi-turn calls (P1 #5).
-            recent_turns, live_summary = self._contextual_window(
-                actor, conversation, selected, snapshot, role_ceiling=role_ceiling, include_answers=True,
+            # for BOTH chat: sessions and API conversation_id multi-turn calls (P1 #5), and collect
+            # exact recent history_refs for live step-by-step ACL re-verification (R3).
+            raw_recent_turns, live_summary = self._contextual_window(
+                actor, conversation, selected, snapshot, role_ceiling=role_ceiling,
+                include_answers=True, include_refs=True,
             )
+            hist_projects: list[str] = []
+            hist_ref_map: dict[tuple, dict] = {}
+            recent_turns = []
+            for rturn in raw_recent_turns:
+                turn_refs = rturn.pop("_context_refs", None) or []
+                for pid in rturn.get("project_ids") or ():
+                    if pid not in hist_projects:
+                        hist_projects.append(pid)
+                for ref in turn_refs:
+                    if not isinstance(ref, dict) or not ref.get("source_id"):
+                        continue
+                    key = (
+                        ref.get("source_id"),
+                        ref.get("source_digest"),
+                        tuple(ref.get("applicable_project_ids") or ()),
+                    )
+                    hist_ref_map.setdefault(key, {
+                        "source_id": ref["source_id"],
+                        **({"source_digest": ref["source_digest"]} if ref.get("source_digest") else {}),
+                        **({"applicable_project_ids": list(ref["applicable_project_ids"])} if ref.get("applicable_project_ids") else {}),
+                    })
+                recent_turns.append(rturn)
+            if hist_projects or hist_ref_map:
+                history_refs = {
+                    "project_ids": hist_projects,
+                    "refs": list(hist_ref_map.values()),
+                }
             if live_summary is not None:
                 rolling_summary = live_summary
                 summary_refs = {
@@ -2274,6 +2305,7 @@ class AnswerService:
                 pending_clarify_turns=pending_clarify_turns,
                 scope_reset_reason=scope_reset_reason,
                 summary_refs=summary_refs,
+                history_refs=history_refs,
                 evidence_mode=evidence_mode,
                 on_event=on_event,
                 partial_stats=partial_stats,
@@ -2354,17 +2386,35 @@ class AnswerService:
                     f"SELECT id, project_id FROM sources WHERE id IN ({ph})",
                     tuple(provenance_sids),
                 ).fetchall()
+                app_rows = conn.execute(
+                    f"SELECT source_id, project_id FROM source_applicability WHERE source_id IN ({ph})",
+                    tuple(provenance_sids),
+                ).fetchall()
             src_proj = {row["id"]: row["project_id"] for row in src_rows}
+            src_app: dict[str, list[str]] = {}
+            for arow in app_rows:
+                src_app.setdefault(arow["source_id"], []).append(arow["project_id"])
+            selected_set = set(selected)
             for sid in provenance_sids:
                 pid = src_proj.get(sid)
-                if pid and pid != SHARED_PROJECT and pid not in projects_used:
-                    projects_used.append(pid)
+                if pid and pid != SHARED_PROJECT:
+                    if pid not in projects_used:
+                        projects_used.append(pid)
+                    applicable_for_ref = [pid]
+                elif pid == SHARED_PROJECT:
+                    app_authorized = [p for p in src_app.get(sid, ()) if p in selected_set]
+                    for apid in app_authorized:
+                        if apid != SHARED_PROJECT and apid not in projects_used:
+                            projects_used.append(apid)
+                    applicable_for_ref = [p for p in app_authorized if p != SHARED_PROJECT]
+                else:
+                    applicable_for_ref = []
                 ref_id = f"memory_tool:{sid}"
                 gov_ref = loop_result.governance_refs.get(sid)
                 entry: dict = {
                     "id": ref_id,
                     "source_id": sid,
-                    "applicable_project_ids": [pid] if pid and pid != SHARED_PROJECT else [],
+                    "applicable_project_ids": applicable_for_ref,
                 }
                 if isinstance(gov_ref, dict) and gov_ref.get("source_digest"):
                     entry["source_digest"] = gov_ref["source_digest"]
@@ -2442,6 +2492,8 @@ class AnswerService:
             record["loaded_skills"] = loop_result.loaded_skills
         if summary_refs:
             record["summary_refs"] = summary_refs
+        if history_refs:
+            record["history_refs"] = history_refs
         if loop_result.status == "clarify":
             record["pending_project_question"] = pending_question or question
 
@@ -2820,6 +2872,7 @@ class AnswerService:
 
     def _validate_record(self, connection, actor, record, *, role_ceiling=None):
         self._validate_summary_refs(connection,actor,record.get('summary_refs'),role_ceiling=role_ceiling)
+        self._validate_history_refs(connection, actor, record.get("history_refs"), role_ceiling=role_ceiling)
         issue = record["scope_issue"]
         candidates = issue["candidate_project_ids"] if issue else []
         selected = record["selected_projects"] + candidates
@@ -2852,6 +2905,24 @@ class AnswerService:
         if sources and not self.retriever.evidence_visible(connection,actor,projects,
                 [{'source_id':sid} for sid in sources],role_ceiling=role_ceiling):
             raise StoreError(404,'not_found')
+
+    def _validate_history_refs(self, connection, actor, history_refs, *, role_ceiling=None):
+        if not history_refs:
+            return
+        projects = list(history_refs.get("project_ids") or ())
+        items = list(history_refs.get("refs") or ())
+        if projects:
+            self._require_projects(connection, actor, projects, role_ceiling=role_ceiling)
+        if items:
+            roles = self.store._effective_project_roles(connection, actor, role_ceiling=role_ceiling)
+            vis_projects = list(dict.fromkeys([
+                *(projects or list(roles.keys())),
+                *([SHARED_PROJECT] if SHARED_PROJECT in roles else []),
+            ]))
+            if not vis_projects or not self.retriever.evidence_visible(
+                connection, actor, vis_projects, items, role_ceiling=role_ceiling,
+            ):
+                raise StoreError(404, "not_found")
 
     def _consume_summary(self,state):
         summary=state.get('rolling_summary') or {}
