@@ -2198,6 +2198,14 @@ class AnswerService:
                             "candidate_project_ids": candidates,
                         }]
 
+        # P0 #2: Auto-lock explicit caller scope or single-project authorization (e.g. Feishu dedicated group,
+        # regression harness, /api/v1/answers) so the Agent never asks redundant scope clarification.
+        if not confirmed_projects_ctx and (
+            scope is not None
+            or (len(selected) == 1 and selected != [SHARED_PROJECT])
+        ):
+            confirmed_projects_ctx = [catalog_by_id[pid] for pid in selected if pid in catalog_by_id]
+
         named_ids = self._named_projects(effective_question, catalog)
         named_projects_ctx = [catalog_by_id[pid] for pid in selected if pid in named_ids and pid in catalog_by_id]
 
@@ -2230,7 +2238,7 @@ class AnswerService:
             snapshot=snapshot,
             qa=self,
             team_id=team_id,
-            allowed_projects=frozenset(allowed_projects) if allowed_projects is not None else None,
+            allowed_projects=frozenset(selected),
             role_ceiling=role_ceiling,
             cancel_token=cancel_token,
             allow_write_tools=agent_write_tools_enabled(),
@@ -2259,6 +2267,7 @@ class AnswerService:
                 pending_question=pending_question,
                 pending_clarify_turns=pending_clarify_turns,
                 scope_reset_reason=scope_reset_reason,
+                summary_refs=summary_refs,
                 evidence_mode=evidence_mode,
                 on_event=on_event,
                 partial_stats=partial_stats,
@@ -2383,8 +2392,17 @@ class AnswerService:
         if include_steps or on_event is not None:
             response["processing_steps"] = loop_result.processing_steps
 
+        # P0 #3: Align request_type with feishu._answer_delivery and governance views.
+        if loop_result.status == "conversational":
+            request_type = "reply"
+        elif loop_result.status == "clarify" and not refs:
+            request_type = "clarify"
+        else:
+            request_type = "work"
+
         record = {
             **response,
+            "request_type": request_type,
             "question": question,
             "selected_projects": selected,
             "projects": projects_used,

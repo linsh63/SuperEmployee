@@ -201,7 +201,7 @@ class AgentLoopE2ETests(unittest.TestCase):
                 # Identical tool call repeated on step 2 triggers duplicate_tool_loop!
                 return ToolTurnResult(
                     content="",
-                    tool_calls=(ToolCallItem(f"dup_{idx}", "list_authorized_projects", "{}"),),
+                    tool_calls=(ToolCallItem(f"dup_{idx}", "search_knowledge", json.dumps({"query": "618 总预算", "project_ids": [self.proj_id]})),),
                     finish_reason="tool_calls",
                     usage={"total_tokens": 40},
                 )
@@ -211,7 +211,7 @@ class AgentLoopE2ETests(unittest.TestCase):
             self.assertNotIn("list_authorized_projects", finalize_names)
             self.assertIn("report_insufficient_evidence", finalize_names)
             return ToolTurnResult(
-                content="已列出您授权的项目：618大促上线。",
+                content="618大促上线方案总预算为10000元 [E1]。",
                 tool_calls=(),
                 finish_reason="stop",
                 usage={"total_tokens": 30},
@@ -219,11 +219,12 @@ class AgentLoopE2ETests(unittest.TestCase):
 
         self.model._script_fn = script
         with patch.dict(os.environ, {"HARNESS_AGENT_LOOP": "1"}):
-            reply = self.chat.ask(self.member, self.team_id, "sess-spin", "我能看哪些项目？", "req-spin")
+            reply = self.chat.ask(self.member, self.team_id, "sess-spin", "618总预算是多少？", "req-spin")
         record = self.qa.run(self.member, reply["run_id"])
         self.assertEqual(record["stop_reason"], "duplicate_tool_loop")
         self.assertEqual(len(record["tool_trace"]), 1)  # Second duplicate call was blocked before executing!
-        self.assertIn("618大促上线", reply["answer"])
+        self.assertEqual(reply["status"], "answered")
+        self.assertIn("10000元", reply["answer"])
 
     def test_self_healing_invalid_args_and_max_steps_finalize(self):
         with self.store.database.connect() as conn:

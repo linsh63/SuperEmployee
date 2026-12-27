@@ -253,31 +253,6 @@ def _extract_grounded_parts(
     return final_answer, all_citations, parts
 
 
-def _fallback_ground_citations(answer: str, evidence_pool: dict[str, dict], limit: int = 3) -> list[str]:
-    """Deterministic fallback grounding when a grounded answer omits inline [E1] tags."""
-    if not answer or not evidence_pool:
-        return []
-    ans_nums = set(re.findall(r"\d+(?:\.\d+)?%?", answer))
-    ans_cjk = {w[i:i + 2] for w in re.findall(r"[\u4e00-\u9fff]+", answer) for i in range(max(0, len(w) - 1))}
-    ans_en = {w.casefold() for w in re.findall(r"[A-Za-z][A-Za-z0-9_-]{2,}", answer)}
-    scored: list[tuple[int, str]] = []
-    for cid, item in evidence_pool.items():
-        text = item.get("text") or ""
-        if not text:
-            continue
-        gov = item.get("governance") or {}
-        if gov.get("status") in {"superseded", "expired_ttl"}:
-            continue
-        ev_nums = set(re.findall(r"\d+(?:\.\d+)?%?", text))
-        ev_cjk = {w[i:i + 2] for w in re.findall(r"[\u4e00-\u9fff]+", text) for i in range(max(0, len(w) - 1))}
-        ev_en = {w.casefold() for w in re.findall(r"[A-Za-z][A-Za-z0-9_-]{2,}", text)}
-        score = 4 * len(ans_nums & ev_nums) + 3 * len(ans_en & ev_en) + len(ans_cjk & ev_cjk)
-        if score >= 6:
-            scored.append((score, cid))
-    scored.sort(key=lambda x: (-x[0], x[1]))
-    return [cid for _, cid in scored[:limit]]
-
-
 def _build_system_prompt(
     *,
     catalog: list[dict],
@@ -451,6 +426,7 @@ class BoundedAgentLoop:
         pending_question: str | None = None,
         pending_clarify_turns: list[dict] | None = None,
         scope_reset_reason: str | None = None,
+        summary_refs: dict | None = None,
         evidence_mode: Literal["governed", "records"] = "records",
         extra_instructions: str | None = None,
         allowed_tool_names: set[str] | None = None,
@@ -496,6 +472,7 @@ class BoundedAgentLoop:
         reading_emitted = False
         terminal_event: dict[str, Any] | None = None
         grounding_guard_fired = False
+        citation_repair_fired = False
 
         def emit_progress(step_data: dict[str, Any]) -> None:
             if on_event is not None:
@@ -509,8 +486,19 @@ class BoundedAgentLoop:
                 for t in tool_trace
             )
 
+        def _has_direct_answer_tool() -> bool:
+            return any(
+                t["ok"]
+                and (spec := self.registry.get(t["tool_name"])) is not None
+                and spec.direct_answer_capable
+                for t in tool_trace
+            )
+
         for step in range(1, self.config.max_steps + 1):
             ctx.raise_if_cancelled()
+            # R3: Re-verify live ACL visibility of all accumulated evidence/memory/summary refs
+            # BEFORE every LLM request so mid-turn revocation immediately aborts before model call.
+            ctx.verify_live_context(summary_refs=summary_refs)
             steps_taken = step
             if usage.get("total_tokens", 0) >= self.config.max_total_tokens:
                 stop_reason = "token_budget"
@@ -577,10 +565,34 @@ class BoundedAgentLoop:
                             ),
                         })
                         continue
-                    final_text = "当前未能从授权知识库检索到可验证的实时证据，请明确项目范围后重试。"
+                    final_text = "当前授权范围内未找到足够依据回答该问题。"
                     stop_reason = "grounding_guard_blocked"
                     break
-                final_text = result.content or ""
+                # R1: One-shot citation repair when knowledge evidence was retrieved but model omitted [E#] tags.
+                candidate_text = result.content or ""
+                if (
+                    candidate_text.strip()
+                    and ctx.evidence_pool
+                    and not _has_direct_answer_tool()
+                    and not citation_repair_fired
+                    and step < self.config.max_steps
+                ):
+                    _, cand_cids, _ = _extract_grounded_parts(
+                        candidate_text, ctx.evidence_pool, ctx.ref_to_chunk_id
+                    )
+                    if not cand_cids:
+                        citation_repair_fired = True
+                        messages.append(_assistant_tool_message(result))
+                        messages.append({
+                            "role": "user",
+                            "content": (
+                                "【引用校验】您的答复缺少有效的证据短编号（如 [E1]、[E2]）。"
+                                "请仅为上述真实证据直接支持的每条结论补齐句末 [E#] 引用；"
+                                "若授权证据不足以回答问题，请调用 report_insufficient_evidence 明确说明缺失依据，严禁编造。"
+                            ),
+                        })
+                        continue
+                final_text = candidate_text
                 stop_reason = "length_limit" if result.finish_reason == "length" else "completed"
                 break
 
@@ -694,6 +706,8 @@ class BoundedAgentLoop:
             and stop_reason not in ("completed", "grounding_guard_blocked")
         ):
             ctx.raise_if_cancelled()
+            # R3: Also enforce live ACL re-verification before Force Finalize.
+            ctx.verify_live_context(summary_refs=summary_refs)
             has_grounding = _has_grounding_call()
             terminal_specs = [
                 spec
@@ -755,18 +769,6 @@ class BoundedAgentLoop:
                 if cid in ctx.evidence_pool and cid not in citation_ids:
                     citation_ids.append(cid)
 
-        if (
-            terminal_event is None
-            and stop_reason != "grounding_guard_blocked"
-            and not citation_ids
-            and ctx.evidence_pool
-        ):
-            fallback_cids = _fallback_ground_citations(answer, ctx.evidence_pool)
-            if fallback_cids:
-                citation_ids = fallback_cids
-                if answer_parts:
-                    answer_parts[-1]["citation_ids"] = list(fallback_cids)
-
         if terminal_event is not None:
             status: Literal["answered", "clarify", "insufficient_evidence", "conversational", "pending_confirmation"] = terminal_event["status"]
         elif stop_reason == "grounding_guard_blocked":
@@ -776,6 +778,28 @@ class BoundedAgentLoop:
 
         if status in ("clarify", "conversational", "insufficient_evidence"):
             citation_ids = []
+
+        # R1 strictness: never persist unverified model prose when downgraded to insufficient_evidence
+        # without an explicit report_insufficient_evidence terminal tool call.
+        if status == "insufficient_evidence" and terminal_event is None:
+            answer = "当前授权范围内未找到足够依据回答该问题。"
+            answer_parts = []
+        elif status == "answered" and citation_ids and answer_parts:
+            # Enforce per-part citation discipline on chunk-grounded answers: keep an optional uncited
+            # lead conclusion (handled/deduplicated by chat.py), drop uncited body/trailing filler parts.
+            kept_parts = [
+                part for idx, part in enumerate(answer_parts)
+                if part["citation_ids"] or (idx == 0 and part.get("presentation_role") == "conclusion")
+            ]
+            if kept_parts and len(kept_parts) != len(answer_parts):
+                answer_parts = kept_parts
+                cited_body = [p for p in answer_parts if p["citation_ids"]]
+                if len(cited_body) < 2:
+                    for p in answer_parts:
+                        if p.get("presentation_role") == "point":
+                            p.pop("presentation_role", None)
+                answer = "\n\n".join(p["text"] for p in answer_parts)
+
         projects_touched = [] if status in ("clarify", "conversational") else self._collect_projects_touched(ctx, citation_ids)
 
         if not answer and status == "insufficient_evidence":

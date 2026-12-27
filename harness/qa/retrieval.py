@@ -641,6 +641,14 @@ class SQLiteRetriever:
             evidence = self._linked_evidence(actor, projects, snapshot, evidence, role_ceiling=role_ceiling)
         elif channel == "pending_changes" and evidence:
             evidence = self._matter_resolutions(actor, projects, snapshot, evidence, role_ceiling=role_ceiling)
+        elif channel == "all" and evidence:
+            if any("change_evidence" in item for item in evidence):
+                evidence = self._linked_evidence(actor, projects, snapshot, evidence, role_ceiling=role_ceiling)
+            if any(
+                (item.get("change_evidence") or {}).get("kind") in {"proposal", "suspected_rule_change"}
+                for item in evidence
+            ):
+                evidence = self._matter_resolutions(actor, projects, snapshot, evidence, role_ceiling=role_ceiling)
         gov_sources_by_chunk = gov_trace.get("governance_sources_by_chunk") or {}
         gov_memory_sources = list(dict.fromkeys(
             sid

@@ -80,6 +80,13 @@ def _parse_as_of_timestamp(as_of: str, config: ToolRuntimeConfig | None = None) 
 
 def _resolve_tool_snapshot(ctx: "ToolContext", as_of: str | None) -> tuple[tuple[int, float] | None, str | None]:
     if not as_of or not as_of.strip():
+        # Inherit single established historical as_of across follow-up tools in the same turn
+        # so search_knowledge(as_of=T) -> lookup_entity_memory()/read_source_section() never drifts to "now".
+        if ctx.requested_time:
+            return ctx.snapshot, None
+        inherited = ctx.inherited_as_of
+        if inherited is not None:
+            return (ctx.snapshot[0], inherited), None
         return ctx.snapshot, None
     # Explicit caller-locked historical snapshot takes precedence over tool-level overrides.
     if ctx.requested_time:
@@ -187,17 +194,38 @@ class ToolContext:
                     self.raise_if_cancelled()
                     yield connection
 
-    def register_evidence(self, items: list[dict]) -> list[str]:
-        """Thread-safely record retrieved evidence items and assign short [E1]..[En] citation refs."""
+    def register_evidence(self, items: list[dict], *, snapshot: tuple[int, float] | None = None) -> list[str]:
+        """Thread-safely record retrieved evidence items, preserving richer governance/review metadata."""
         new_ids: list[str] = []
+        list_merge_fields = ("applicable_project_ids", "linked_evidence_ids", "resolution_ids")
         with self._lock:
             for item in items:
                 cid = item.get("id")
                 if not cid:
                     continue
+                incoming = dict(item)
+                if snapshot is not None and "_snapshot" not in incoming:
+                    incoming["_snapshot"] = snapshot
                 if cid not in self.evidence_pool:
                     new_ids.append(cid)
-                self.evidence_pool[cid] = item
+                    self.evidence_pool[cid] = incoming
+                else:
+                    merged = dict(self.evidence_pool[cid])
+                    for key, value in incoming.items():
+                        if value is None:
+                            continue
+                        if key in list_merge_fields and isinstance(value, list):
+                            prev = merged.get(key) or []
+                            merged[key] = list(dict.fromkeys([*prev, *value]))
+                        elif key == "governance" and isinstance(value, dict) and isinstance(merged.get(key), dict):
+                            merged[key] = {**merged[key], **value}
+                        elif key in ("governance", "team_reviews", "change_evidence", "rule_publication", "source_review_state", "event_state", "resolved_by_chunk_id"):
+                            # Preserve richer existing metadata unless incoming explicitly supplies it.
+                            if value or key not in merged:
+                                merged[key] = value
+                        else:
+                            merged[key] = value
+                    self.evidence_pool[cid] = merged
                 if cid not in self.chunk_id_to_ref:
                     ref = f"E{len(self.chunk_id_to_ref) + 1}"
                     self.chunk_id_to_ref[cid] = ref
@@ -224,13 +252,97 @@ class ToolContext:
                     self.governance_refs[sid] = dict(ref)
 
     @property
-    def requested_as_of(self) -> float | None:
+    def inherited_as_of(self) -> float | None:
+        """Single unambiguous historical as_of timestamp in this turn (None if 0 or multi-point)."""
         with self._lock:
-            return self._as_of_box[-1] if self._as_of_box else None
+            distinct = list(dict.fromkeys(self._as_of_box))
+            return distinct[0] if len(distinct) == 1 else None
+
+    @property
+    def requested_as_of(self) -> float | None:
+        """Record-level single historical timestamp (None during multi-timestamp comparisons)."""
+        return self.inherited_as_of
 
     def record_as_of(self, ts: float) -> None:
         with self._lock:
             self._as_of_box.append(ts)
+
+    def verify_live_context(
+        self,
+        *,
+        summary_refs: dict | None = None,
+        history_refs: list[dict] | None = None,
+    ) -> None:
+        """Re-verify live ACL visibility of all accumulated tool evidence, memory, governance, and summary refs.
+
+        Called before every subsequent LLM step and before Force Finalize so mid-turn revocation
+        immediately halts model invocation instead of passing revoked context to the next step.
+        """
+        self.raise_if_cancelled()
+        with self._lock:
+            ev_items = list(self.evidence_pool.values())
+            mem_sids = list(self.memory_sources)
+            gov_refs = dict(self.governance_refs)
+            traces = list(self.retrieval_traces)
+        has_refs = bool(ev_items or mem_sids or gov_refs or traces or summary_refs or history_refs)
+        if not has_refs:
+            return
+        with self.connect() as conn:
+            roles = self.effective_roles(conn)
+            for trace in traces:
+                pids = trace.get("project_ids") or ()
+                if any(pid not in roles for pid in pids):
+                    raise StoreError(404, "not_found")
+            if summary_refs:
+                s_projects = list(summary_refs.get("project_ids") or ())
+                s_sources = list(summary_refs.get("source_ids") or ())
+                if s_projects and any(pid not in roles for pid in s_projects):
+                    raise StoreError(404, "not_found")
+                if s_sources and s_projects and not self.retriever.evidence_visible(
+                    conn, self.actor, s_projects, [{"source_id": sid} for sid in s_sources],
+                    snapshot=self.snapshot, role_ceiling=self.role_ceiling,
+                ):
+                    raise StoreError(404, "not_found")
+            if history_refs:
+                h_projects = [pid for pid in roles]
+                if not h_projects or not self.retriever.evidence_visible(
+                    conn, self.actor, h_projects, history_refs,
+                    snapshot=self.snapshot, role_ceiling=self.role_ceiling,
+                ):
+                    raise StoreError(404, "not_found")
+            for item in ev_items:
+                pid = item.get("project_id")
+                if not pid or pid not in roles:
+                    raise StoreError(404, "not_found")
+                item_snap = item.get("_snapshot") or self.snapshot
+                applicable = [p for p in (item.get("applicable_project_ids") or ()) if p in roles]
+                check_projects = list(dict.fromkeys([pid, *applicable]))
+                if not self.retriever.evidence_visible(
+                    conn, self.actor, check_projects, [item],
+                    snapshot=item_snap, role_ceiling=self.role_ceiling,
+                ):
+                    raise StoreError(404, "not_found")
+            all_sids = list(dict.fromkeys([*mem_sids, *gov_refs.keys()]))
+            if all_sids:
+                ph = ", ".join("?" for _ in all_sids)
+                rows = conn.execute(
+                    f"SELECT id, project_id FROM sources WHERE id IN ({ph})",
+                    tuple(all_sids),
+                ).fetchall()
+                by_id = {row["id"]: row["project_id"] for row in rows}
+                for sid in all_sids:
+                    pid = by_id.get(sid)
+                    if not pid or pid not in roles:
+                        raise StoreError(404, "not_found")
+                    gov = gov_refs.get(sid)
+                    ref_item = {"source_id": sid}
+                    if isinstance(gov, dict) and gov.get("source_digest"):
+                        ref_item["source_digest"] = gov["source_digest"]
+                    if not self.retriever.evidence_visible(
+                        conn, self.actor, [pid], [ref_item],
+                        snapshot=self.snapshot, role_ceiling=self.role_ceiling,
+                    ):
+                        raise StoreError(404, "not_found")
 
     def record_loaded_skill(self, name: str) -> bool:
         """Thread-safely record a newly loaded skill name; returns False if already loaded."""
@@ -446,6 +558,11 @@ class ReadSourceSectionArgs(BaseModel):
     source_id: str = Field(min_length=1, max_length=128, description="资料 source_id")
     char_start: int = Field(default=0, ge=0, description="起始字符偏移（含）")
     char_end: int | None = Field(default=None, ge=1, description="结束字符偏移（不含），单次最多读取 4000 字符")
+    as_of: str | None = Field(
+        default=None,
+        max_length=64,
+        description="可选的历史查询时点（ISO 8601）；留空则沿用本轮已设定的历史时点或当前实时快照",
+    )
 
 
 class ListStaleDocsArgs(BaseModel):
@@ -595,8 +712,13 @@ def _handle_search_knowledge(ctx: ToolContext, args: SearchKnowledgeArgs) -> Too
     )
     ctx.raise_if_cancelled()
     evidence = _mark_superseded_proposals(evidence)
-    new_ids = ctx.register_evidence(evidence)
-    ctx.record_retrieval_trace({"query": args.query, "channel": args.channel, **trace})
+    new_ids = ctx.register_evidence(evidence, snapshot=snapshot)
+    ctx.record_retrieval_trace({
+        "query": args.query,
+        "channel": args.channel,
+        "knowledge_at_cst": _display_time(snapshot[1], ctx.runtime_config),
+        **trace,
+    })
     if trace.get("memory_sources"):
         ctx.register_memory_sources(trace["memory_sources"])
     if trace.get("governance_refs"):
@@ -702,6 +824,69 @@ def _handle_search_knowledge(ctx: ToolContext, args: SearchKnowledgeArgs) -> Too
     )
 
 
+def _load_governed_evidence_chunks(
+    conn,
+    ctx: ToolContext,
+    roles: dict[str, str],
+    project_ids: list[str],
+    chunk_ids: list[str],
+    snapshot: tuple[int, float],
+) -> list[dict[str, Any]]:
+    """Unified evidence serializer shared by read_source_section and lookup_entity_memory.
+
+    Preserves full rule_publication, team_reviews, change_evidence, source_review_state, and
+    governance (superseded/expired_ttl/stale_recheck) metadata identically to search_knowledge.
+    """
+    ordered = list(dict.fromkeys(cid for cid in chunk_ids if isinstance(cid, str) and ":" in cid))
+    if not ordered or not project_ids:
+        return []
+    items = ctx.retriever._evidence(conn, ordered, roles, project_ids, snapshot, ctx.actor["id"], "all")
+    if not items:
+        return []
+    from harness.qa.governance_rag import (
+        apply_governance_assembly,
+        collect_governance_replacements,
+        governance_rag_enabled,
+    )
+    from harness.qa.retrieval import _indexed_scope
+
+    if governance_rag_enabled():
+        scope_sql, scope_args = _indexed_scope(roles, project_ids, snapshot, ctx.actor["id"], "all")
+        edge_map, replacement_ids = collect_governance_replacements(
+            conn,
+            ctx.store,
+            ctx.actor,
+            project_ids,
+            [item["id"] for item in items],
+            snapshot=snapshot,
+            scope_sql=scope_sql,
+            scope_args=scope_args,
+            role_ceiling=ctx.role_ceiling,
+        )
+        if replacement_ids:
+            known = {item["id"] for item in items}
+            extra = ctx.retriever._evidence(conn, replacement_ids, roles, project_ids, snapshot, ctx.actor["id"], "all")
+            items = [*items, *(item for item in extra if item["id"] not in known)]
+        if edge_map:
+            scores = {item["id"]: 1.0 for item in items}
+            items, _scores, gov_trace = apply_governance_assembly(
+                items, scores, edge_map, graph_reasons={}, replacement_ids=replacement_ids
+            )
+            gov_sids = list(dict.fromkeys(
+                sid for sids in (gov_trace.get("governance_sources_by_chunk") or {}).values() for sid in sids
+            ))
+            if gov_sids:
+                ph = ", ".join("?" for _ in gov_sids)
+                gov_rows = conn.execute(
+                    f"SELECT id, digest FROM sources WHERE id IN ({ph})",
+                    tuple(gov_sids),
+                ).fetchall()
+                ctx.register_governance_refs([
+                    {"source_id": r["id"], "source_digest": r["digest"]} for r in gov_rows
+                ])
+    return _mark_superseded_proposals(items)
+
+
 def _handle_lookup_entity_memory(ctx: ToolContext, args: LookupEntityMemoryArgs) -> ToolResult:
     ctx.raise_if_cancelled()
     snapshot, err_msg = _resolve_tool_snapshot(ctx, args.as_of)
@@ -717,6 +902,7 @@ def _handle_lookup_entity_memory(ctx: ToolContext, args: LookupEntityMemoryArgs)
     conflicts_out: list[dict[str, Any]] = []
     impact_edges_out: list[dict[str, Any]] = []
     disclosed_sources: set[str] = set()
+    referenced_chunk_ids: list[str] = []
     seen_entity_ids: set[str] = set()
     seen_conflict_ids: set[str] = set()
 
@@ -781,6 +967,8 @@ def _handle_lookup_entity_memory(ctx: ToolContext, args: LookupEntityMemoryArgs)
                         for s in vis_sources:
                             chunk_ids.extend(json.loads(s.get("chunk_ids_json") or "[]"))
                         disclosed_sources.update(src_ids)
+                        dedup_cids = list(dict.fromkeys(chunk_ids))[:4]
+                        referenced_chunk_ids.extend(dedup_cids)
                         matched_edge_ids.append(edge["id"])
                         effective = edge["authority_status"]
                         if edge["valid_until"] is not None and snap_at >= edge["valid_until"]:
@@ -797,7 +985,7 @@ def _handle_lookup_entity_memory(ctx: ToolContext, args: LookupEntityMemoryArgs)
                             "status": effective,
                             "valid_at": iso_time(edge["valid_at"]),
                             "source_ids": list(dict.fromkeys(src_ids)),
-                            "chunk_ids": list(dict.fromkeys(chunk_ids))[:4],
+                            "chunk_ids": dedup_cids,
                         }
                         if edge["condition_text"]:
                             state_entry["condition"] = edge["condition_text"][:120]
@@ -817,7 +1005,7 @@ def _handle_lookup_entity_memory(ctx: ToolContext, args: LookupEntityMemoryArgs)
                         "states": states[:8],
                     })
 
-                    # Pull open conflicts linked to these visible edges.
+                    # Pull open conflicts linked to these visible edges (strictly valid_at <= snap_at).
                     if matched_edge_ids:
                         ph = ", ".join("?" for _ in matched_edge_ids)
                         crows = conn.execute(
@@ -839,7 +1027,9 @@ def _handle_lookup_entity_memory(ctx: ToolContext, args: LookupEntityMemoryArgs)
                             )
                             if pair is None:
                                 continue
-                            trig_edge, _ = pair
+                            trig_edge, aff_edge = pair
+                            if trig_edge["valid_at"] > snap_at or (aff_edge is not None and aff_edge["valid_at"] > snap_at):
+                                continue
                             trig_srcs = service._edge_sources_visible(
                                 conn, ctx.actor["id"], trig_edge, snapshot_revision=snap_revision
                             )
@@ -848,6 +1038,8 @@ def _handle_lookup_entity_memory(ctx: ToolContext, args: LookupEntityMemoryArgs)
                             seen_conflict_ids.add(crow["id"])
                             src_ids = list(dict.fromkeys([*(s["source_id"] for s in trig_srcs), crow["affected_source_id"]]))
                             disclosed_sources.update(src_ids)
+                            for s in trig_srcs:
+                                referenced_chunk_ids.extend(json.loads(s.get("chunk_ids_json") or "[]")[:2])
                             conflicts_out.append({
                                 "conflict_id": crow["id"],
                                 "project_id": pid,
@@ -857,7 +1049,7 @@ def _handle_lookup_entity_memory(ctx: ToolContext, args: LookupEntityMemoryArgs)
                                 "source_ids": src_ids,
                             })
 
-                    # Optional 1-2 hop downstream dependency walk strictly inside same partition.
+                    # Optional 1-2 hop downstream dependency walk strictly valid at snapshot (bitemporal).
                     if args.include_hops > 0:
                         frontier = {eid}
                         visited_hop = {eid}
@@ -876,10 +1068,13 @@ def _handle_lookup_entity_memory(ctx: ToolContext, args: LookupEntityMemoryArgs)
                                   AND e.authority_status IN ('approved', 'proposed')
                                   AND e.created_revision <= ?
                                   AND (e.expired_revision IS NULL OR e.expired_revision > ?)
+                                  AND e.valid_at <= ?
+                                  AND (e.invalid_at IS NULL OR e.invalid_at > ?)
+                                  AND (e.valid_until IS NULL OR e.valid_until > ?)
                                   AND e.object_entity_id IN ({fph})
                                 LIMIT 12
                                 """,
-                                (pid, vis, snap_revision, snap_revision, *frontier),
+                                (pid, vis, snap_revision, snap_revision, snap_at, snap_at, snap_at, *frontier),
                             ).fetchall()
                             next_frontier = set()
                             for dep in dep_rows:
@@ -889,6 +1084,10 @@ def _handle_lookup_entity_memory(ctx: ToolContext, args: LookupEntityMemoryArgs)
                                 if not vis_srcs:
                                     continue
                                 src_ids = [s["source_id"] for s in vis_srcs]
+                                dep_cids: list[str] = []
+                                for s in vis_srcs:
+                                    dep_cids.extend(json.loads(s.get("chunk_ids_json") or "[]")[:2])
+                                referenced_chunk_ids.extend(dep_cids)
                                 disclosed_sources.update(src_ids)
                                 impact_edges_out.append({
                                     "hop": hop,
@@ -896,8 +1095,10 @@ def _handle_lookup_entity_memory(ctx: ToolContext, args: LookupEntityMemoryArgs)
                                     "dependent_entity": dep["subject_name"],
                                     "depends_on": dep["object_name"] or dep["value_text"][:80],
                                     "dependency_state": dep["dependency_state"],
+                                    "valid_at": iso_time(dep["valid_at"]),
                                     "value": dep["value_text"][:160],
                                     "source_ids": list(dict.fromkeys(src_ids)),
+                                    "chunk_ids": list(dict.fromkeys(dep_cids))[:4],
                                 })
                                 if dep["subject_entity_id"] not in visited_hop:
                                     visited_hop.add(dep["subject_entity_id"])
@@ -908,13 +1109,48 @@ def _handle_lookup_entity_memory(ctx: ToolContext, args: LookupEntityMemoryArgs)
             if len(entities_out) >= args.limit:
                 break
 
+        # Register underlying evidence chunks so entity-memory claims cite grounded [E#] refs.
+        # Fall back to chunk #1 of each disclosed source if chunk_ids_json was empty.
+        if disclosed_sources:
+            covered_sources = {cid.rsplit(":", 1)[0] for cid in referenced_chunk_ids if ":" in cid}
+            missing_sources = sorted(disclosed_sources - covered_sources)
+            if missing_sources:
+                mph = ", ".join("?" for _ in missing_sources)
+                for row in conn.execute(
+                    f"SELECT id FROM qa_chunks WHERE source_id IN ({mph}) AND ordinal = 1",
+                    tuple(missing_sources),
+                ).fetchall():
+                    referenced_chunk_ids.append(row["id"])
+        governed_items = _load_governed_evidence_chunks(
+            conn, ctx, roles, requested, referenced_chunk_ids[:24], snapshot
+        )
+
+    new_ev_ids = ctx.register_evidence(governed_items, snapshot=snapshot)
     ctx.register_memory_sources(disclosed_sources)
-    marker_ids = tuple(f"memory_entity:{e['entity_id']}" for e in entities_out) + tuple(
-        f"memory_conflict:{c['conflict_id']}" for c in conflicts_out
-    )
+    for ent in entities_out:
+        for st in ent["states"]:
+            refs = [r for cid in st["chunk_ids"] if (r := ctx.ref_for(cid))]
+            if not refs:
+                # Map via source_id if edge didn't store explicit chunk_ids
+                for sid in st["source_ids"]:
+                    if r := ctx.ref_for(f"{sid}:1"):
+                        refs.append(r)
+            if refs:
+                st["refs"] = list(dict.fromkeys(refs))
+    for dep in impact_edges_out:
+        refs = [r for cid in dep.get("chunk_ids", ()) if (r := ctx.ref_for(cid))]
+        if refs:
+            dep["refs"] = list(dict.fromkeys(refs))
+
+    marker_ids = tuple(dict.fromkeys([
+        *new_ev_ids,
+        *(f"memory_entity:{e['entity_id']}" for e in entities_out),
+        *(f"memory_conflict:{c['conflict_id']}" for c in conflicts_out),
+    ]))
     return ToolResult(
         ok=True,
         data={
+            "knowledge_at_cst": _display_time(snapshot[1], ctx.runtime_config),
             "entities": entities_out,
             "open_conflicts": conflicts_out[:8],
             "downstream_dependencies": impact_edges_out[:8],
@@ -925,6 +1161,9 @@ def _handle_lookup_entity_memory(ctx: ToolContext, args: LookupEntityMemoryArgs)
 
 def _handle_read_source_section(ctx: ToolContext, args: ReadSourceSectionArgs) -> ToolResult:
     ctx.raise_if_cancelled()
+    snapshot, err_msg = _resolve_tool_snapshot(ctx, args.as_of)
+    if snapshot is None:
+        return ToolResult(ok=False, error_code="invalid_arguments", error_message=err_msg, retryable=True)
     with ctx.connect() as conn:
         roles = ctx.effective_roles(conn)
         try:
@@ -952,6 +1191,20 @@ def _handle_read_source_section(ctx: ToolContext, args: ReadSourceSectionArgs) -
                 error_message="无权查看仅 Owner 可见资料。",
                 retryable=False,
             )
+        if not ctx.retriever.evidence_visible(
+            conn,
+            ctx.actor,
+            [source["project_id"]],
+            [{"source_id": source["id"]}],
+            snapshot=snapshot,
+            role_ceiling=ctx.role_ceiling,
+        ):
+            return ToolResult(
+                ok=False,
+                error_code="permission_denied",
+                error_message="该资料在当前查询时点或权限快照下不可访问。",
+                retryable=False,
+            )
         try:
             full_text = ctx.store.blobs.path(source["digest"]).read_text(encoding="utf-8")
         except (OSError, UnicodeError):
@@ -969,11 +1222,9 @@ def _handle_read_source_section(ctx: ToolContext, args: ReadSourceSectionArgs) -
         end = min(total, max(start, min(requested_end, start + max_chars)))
         excerpt = full_text[start:end]
 
-        # Find overlapping chunks and register them into evidence_pool so citations remain grounded.
         rows = conn.execute(
             """
-            SELECT c.id, c.source_id, c.ordinal, c.body, c.char_start, c.char_end
-            FROM qa_chunks c
+            SELECT c.id FROM qa_chunks c
             WHERE c.source_id = ?
               AND ((c.char_start IS NOT NULL AND c.char_end IS NOT NULL AND c.char_start < ? AND c.char_end > ?)
                    OR c.ordinal = 1)
@@ -982,46 +1233,71 @@ def _handle_read_source_section(ctx: ToolContext, args: ReadSourceSectionArgs) -
             """,
             (source["id"], end, start),
         ).fetchall()
-        app_rows = conn.execute(
-            "SELECT project_id FROM source_applicability WHERE source_id = ?",
-            (source["id"],),
-        ).fetchall()
-        applicable = [r["project_id"] for r in app_rows] or [source["project_id"]]
-        ver_row = conn.execute(
-            "SELECT version_id FROM knowledge_publications WHERE source_id = ? ORDER BY published_at DESC LIMIT 1",
-            (source["id"],),
-        ).fetchone()
-        kv_id = ver_row["version_id"] if ver_row else None
+        chunk_ids = [row["id"] for row in rows]
+        chunk_items = _load_governed_evidence_chunks(
+            conn, ctx, roles, [source["project_id"]], chunk_ids, snapshot
+        )
 
-    chunk_items = [
-        {
-            "id": row["id"],
-            "source_id": source["id"],
-            "project_id": source["project_id"],
-            "locator": f"{source['name']}#chunk-{row['ordinal']}",
-            "text": row["body"],
-            "applicable_project_ids": applicable,
-            "knowledge_version_id": kv_id,
-        }
-        for row in rows
-    ]
-    new_ids = ctx.register_evidence(chunk_items)
+    new_ids = ctx.register_evidence(chunk_items, snapshot=snapshot)
     ctx.register_memory_sources({source["id"]})
+
+    # Surface chunk governance/authority metadata back to the Agent so section reads never hide superseded/pending state.
+    rule_status = (
+        "scheduled_for_requested_time" if snapshot[1] > ctx.now else "effective_at_requested_time"
+    )
+    chunk_meta = []
+    for item in chunk_items:
+        stored = ctx.evidence_pool.get(item["id"], item)
+        meta: dict[str, Any] = {
+            "ref": ctx.ref_for(item["id"]) or item["id"],
+            "chunk_id": item["id"],
+        }
+        if stored.get("knowledge_version_id"):
+            meta["rule_effective_status"] = rule_status
+            if pub := stored.get("rule_publication"):
+                meta["rule_publication"] = {
+                    "rule_key": pub["rule_key"],
+                    "published_at_cst": _display_time(pub["published_at"], ctx.runtime_config),
+                    "effective_at_cst": _display_time(pub["effective_at"], ctx.runtime_config),
+                }
+        if stored.get("source_review_state"):
+            meta["source_review_state"] = stored["source_review_state"]
+        if stored.get("team_reviews"):
+            meta["team_reviews"] = [
+                {"id": r["id"], "status": r["status"], "statement": (r.get("statement") or "")[:160]}
+                for r in stored["team_reviews"][:4]
+            ]
+        if stored.get("change_evidence"):
+            meta["change_evidence"] = {
+                "kind": stored["change_evidence"]["kind"],
+                "owner_verified": bool(stored["change_evidence"].get("owner_verified")),
+            }
+        if stored.get("event_state"):
+            meta["event_state"] = stored["event_state"]
+        if isinstance(stored.get("governance"), dict):
+            meta["governance"] = _format_governance_for_agent(stored["governance"], ctx)
+        if len(meta) > 2:
+            chunk_meta.append(meta)
+
+    payload: dict[str, Any] = {
+        "source_id": source["id"],
+        "name": source["name"],
+        "project_id": source["project_id"],
+        "knowledge_at_cst": _display_time(snapshot[1], ctx.runtime_config),
+        "char_start": start,
+        "char_end": end,
+        "total_chars": total,
+        "has_more": end < total,
+        "next_char_start": end if end < total else None,
+        "refs": [ctx.ref_for(item["id"]) or item["id"] for item in chunk_items],
+        "chunk_ids": [item["id"] for item in chunk_items],
+        "content": excerpt,
+    }
+    if chunk_meta:
+        payload["chunk_governance"] = chunk_meta
     return ToolResult(
         ok=True,
-        data={
-            "source_id": source["id"],
-            "name": source["name"],
-            "project_id": source["project_id"],
-            "char_start": start,
-            "char_end": end,
-            "total_chars": total,
-            "has_more": end < total,
-            "next_char_start": end if end < total else None,
-            "refs": [ctx.ref_for(item["id"]) or item["id"] for item in chunk_items],
-            "chunk_ids": [item["id"] for item in chunk_items],
-            "content": excerpt,
-        },
+        data=payload,
         new_evidence_ids=tuple(new_ids),
     )
 
@@ -1035,11 +1311,29 @@ def _handle_list_stale_docs(ctx: ToolContext, args: ListStaleDocsArgs) -> ToolRe
             error_message="当前上下文未绑定团队工作区，无法查询活文档治理队列。",
             retryable=False,
         )
+    with ctx.connect() as conn:
+        roles = ctx.effective_roles(conn)
+    if not roles:
+        return ToolResult(ok=True, data={"doc_count": 0, "docs": []})
+    if args.project_id and args.project_id not in roles:
+        return ToolResult(
+            ok=False,
+            error_code="permission_denied",
+            error_message="无权查看指定项目的文档治理状态。",
+            retryable=False,
+        )
     from harness.governance.views import GovernanceViews
 
     views = GovernanceViews(ctx.store, ctx.qa)
     try:
-        queue = views.queue(ctx.actor, ctx.team_id, project_id=args.project_id, kind="docs")
+        queue = views.queue(
+            ctx.actor,
+            ctx.team_id,
+            project_id=args.project_id,
+            kind="docs",
+            allowed_projects=frozenset(roles.keys()),
+            role_ceiling=ctx.role_ceiling,
+        )
     except StoreError as error:
         return ToolResult(
             ok=False,
@@ -1089,7 +1383,14 @@ def _handle_propose_doc_revision(ctx: ToolContext, args: ProposeDocRevisionArgs)
     with ctx.connect() as conn:
         roles = ctx.effective_roles(conn)
         try:
-            doc, _item = live_docs.document(conn, ctx.actor, args.item_id, edit=True)
+            doc, _item = live_docs.document(
+                conn,
+                ctx.actor,
+                args.item_id,
+                edit=True,
+                allowed_projects=frozenset(roles.keys()),
+                role_ceiling=ctx.role_ceiling,
+            )
         except StoreError as error:
             return ToolResult(
                 ok=False,
@@ -1251,12 +1552,13 @@ def build_default_tool_registry() -> ToolRegistry:
     registry = ToolRegistry()
     registry.register(ToolSpec(
         name="list_authorized_projects",
-        description="列出当前用户有权限访问的所有项目 ID、名称、别称及角色。当用户提到项目简称、不确定项目 ID 或需要确认范围时先调用。",
+        description="列出当前用户有权限访问的所有项目 ID、名称、别称及角色。当用户提到项目简称、不确定项目 ID 或需要确认范围时先调用（纯目录发现工具，不提供业务事实依据）。",
         args_model=ListProjectsArgs,
         handler=_handle_list_projects,
         concurrency_safe=True,
         read_only=True,
-        direct_answer_capable=True,
+        direct_answer_capable=False,
+        satisfies_grounding=False,
         timeout_s=5.0,
         max_output_chars=2000,
     ))
@@ -1272,12 +1574,12 @@ def build_default_tool_registry() -> ToolRegistry:
     ))
     registry.register(ToolSpec(
         name="lookup_entity_memory",
-        description="查询企业双时态语义记忆图谱：返回实体的当前生效口径、历史 superseded 覆盖链、TTL 有效期、未决冲突及 1-2 跳 depends_on 因果联动影响。",
+        description="查询企业双时态语义记忆图谱：返回实体的当前生效口径、历史 superseded 覆盖链、TTL 有效期、未决冲突及 1-2 跳 depends_on 因果联动影响，并附带可引用的 [E#] 证据编号。",
         args_model=LookupEntityMemoryArgs,
         handler=_handle_lookup_entity_memory,
         concurrency_safe=True,
         read_only=True,
-        direct_answer_capable=True,
+        direct_answer_capable=False,
         timeout_s=10.0,
         max_output_chars=3600,
     ))
