@@ -575,6 +575,117 @@ class Batch2And3GatesTests(unittest.TestCase):
         self.assertIn("618运营档案规范", draft_reply["answer"])
         self.assertIn("暂存态修订草案", draft_reply["answer"])
         self.assertNotIn("888888", draft_reply["answer"])
+        draft_rec = self.qa.run(self.owner, draft_reply["run_id"])
+        rec_sids = {r["source_id"] for r in draft_rec.get("context_refs") or ()}
+        self.assertIn(old_sid, rec_sids)
+        self.assertIn(new_src["id"], rec_sids)
+
+    def test_r3_propose_doc_revision_registers_provenance_and_blocks_post_delete_step_and_read(self):
+        # Create a live Space doc with a 7天 -> 14天 override.
+        created = self.client.post(
+            "/api/v1/space/documents",
+            headers={"Authorization": f"Bearer {self.owner_token}"},
+            json={
+                "team_id": self.team_id,
+                "title": "归档规范-草案溯源",
+                "content": "默认保留7天。",
+                "tags": ["618大促上线"],
+            },
+        )
+        self.assertEqual(created.status_code, 201, created.text)
+        item_id = created.json()["id"]
+        while self.store.process_next():
+            pass
+        while self.qa.retriever.index_next():
+            pass
+        old_sid = self.client.get(
+            f"/api/v1/space/items/{item_id}",
+            headers={"Authorization": f"Bearer {self.owner_token}"},
+        ).json()["sourceIds"][0]
+        new_src = self.store.queue_import(
+            self.owner, self.proj_618, "归档14天新规.md", "现行规定保留14天。", [], "project", "req-draft-prov-pub",
+        )
+        while self.store.process_next():
+            pass
+        while self.qa.retriever.index_next():
+            pass
+        mem = self.app.state.operating_memory
+        mem.record_assertions(
+            self.owner, self.proj_618, old_sid,
+            [{"subject": "归档留存天数", "relation": "retention_days", "value": "7天", "quote": "默认保留7天。"}],
+        )
+        mem.record_assertions(
+            self.owner, self.proj_618, new_src["id"],
+            [{"subject": "归档留存天数", "relation": "retention_days", "value": "14天", "quote": "现行规定保留14天。"}],
+        )
+
+        # Case 1: Normal Owner draft succeeds and persists both original doc and proof_sources in context_refs.
+        def normal_draft_script(idx, task, messages, tools):
+            if idx == 0:
+                return ToolTurnResult(
+                    "",
+                    (ToolCallItem("pd_ok", "propose_doc_revision", json.dumps({"item_id": item_id})),),
+                    "tool_calls",
+                    {"total_tokens": 20},
+                )
+            return ToolTurnResult("已起草草案。", (), "stop", {"total_tokens": 15})
+
+        self.model.complete_json_fn = lambda task, instr, payload, **kw: (
+            {
+                "summary": "同步为14天",
+                "proposed_content": payload["original_content"].replace("7天", "14天"),
+                "applied_edge_ids": [u["edge_id"] for u in payload["updates"]],
+            },
+            {},
+        )
+        self.model.calls.clear()
+        self.model.fn = normal_draft_script
+        with patch.dict(os.environ, {"HARNESS_AGENT_LOOP": "1", "HARNESS_AGENT_WRITE_TOOLS": "1"}):
+            ok_reply = self.chat.ask(self.owner, self.team_id, "sess-draft-ok", "请起草归档规范修订草案", "req-dp-1")
+        self.assertEqual(ok_reply["status"], "answered")
+        ok_rec = self.qa.run(self.owner, ok_reply["run_id"])
+        ok_sids = {r["source_id"] for r in ok_rec.get("context_refs") or ()}
+        self.assertIn(old_sid, ok_sids)
+        self.assertIn(new_src["id"], ok_sids)
+
+        # Case 2: Delete original Space doc right after compile_revision_draft succeeds, BEFORE Step 2 LLM call.
+        # Next model call MUST NOT execute (blocked by verify_live_context with 404), AND previously saved
+        # draft run MUST now also fail closed with 404 on qa.run().
+        from harness.governance.live_docs import SpaceLiveDocService
+
+        orig_compile = SpaceLiveDocService.compile_revision_draft
+
+        def compile_then_delete(self_svc, *args, **kwargs):
+            res = orig_compile(self_svc, *args, **kwargs)
+            del_resp = self.client.delete(
+                f"/api/v1/space/items/{item_id}",
+                headers={"Authorization": f"Bearer {self.owner_token}"},
+            )
+            self.assertIn(del_resp.status_code, (200, 204), del_resp.text)
+            return res
+
+        def mid_delete_script(idx, task, messages, tools):
+            if idx == 0:
+                return ToolTurnResult(
+                    "",
+                    (ToolCallItem("pd_del", "propose_doc_revision", json.dumps({"item_id": item_id})),),
+                    "tool_calls",
+                    {"total_tokens": 20},
+                )
+            raise AssertionError("Step 2 model call must never receive stale Diff after original doc deletion!")
+
+        self.model.calls.clear()
+        self.model.fn = mid_delete_script
+        with patch.object(SpaceLiveDocService, "compile_revision_draft", compile_then_delete):
+            with patch.dict(os.environ, {"HARNESS_AGENT_LOOP": "1", "HARNESS_AGENT_WRITE_TOOLS": "1"}):
+                with self.assertRaises(StoreError) as cm:
+                    self.chat.ask(self.owner, self.team_id, "sess-draft-del", "再次起草归档规范修订草案", "req-dp-2")
+        self.assertEqual(cm.exception.status, 404)
+        self.assertEqual(len(self.model.calls), 1)
+        # Previously persisted run citing the deleted doc must now also return 404 on read.
+        with self.assertRaises(StoreError) as cm_read:
+            self.qa.run(self.owner, ok_reply["run_id"])
+        self.assertEqual(cm_read.exception.status, 404)
 
     # ------------------------------------------------------------------
     # Residual P1 R1-b: Uncited first paragraph must NEVER bypass as a top conclusion

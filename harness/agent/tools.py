@@ -1624,6 +1624,28 @@ def _handle_propose_doc_revision(ctx: ToolContext, args: ProposeDocRevisionArgs)
             error_message=f"生成修订草案失败：{error.code}",
             retryable=error.status in (502, 503),
         )
+    # Register original document sources + draft proof_sources (with digests) into turn provenance
+    # so mid-turn deletion/update/revocation blocks subsequent LLM calls via verify_live_context
+    # and persists context_refs into qa_runs for commit/read ACL enforcement.
+    draft_provenance_sids: set[str] = {
+        sid for sid in (doc.get("source_ids") or ()) if isinstance(sid, str) and sid
+    }
+    draft_gov_refs: list[dict[str, Any]] = []
+    for ref in draft.get("proof_sources") or ():
+        if not isinstance(ref, dict):
+            continue
+        sid = ref.get("source_id")
+        if not isinstance(sid, str) or not sid:
+            continue
+        draft_provenance_sids.add(sid)
+        digest = ref.get("digest") or ref.get("source_digest")
+        if isinstance(digest, str) and digest:
+            draft_gov_refs.append({"source_id": sid, "source_digest": digest})
+    if draft_provenance_sids:
+        ctx.register_memory_sources(draft_provenance_sids)
+    if draft_gov_refs:
+        ctx.register_governance_refs(draft_gov_refs)
+
     summary_line = f"\n修订摘要：{draft['summary']}" if (draft.get("summary") or "").strip() else ""
     rendered_draft = (
         f"已为文档《{draft['title']}》生成暂存态修订草案（草案编号：{draft['id']}，基线版本：v{draft['base_version']}，当前状态：{draft['status']}）。"
