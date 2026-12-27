@@ -141,15 +141,20 @@ class ToolSpec:
     requires_owner: bool = False
     timeout_s: float = 15.0
     max_output_chars: int = 3500
+    raw_parameters_schema: dict[str, Any] | None = None
+
+    def parameters_schema(self) -> dict[str, Any]:
+        if self.raw_parameters_schema is not None:
+            return dict(self.raw_parameters_schema)
+        return _clean_json_schema(self.args_model.model_json_schema())
 
     def to_openai_tool(self) -> dict[str, Any]:
-        parameters = _clean_json_schema(self.args_model.model_json_schema())
         return {
             "type": "function",
             "function": {
                 "name": self.name,
                 "description": self.description,
-                "parameters": parameters,
+                "parameters": self.parameters_schema(),
             },
         }
 

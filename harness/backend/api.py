@@ -652,6 +652,11 @@ def create_app(data_dir: Path, *, rate_limit=60, qa_model=None, embedder=None, k
     api.include_router(dispute_routes(autonomy_gate,current_user))
     from harness.operating_memory.api import operating_memory_routes
     api.include_router(operating_memory_routes(operating_memory, operating_memory_extractor, current_user))
+    from harness.mcp.server import SuperEmployeeMCPServer
+    from harness.mcp.api import mcp_routes
+    mcp_server = SuperEmployeeMCPServer(store, qa.retriever, qa=qa)
+    app.state.mcp_server = mcp_server
+    api.include_router(mcp_routes(mcp_server, current_user))
     if memory is not None:
         from harness.memory.api import memory_routes
         api.include_router(memory_routes(memory, current_user))
