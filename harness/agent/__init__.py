@@ -1,25 +1,38 @@
 """Bounded Tool-Calling Agent Runtime, cancellation propagation, and progressive skills."""
 
+from __future__ import annotations
+
 from .cancellation import ActiveRunRegistry, CancellationToken, TurnCancelledError
-from .executor import ToolExecutionRecord, ToolExecutor, canonical_args_signature
-from .loop import AgentLoopConfig, AgentLoopResult, BoundedAgentLoop, agent_loop_enabled, agent_write_tools_enabled
-from .tools import ToolContext, ToolRegistry, ToolResult, ToolSpec, build_default_tool_registry
+
+_LAZY_EXPORTS = {
+    "ToolExecutionRecord": ".executor",
+    "ToolExecutor": ".executor",
+    "canonical_args_signature": ".executor",
+    "AgentLoopConfig": ".loop",
+    "AgentLoopResult": ".loop",
+    "BoundedAgentLoop": ".loop",
+    "agent_loop_enabled": ".loop",
+    "agent_write_tools_enabled": ".loop",
+    "ToolContext": ".tools",
+    "ToolRegistry": ".tools",
+    "ToolResult": ".tools",
+    "ToolSpec": ".tools",
+    "build_default_tool_registry": ".tools",
+}
 
 __all__ = [
     "ActiveRunRegistry",
-    "AgentLoopConfig",
-    "AgentLoopResult",
-    "BoundedAgentLoop",
     "CancellationToken",
-    "ToolContext",
-    "ToolExecutionRecord",
-    "ToolExecutor",
-    "ToolRegistry",
-    "ToolResult",
-    "ToolSpec",
     "TurnCancelledError",
-    "agent_loop_enabled",
-    "agent_write_tools_enabled",
-    "build_default_tool_registry",
-    "canonical_args_signature",
+    *_LAZY_EXPORTS.keys(),
 ]
+
+
+def __getattr__(name: str):
+    module_name = _LAZY_EXPORTS.get(name)
+    if module_name is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    from importlib import import_module
+
+    module = import_module(module_name, __name__)
+    return getattr(module, name)
