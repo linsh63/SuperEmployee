@@ -58,8 +58,8 @@ def build_run_manifest(bundle):
     return {'git_sha':git_sha,'tracked_worktree_dirty':dirty,'source_sha256':digest(source),'source_files':source,
         'dataset_sha256':digest(data),'dataset_files':data,'switches':{
             name:os.environ.get(name,'0') for name in ('HARNESS_CHAT_EVIDENCE_REUSE','HARNESS_CHAT_MEMORY_CONTEXT')},
-        'agent_switches':{name:os.environ.get(name,'0') for name in (
-            'HARNESS_GOVERNANCE_RAG','HARNESS_AGENT_LOOP','HARNESS_AGENT_WRITE_TOOLS')}}
+        'agent_switches':{name:os.environ.get(name,'1' if name=='HARNESS_AGENT_SKILLS' else '0') for name in (
+            'HARNESS_GOVERNANCE_RAG','HARNESS_AGENT_LOOP','HARNESS_AGENT_WRITE_TOOLS','HARNESS_AGENT_SKILLS')}}
 
 
 class ObservedChatModel:

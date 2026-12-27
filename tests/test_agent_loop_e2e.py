@@ -206,7 +206,10 @@ class AgentLoopE2ETests(unittest.TestCase):
                     usage={"total_tokens": 40},
                 )
             self.assertEqual(task, "agent_finalize")
-            self.assertIsNone(tools)
+            finalize_names = {t["function"]["name"] for t in (tools or ())}
+            self.assertNotIn("search_knowledge", finalize_names)
+            self.assertNotIn("list_authorized_projects", finalize_names)
+            self.assertIn("report_insufficient_evidence", finalize_names)
             return ToolTurnResult(
                 content="已列出您授权的项目：618大促上线。",
                 tool_calls=(),
@@ -254,7 +257,9 @@ class AgentLoopE2ETests(unittest.TestCase):
                     usage={"total_tokens": 30},
                 )
             self.assertEqual(task, "agent_finalize")
-            self.assertIsNone(tools)
+            finalize_names = {t["function"]["name"] for t in (tools or ())}
+            self.assertNotIn("search_knowledge", finalize_names)
+            self.assertIn("report_insufficient_evidence", finalize_names)
             cid = next(iter(ctx.evidence_pool.keys()))
             return ToolTurnResult(
                 content=f"已根据证据确认预算为10000元 [{cid}]。",
@@ -799,6 +804,43 @@ class AgentLoopE2ETests(unittest.TestCase):
                 ("sess-insuff", self.member["id"]),
             ).fetchone()["session_state"])
         self.assertEqual(ss["active_scope"]["project_ids"], [self.proj_id])
+
+    def test_force_finalize_allows_report_insufficient_evidence_without_retrieval_tools(self):
+        # Simulate hitting duplicate_tool_loop when knowledge base truly lacks the answer ->
+        # agent_finalize exposes ONLY terminal tools so model cleanly declares insufficient_evidence!
+        step = {"n": 0}
+
+        def script(idx, task, messages, tools, cancel_token):
+            n = step["n"]
+            step["n"] += 1
+            if n in (0, 1):
+                return ToolTurnResult(
+                    "",
+                    (ToolCallItem(f"ff_{n}", "search_knowledge", json.dumps({"query": "海外KOL特批", "project_ids": [self.proj_id]})),),
+                    "tool_calls",
+                    {"total_tokens": 30},
+                )
+            self.assertEqual(task, "agent_finalize")
+            tool_names = {t["function"]["name"] for t in (tools or ())}
+            self.assertNotIn("search_knowledge", tool_names)
+            self.assertIn("report_insufficient_evidence", tool_names)
+            return ToolTurnResult(
+                "",
+                (ToolCallItem(
+                    "ff_end",
+                    "report_insufficient_evidence",
+                    json.dumps({"message": "未找到海外KOL特批相关规定。", "project_ids": [self.proj_id]}),
+                ),),
+                "tool_calls",
+                {"total_tokens": 25},
+            )
+
+        self.model._script_fn = script
+        with patch.dict(os.environ, {"HARNESS_AGENT_LOOP": "1"}):
+            reply = self.chat.ask(self.member, self.team_id, "sess-ff-insuff", "618海外KOL特批标准是什么？", "req-ff-1")
+        self.assertEqual(reply["status"], "insufficient_evidence")
+        self.assertEqual(reply["citations"], [])
+        self.assertIn("未找到海外KOL特批", reply["answer"])
 
 
 if __name__ == "__main__":

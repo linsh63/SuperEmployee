@@ -143,7 +143,13 @@ class MCPServerAndClientTests(unittest.TestCase):
         owner_names = {t["name"] for t in owner_tools}
         self.assertIn("search_knowledge", mem_names)
         self.assertNotIn("propose_doc_revision", mem_names)
-        for internal_ctrl in ("ask_clarification", "reply_conversational", "report_insufficient_evidence", "report_pending_confirmation"):
+        for internal_ctrl in (
+            "ask_clarification",
+            "reply_conversational",
+            "report_insufficient_evidence",
+            "report_pending_confirmation",
+            "load_skill",
+        ):
             self.assertNotIn(internal_ctrl, mem_names)
             self.assertNotIn(internal_ctrl, owner_names)
         self.assertIn("propose_doc_revision", owner_names)

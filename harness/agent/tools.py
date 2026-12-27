@@ -154,7 +154,9 @@ class ToolContext:
     requested_time: bool = False
     evidence_mode: Literal["governed", "records"] = "records"
     runtime_config: ToolRuntimeConfig = field(default_factory=ToolRuntimeConfig.from_env)
-    requested_as_of: float | None = None
+    skill_registry: Any = None
+    _as_of_box: list[float] = field(default_factory=list, repr=False)
+    loaded_skills: list[str] = field(default_factory=list)
     evidence_pool: dict[str, dict] = field(default_factory=dict)
     ref_to_chunk_id: dict[str, str] = field(default_factory=dict)
     chunk_id_to_ref: dict[str, str] = field(default_factory=dict)
@@ -221,9 +223,22 @@ class ToolContext:
                 if isinstance(sid, str) and sid:
                     self.governance_refs[sid] = dict(ref)
 
+    @property
+    def requested_as_of(self) -> float | None:
+        with self._lock:
+            return self._as_of_box[-1] if self._as_of_box else None
+
     def record_as_of(self, ts: float) -> None:
         with self._lock:
-            self.requested_as_of = ts
+            self._as_of_box.append(ts)
+
+    def record_loaded_skill(self, name: str) -> bool:
+        """Thread-safely record a newly loaded skill name; returns False if already loaded."""
+        with self._lock:
+            if name in self.loaded_skills:
+                return False
+            self.loaded_skills.append(name)
+            return True
 
     def record_retrieval_trace(self, trace: dict) -> None:
         with self._lock:
@@ -292,6 +307,8 @@ class ToolSpec:
     governed_only: bool = False
     first_step_only: bool = False
     requires_prior_tool_call: bool = False
+    satisfies_grounding: bool = True
+    requires_skill_registry: bool = False
 
     def parameters_schema(self) -> dict[str, Any]:
         if self.raw_parameters_schema is not None:
@@ -339,6 +356,8 @@ class ToolRegistry:
                 continue
             if spec.governed_only and ctx.evidence_mode != "governed":
                 continue
+            if spec.requires_skill_registry and ctx.skill_registry is None:
+                continue
             if has_prior_tool_calls is not None:
                 if spec.first_step_only and has_prior_tool_calls:
                     continue
@@ -374,6 +393,8 @@ class ToolRegistry:
         """Layer 2 ACL: re-verify live authorization right before executing any tool call."""
         if spec.governed_only and ctx.evidence_mode != "governed":
             return False, "该控制工具仅在 governed 模式下可用"
+        if spec.requires_skill_registry and ctx.skill_registry is None:
+            return False, "当前会话未开启 Skill 渐进加载能力"
         if not spec.read_only and not ctx.allow_write_tools:
             return False, "当前会话未开启写工具权限"
         if spec.requires_owner and not ctx.actor_has_owner_role():
@@ -466,6 +487,11 @@ class ReportPendingConfirmationArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
     message: str = Field(min_length=1, max_length=1800, description="说明现行口径与待审/未决规则变更之间的冲突及双方依据（句末带 [E1]/[E2] 引用）")
     citation_refs: list[str] = Field(default_factory=list, max_length=12, description="支撑双方依据的证据短编号列表（如 ['E1', 'E2']）")
+
+
+class LoadSkillArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str = Field(min_length=1, max_length=64, description="要按需加载的 Skill 名称（须来自系统目录中列出的 Skill 列表）")
 
 
 # ---------------------------------------------------------------------------
@@ -1167,6 +1193,58 @@ def _handle_report_pending_confirmation(ctx: ToolContext, args: ReportPendingCon
     )
 
 
+def _handle_load_skill(ctx: ToolContext, args: LoadSkillArgs) -> ToolResult:
+    """L2 lazy loader for progressive-disclosure SKILL.md SOPs with L3 cap & silent fallback."""
+    ctx.raise_if_cancelled()
+    registry = ctx.skill_registry
+    if registry is None:
+        return ToolResult(
+            ok=False,
+            error_code="skill_unavailable",
+            error_message="当前会话未启用 Skill 注册表，请直接按基础工具继续作答。",
+            retryable=False,
+        )
+    skill_name = args.name.strip()
+    if skill_name in ctx.loaded_skills:
+        return ToolResult(
+            ok=True,
+            data={
+                "name": skill_name,
+                "already_loaded": True,
+                "note": "该 Skill 规程已在本轮上下文中加载，无需重复加载，请直接遵循并调用业务工具。",
+            },
+        )
+    if len(ctx.loaded_skills) >= registry.max_skills_per_turn:
+        return ToolResult(
+            ok=False,
+            error_code="skill_budget_exceeded",
+            error_message=f"单轮最多加载 {registry.max_skills_per_turn} 个 Skill，请直接基于已加载规程与基础工具继续查证。",
+            retryable=False,
+        )
+    doc = registry.load(skill_name, evidence_mode=ctx.evidence_mode)
+    if doc is None:
+        available = [m.name for m in registry.list_metadata(evidence_mode=ctx.evidence_mode)]
+        return ToolResult(
+            ok=False,
+            error_code="skill_not_found",
+            error_message=f"未找到可用 Skill '{skill_name}'（可用列表：{', '.join(available) or '无'}），请降级使用基础工具继续查证。",
+            retryable=False,
+        )
+    ctx.record_loaded_skill(doc.metadata.name)
+    return ToolResult(
+        ok=True,
+        data={
+            "name": doc.metadata.name,
+            "source_tier": doc.metadata.source_tier,
+            "priority": doc.metadata.priority,
+            "recommended_tools": list(doc.metadata.recommended_tools),
+            "precedence_note": "系统权限、实时版本与引用约束高于 Skill 规程；遵循本规程后请立即调用业务工具查证。",
+            "instructions": doc.body,
+        },
+        new_evidence_ids=(f"skill:{doc.metadata.name}",),
+    )
+
+
 def build_default_tool_registry() -> ToolRegistry:
     """Create the default production registry (6 enterprise MCP tools + loop terminal control tools)."""
     registry = ToolRegistry()
@@ -1286,5 +1364,18 @@ def build_default_tool_registry() -> ToolRegistry:
         terminal_status="pending_confirmation",
         governed_only=True,
         requires_prior_tool_call=True,
+    ))
+    registry.register(ToolSpec(
+        name="load_skill",
+        description="按需懒加载系统目录中列出的专业场景 Skill 操作规程（L2）。可与 search_knowledge 并行调用；单轮最多加载 2 个，普通简单查询无需调用。",
+        args_model=LoadSkillArgs,
+        handler=_handle_load_skill,
+        concurrency_safe=True,
+        read_only=True,
+        timeout_s=5.0,
+        max_output_chars=3400,
+        mcp_exposed=False,
+        satisfies_grounding=False,
+        requires_skill_registry=True,
     ))
     return registry

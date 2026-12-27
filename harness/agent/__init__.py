@@ -16,8 +16,14 @@ _LAZY_EXPORTS = {
     "ToolContext": ".tools",
     "ToolRegistry": ".tools",
     "ToolResult": ".tools",
+    "ToolRuntimeConfig": ".tools",
     "ToolSpec": ".tools",
     "build_default_tool_registry": ".tools",
+    "SkillDocument": ".skills",
+    "SkillMetadata": ".skills",
+    "SkillRegistry": ".skills",
+    "agent_skills_enabled": ".skills",
+    "build_default_skill_registry": ".skills",
 }
 
 __all__ = [

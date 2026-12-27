@@ -16,6 +16,7 @@ from pydantic import AwareDatetime, BaseModel, BeforeValidator, Field, Validatio
 
 from harness.agent.cancellation import TurnCancelledError
 from harness.agent.loop import BoundedAgentLoop, agent_loop_enabled, agent_write_tools_enabled
+from harness.agent.skills import agent_skills_enabled, build_default_skill_registry
 from harness.agent.tools import ToolContext, build_default_tool_registry
 from harness.backend.knowledge import iso_time
 from harness.backend.runtime import measure, request_started_at, timings
@@ -2203,6 +2204,7 @@ class AnswerService:
         named_ids = self._named_projects(effective_question, catalog)
         named_projects_ctx = [catalog_by_id[pid] for pid in selected if pid in named_ids and pid in catalog_by_id]
 
+        skill_registry = build_default_skill_registry() if agent_skills_enabled() else None
         ctx = ToolContext(
             store=self.store,
             retriever=self.retriever,
@@ -2217,6 +2219,7 @@ class AnswerService:
             now=now,
             requested_time=requested_time,
             evidence_mode=evidence_mode,
+            skill_registry=skill_registry,
         )
         loop = BoundedAgentLoop(self.model, build_default_tool_registry())
         partial_stats = {"calls": 0, "usage": {}, "tool_trace": [], "processing_steps": []}
@@ -2392,6 +2395,8 @@ class AnswerService:
             record["session_state_reset"] = scope_reset_reason
         if loop_result.answer_parts:
             record["answer_parts"] = loop_result.answer_parts
+        if loop_result.loaded_skills:
+            record["loaded_skills"] = loop_result.loaded_skills
         if summary_refs:
             record["summary_refs"] = summary_refs
         if loop_result.status == "clarify":

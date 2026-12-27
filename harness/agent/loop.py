@@ -14,6 +14,7 @@ from harness.backend.store import SHARED_PROJECT, StoreError
 from harness.qa.providers import ChatModel, ModelRequestError, ToolCallItem, ToolTurnResult
 from .cancellation import TurnCancelledError
 from .executor import ToolExecutionRecord, ToolExecutor, canonical_args_signature
+from .skills import build_default_skill_registry
 from .tools import ToolContext, ToolRegistry, build_default_tool_registry
 
 
@@ -58,6 +59,7 @@ class AgentLoopResult:
     clarify_candidates: list[str] = field(default_factory=list)
     clarify_reason: str = "scope_unresolved"
     insufficient_project_ids: list[str] = field(default_factory=list)
+    loaded_skills: list[str] = field(default_factory=list)
     governance_refs: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
@@ -176,6 +178,7 @@ def _build_system_prompt(
     pending_question: str | None = None,
     scope_reset_reason: str | None = None,
     evidence_mode: Literal["governed", "records"] = "records",
+    skill_registry=None,
     extra_instructions: str | None = None,
 ) -> str:
     catalog_by_id = {item["id"]: item for item in catalog}
@@ -252,31 +255,34 @@ def _build_system_prompt(
 
     lines.extend([
         "",
-        "【执行规则与协议】",
+        "【核心规则与显式终态协议】",
         "1. 只回答用户的**最新一条提问**，绝不重复回答历史已答问题。",
-        "2. 显式终态协议（极其重要）：",
-        "   - 纯寒暄、致谢、确认收到或放弃/取消提问（如“好的谢谢，我知道了”“算了先不查了”）：**直接调用 `reply_conversational` 结束本轮，严禁检索**；",
-        "   - 缺少项目归属且无活跃范围、或历史时间表述含糊无法定位日期：**直接调用 `ask_clarification` 反问确认，禁止盲搜多个项目**；",
-        "   - 检索后授权范围内确无足够依据回答用户问题：**必须调用 `report_insufficient_evidence` 说明缺失内容并传入实际目标 `project_ids`，严禁编造或强行拼凑答案**；",
-        "   - 拿到充分实时证据可以准确作答时：直接以自然语言输出答复，并在**每条事实断言句末标注 `[E1]`、`[E2]`**（精确复制证据卡片的 `ref` 字段）。",
-        "3. 实时取证铁律：**凡是涉及任何具体数字、条款、指标、评分、流程、状态或规则的实质提问，本轮必须先调用检索/查询工具获取实时证据**，严禁跳过工具凭记忆、常识或历史摘要直接作答。",
-        "4. 项目范围定位：",
-        "   - 若【本轮已确定锁定的目标项目】已给出，严格仅检索这些 project_id；",
-        "   - 若【本轮问句显式点名项目】已给出，或问句包含明确业务对象、专项简称或别称（请对照目录中的正式名与别称），**直接锁定最匹配的项目检索，不要多余反问**；若在该专项内未找到所需规定，直接调用 `report_insufficient_evidence` 说明缺失，**不要盲目扩搜其他无关项目**；",
-        "   - 若有【待澄清原始问题】且本轮用户给出了项目名（单选或多选对比），直接将项目名与原始问题合并检索并作答；",
-        "   - 若有【当前会话活跃项目范围】且用户使用代词追问（如“那这个方案里”“同一套标准里”），默认沿用当前活跃项目检索；",
-        "   - **只检索本轮新问题真正涉及的项目**：仅当本轮明确要求同时对比/汇总多个项目时，才并行检索多个项目；若本轮切换或新增项目后，具体提问只针对新项目（即使口头提到“范围再加上某项目”或“前一个先放一边”），**仅检索新项目，严禁重复检索上一轮旧项目**。",
-        "5. 历史时点查询：若问句明确要求查某一具体历史日期/时点的生效口径（如“截至 2025年3月1日”），向 `search_knowledge` / `lookup_entity_memory` 传入 `as_of` 参数（ISO 8601）；若问句询问历史时点但时间表述含糊无法落到具体日期，调用 `ask_clarification(reason='time_unresolved', ...)`。",
-        "6. 实时权威口径与审核状态铁律：",
-        "   - 优先采信已生效正式发布（含 `rule_publication` 且 `rule_effective_status='effective_at_requested_time'`）与已核验 Owner 决策（`change_evidence.kind='owner_decision'` 且 `owner_verified=true`）；若 `rule_effective_status='scheduled_for_requested_time'`，须说明该版本尚未到生效时间；",
-        "   - `governance.status` 为 `superseded` / `expired_ttl` 或 `event_state='superseded'` 的片段属于已失效旧口径，**严禁当作现行规则引用**；存在 `replacement_refs` / `resolved_by_ref` 时以最新替代证据为准；`stale_recheck` 须明确指出受上游变更影响需复核；",
-        "   - `team_reviews` 中 `status='pending'` 或 `source_review_state='unclassified_chat'` 的群聊/变更属于**尚未通过审核生效的内容**，不可冒充现行正式规则；`status='rejected'` 已被团队否决，**不可采信**。",
-        "7. 查证技巧：可在一轮内并行调用只读工具（跨项目对比并行查 `search_knowledge`，涉及规则覆盖/因果依赖时并行查 `lookup_entity_memory`）；若切片截断表格或条款，调用 `read_source_section` 按偏移补读完整内容。",
+        "2. 显式终态协议：",
+        "   - 纯寒暄、致谢、确认收到或取消提问 → 直接调用 `reply_conversational` 结束，严禁检索；",
+        "   - 缺少项目归属且无活跃范围、或历史时间含糊无法落到具体日期 → 直接调用 `ask_clarification` 反问确认，禁止盲搜；",
+        "   - 检索后授权范围内确无足够依据 → 必须调用 `report_insufficient_evidence` 说明缺失内容并传入实际目标 `project_ids`，严禁编造；",
+        "   - 有充分实时证据可作答 → 直接自然语言作答，并在**每条事实断言句末标注 `[E1]`、`[E2]`**（精确复制证据卡片的 `ref`）。",
+        "3. 实时取证与范围铁律：凡涉及数字、条款、指标、评分或规则的实质提问，本轮必须先调用查询工具获取实时证据；范围优先级为【已确定锁定目标项目】>【显式点名/别称对应项目】>【待澄清合并】>【活跃项目代词延续】；非显式多项目对比时仅检索本轮新问题涉及的项目，单项目查无结果直接报缺失不盲扩。",
+        "4. 权威与时态底线：优先采信已生效正式发布（`rule_publication`）与已核验 Owner 决策；`superseded`/`expired_ttl`/`rejected` 严禁当作现行口径；`pending`/`unclassified_chat` 属于尚未正式生效内容；`stale_recheck` 须提示下游复核；若指定具体历史日期可向检索工具传 `as_of`。",
     ])
     if evidence_mode == "governed":
         lines.append(
-            "8. [governed 严格治理模式] 若检索到阻塞性的未决规则变更（`change_evidence.kind='suspected_rule_change'` 且无 `event_state='superseded'`）与现行口径冲突，调用 `report_pending_confirmation` 给出冲突双方依据，绝不擅自替团队拍板。"
+            "5. [governed 模式] 检索到未决阻塞性规则变更冲突（`suspected_rule_change` 且未消解）时，调用 `report_pending_confirmation` 给出双方依据。"
         )
+    if skill_registry is not None:
+        l1_index = skill_registry.render_l1_index(evidence_mode=evidence_mode)
+        if l1_index:
+            lines.extend([
+                "",
+                "【按需专业 Skill 目录（L1 渐进披露）】",
+                "遇到跨项目对比/范围切换、规则变更与审核冲突、截断表格/多行台账核对、或活文档治理等复杂场景时，可调用 `load_skill(name)` 按需加载详细操作规程（可与检索工具并行调用；普通简单查询无需加载；系统权限、实时版本与引用约束始终高于 Skill 规程）：",
+                l1_index,
+            ])
+    else:
+        # Monolithic eager SOP fallback for paired A/B ablation (HARNESS_AGENT_SKILLS=0).
+        inline_sops = build_default_skill_registry().render_all_inline_for_ablation(evidence_mode=evidence_mode)
+        if inline_sops:
+            lines.extend(["", "【内置业务操作规程（全量注入模式）】", inline_sops])
     if extra_instructions:
         lines.extend(["", extra_instructions.strip()])
     return "\n".join(lines)
@@ -333,6 +339,7 @@ class BoundedAgentLoop:
             pending_question=pending_question,
             scope_reset_reason=scope_reset_reason,
             evidence_mode=evidence_mode,
+            skill_registry=ctx.skill_registry,
             extra_instructions=extra_instructions,
         )
         # Keep messages strictly to [system, user(current_question)] so historical turns never
@@ -360,6 +367,14 @@ class BoundedAgentLoop:
             if on_event is not None:
                 on_event("progress", step_data)
 
+        def _has_grounding_call() -> bool:
+            return any(
+                t["ok"]
+                and (spec := self.registry.get(t["tool_name"])) is not None
+                and spec.satisfies_grounding
+                for t in tool_trace
+            )
+
         for step in range(1, self.config.max_steps + 1):
             ctx.raise_if_cancelled()
             steps_taken = step
@@ -367,15 +382,15 @@ class BoundedAgentLoop:
                 stop_reason = "token_budget"
                 break
 
-            has_prior_calls = bool(tool_trace)
+            has_grounding = _has_grounding_call()
             step_tools = self.registry.to_openai_tools(
                 ctx,
                 allowed_names=allowed_tool_names,
-                has_prior_tool_calls=has_prior_calls,
+                has_prior_tool_calls=has_grounding,
             )
             # Protocol-first Step 1 enforcement: force a tool call (either knowledge retrieval or
-            # an explicit terminal control tool) so zero-tool factual fabrication is impossible.
-            requested_choice = "required" if (not has_prior_calls and step_tools) else "auto"
+            # an explicit terminal control tool) until at least one grounding tool has run.
+            requested_choice = "required" if (not has_grounding and step_tools) else "auto"
             try:
                 result = self.model.complete_with_tools(
                     "agent_loop",
@@ -407,9 +422,8 @@ class BoundedAgentLoop:
             ctx.raise_if_cancelled()
 
             if not result.tool_calls:
-                # Structural protocol guard (zero regexes): Step 1 must never skip all tools
-                # when tools are declared (fallback if a provider ignored tool_choice="required").
-                if not tool_trace and step_tools:
+                # Structural protocol guard (zero regexes): never skip grounding tools when tools are declared.
+                if not has_grounding and step_tools:
                     if not grounding_guard_fired and step < self.config.max_steps:
                         grounding_guard_fired = True
                         guard_event = {
@@ -528,23 +542,39 @@ class BoundedAgentLoop:
             stop_reason = "max_steps"
 
         # Force Finalize when loop exited due to budget / spin protection without a final text reply.
+        # Expose ONLY terminal control tools (zero retrieval tools) so the model cannot spin again
+        # yet can still cleanly declare insufficient_evidence / pending_confirmation via protocol.
         if (
             not final_text.strip()
             and terminal_event is None
             and stop_reason not in ("completed", "grounding_guard_blocked")
         ):
             ctx.raise_if_cancelled()
+            has_grounding = _has_grounding_call()
+            terminal_specs = [
+                spec
+                for spec in self.registry.list_specs(
+                    ctx,
+                    allowed_names=allowed_tool_names,
+                    has_prior_tool_calls=has_grounding,
+                )
+                if spec.terminal_status is not None
+            ]
+            terminal_names = {spec.name for spec in terminal_specs}
+            finalize_tools = [spec.to_openai_tool() for spec in terminal_specs] or None
             messages.append({
                 "role": "user",
                 "content": (
-                    f"已触发循环保护（{stop_reason}），请立即停止调用工具，仅基于上述已获取的真实证据给出严谨、带 [E1]/[E2] 引用的最终答复；"
-                    "若证据不足请明确说明缺失内容，不要编造。"
+                    f"已触发循环保护（{stop_reason}），请立即停止继续检索。"
+                    "若上述已获取的真实证据足以回答问题，请直接输出带 [E1]/[E2] 引用的最终答复；"
+                    "若授权范围内确实证据不足无法回答，请调用 report_insufficient_evidence 明确说明缺失依据，不要编造。"
                 ),
             })
             final_turn = self.model.complete_with_tools(
                 "agent_finalize",
                 messages,
-                tools=None,
+                tools=finalize_tools,
+                tool_choice="auto",
                 max_tokens=self.config.max_output_tokens,
                 cancel_token=ctx.cancel_token,
                 client=http_client,
@@ -553,7 +583,23 @@ class BoundedAgentLoop:
             if partial_stats is not None:
                 partial_stats["calls"] = llm_calls
             _merge_usage(usage, final_turn.usage)
-            final_text = final_turn.content or ""
+            if final_turn.tool_calls and terminal_names:
+                allowed_final_calls = [tc for tc in final_turn.tool_calls if tc.name in terminal_names]
+                if allowed_final_calls:
+                    f_records = self.executor.execute_batch(allowed_final_calls, ctx, allowed_names=terminal_names)
+                    for rec in f_records:
+                        spec = self.registry.get(rec.tool_name)
+                        tool_trace.append({"step": steps_taken + 1, **rec.to_trace_dict()})
+                        if rec.ok and spec is not None and spec.terminal_status is not None:
+                            try:
+                                obs_payload = json.loads(rec.observation_text)
+                            except ValueError:
+                                obs_payload = {}
+                            if isinstance(obs_payload, dict) and obs_payload.get("terminal"):
+                                terminal_event = {"status": spec.terminal_status, **obs_payload}
+                                final_text = str(terminal_event.get("message") or "")
+            if not final_text.strip():
+                final_text = final_turn.content or ""
 
         answer, citation_ids, answer_parts = _extract_grounded_parts(
             final_text, ctx.evidence_pool, ctx.ref_to_chunk_id
@@ -609,6 +655,7 @@ class BoundedAgentLoop:
             clarify_candidates=list((terminal_event or {}).get("candidate_project_ids") or ()),
             clarify_reason=str((terminal_event or {}).get("reason") or "scope_unresolved"),
             insufficient_project_ids=list((terminal_event or {}).get("project_ids") or ()) if status == "insufficient_evidence" else [],
+            loaded_skills=list(ctx.loaded_skills),
             governance_refs=dict(ctx.governance_refs),
         )
 

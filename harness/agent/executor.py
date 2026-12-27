@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from hashlib import sha256
 import json
 import logging
@@ -212,24 +212,8 @@ class ToolExecutor:
 
     @staticmethod
     def _child_context(parent: ToolContext, child_token) -> ToolContext:
-        return ToolContext(
-            store=parent.store,
-            retriever=parent.retriever,
-            actor=parent.actor,
-            snapshot=parent.snapshot,
-            qa=parent.qa,
-            team_id=parent.team_id,
-            allowed_projects=parent.allowed_projects,
-            role_ceiling=parent.role_ceiling,
-            cancel_token=child_token,
-            allow_write_tools=parent.allow_write_tools,
-            evidence_pool=parent.evidence_pool,
-            ref_to_chunk_id=parent.ref_to_chunk_id,
-            chunk_id_to_ref=parent.chunk_id_to_ref,
-            memory_sources=parent.memory_sources,
-            retrieval_traces=parent.retrieval_traces,
-            _lock=parent._lock,
-        )
+        # Preserve every config/registry field and share all thread-safe mutable accumulators + lock.
+        return replace(parent, cancel_token=child_token)
 
     def _execute_single(
         self,
