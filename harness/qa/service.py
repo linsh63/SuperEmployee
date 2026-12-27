@@ -586,6 +586,7 @@ class AnswerService:
                     "answer": turn.get("answer") or "",
                     "summary": turn.get("summary") or "",
                     "context_refs": refs,
+                    "stale_by_revision": revision is not None and revision != snapshot[0],
                 }
                 if status != "answered":
                     item["status"] = status
@@ -595,7 +596,15 @@ class AnswerService:
                 {
                     "question": item["question"],
                     "project_ids": item["project_ids"],
-                    **({"answer": compact_text(item["answer"], MAX_HISTORY_ANSWER_CHARS)} if include_answers else {}),
+                    **(
+                        {"stale_by_revision": True}
+                        if include_answers and item["stale_by_revision"]
+                        else (
+                            {"answer": compact_text(item["answer"], MAX_HISTORY_ANSWER_CHARS)}
+                            if include_answers and item["answer"]
+                            else {}
+                        )
+                    ),
                     **({"status": item["status"]} if "status" in item else {}),
                 }
                 for item in turns[-RECENT_VERBATIM_TURNS:]
@@ -2104,6 +2113,7 @@ class AnswerService:
         now,
         requested_time,
         started,
+        evidence_mode,
         include_steps,
         include_timeline,
         allowed_projects,
@@ -2116,10 +2126,12 @@ class AnswerService:
         if cancel_token is not None:
             cancel_token.raise_if_cancelled()
         with measure("auth"):
-            catalog, selected = self._authorized_scope(
+            raw_catalog, selected = self._authorized_scope(
                 actor, scope, search_first=True, allowed_projects=allowed_projects
             )
-        role_ceiling = {item["id"]: item["role"] for item in catalog}
+            with self.store.database.connect() as conn:
+                catalog = self._scope_catalog(conn, {"actor": actor, "catalog": raw_catalog, "selected": selected})
+        role_ceiling = {item["id"]: item["role"] for item in raw_catalog if item["id"] in selected}
         catalog_by_id = {item["id"]: item for item in catalog}
         recent_turns: list[dict] = []
         rolling_summary = None
@@ -2127,7 +2139,11 @@ class AnswerService:
         validated_state = None
         scope_reset_reason = None
         active_projects_ctx: list[dict] = []
+        confirmed_projects_ctx: list[dict] = []
         pending_question: str | None = None
+        pending_obj: dict | None = None
+        effective_question = question
+        continued_from_run_id: str | None = None
 
         if conversation.startswith("chat:") and not initial_turn:
             _followup, _recent_messages, pending_intake, raw_session_state = self._conversation_intake(actor, conversation)
@@ -2135,8 +2151,8 @@ class AnswerService:
                 validated_state, scope_reset_reason = validate_session_state(
                     raw_session_state, set(selected), current_revision=snapshot[0]
                 )
-            # Load ACL-validated recent turns WITH assistant answers + rolling summary so historical
-            # user turns are always paired with assistant replies and revoked turns are strictly dropped.
+            # Load ACL-validated recent turns WITH revision-aware answer pruning + rolling summary:
+            # any prior turn whose knowledge_revision != current snapshot drops its stale answer body.
             recent_turns, live_summary = self._contextual_window(
                 actor, conversation, selected, snapshot, role_ceiling=role_ceiling, include_answers=True,
             )
@@ -2151,13 +2167,41 @@ class AnswerService:
                 for pid in active_scope.get("project_ids") or ():
                     if pid in catalog_by_id:
                         active_projects_ctx.append(catalog_by_id[pid])
-                pending_obj = validated_state.get("pending")
-                if isinstance(pending_obj, dict) and (pending_obj.get("original_question") or pending_obj.get("question")):
-                    pending_question = str(pending_obj.get("original_question") or pending_obj.get("question"))
-            if pending_question is None and isinstance(pending_intake, dict) and (
+                v_pending = validated_state.get("pending")
+                if isinstance(v_pending, dict) and (v_pending.get("original_question") or v_pending.get("question")):
+                    pending_obj = v_pending
+                    pending_question = str(v_pending.get("original_question") or v_pending.get("question"))
+            if pending_obj is None and isinstance(pending_intake, dict) and (
                 pending_intake.get("original_question") or pending_intake.get("question")
             ):
+                pending_obj = pending_intake
                 pending_question = str(pending_intake.get("original_question") or pending_intake.get("question"))
+
+            # Deterministic Clarify Fast-Path: when the user replies with exact single/multi project
+            # selection matching a pending clarification, merge original_question, lock target projects,
+            # and restore any pending historical knowledge_at timestamp without extra LLM routing.
+            if pending_obj is not None and pending_question:
+                candidates = [pid for pid in (pending_obj.get("candidate_project_ids") or ()) if pid in selected]
+                matched = match_project_selection(question, catalog, candidate_project_ids=candidates or None)
+                if matched and all(
+                    item["id"] in selected and (not candidates or item["id"] in candidates) for item in matched
+                ):
+                    compare = len(matched) > 1 and bool(PROJECT_COMPARISON.search(question))
+                    effective_question = format_resumed_question(matched, pending_question, compare=compare)
+                    confirmed_projects_ctx = [catalog_by_id[item["id"]] for item in matched if item["id"] in catalog_by_id]
+                    continued_from_run_id = pending_obj.get("run_id")
+                    if pending_obj.get("knowledge_at") and not requested_time and not TIME_ANCHOR.search(question):
+                        try:
+                            applies_at = datetime.fromisoformat(pending_obj["knowledge_at"]).timestamp()
+                            snapshot = (snapshot[0], applies_at)
+                            requested_time = True
+                        except ValueError:
+                            pass
+                    # Original question is already merged into effective_question.
+                    pending_question = None
+
+        named_ids = self._named_projects(effective_question, catalog)
+        named_projects_ctx = [catalog_by_id[pid] for pid in selected if pid in named_ids and pid in catalog_by_id]
 
         ctx = ToolContext(
             store=self.store,
@@ -2170,6 +2214,9 @@ class AnswerService:
             role_ceiling=role_ceiling,
             cancel_token=cancel_token,
             allow_write_tools=agent_write_tools_enabled(),
+            now=now,
+            requested_time=requested_time,
+            evidence_mode=evidence_mode,
         )
         loop = BoundedAgentLoop(self.model, build_default_tool_registry())
         partial_stats = {"calls": 0, "usage": {}, "tool_trace": [], "processing_steps": []}
@@ -2179,37 +2226,34 @@ class AnswerService:
                 if hasattr(self.model, "turn_client")
                 else None
             )
+            loop_kwargs = dict(
+                catalog=catalog,
+                server_time_cst=_cst_time(now),
+                knowledge_at_cst=_cst_time(snapshot[1]) if requested_time else None,
+                recent_turns=recent_turns,
+                rolling_summary=rolling_summary,
+                active_projects=active_projects_ctx,
+                named_projects=named_projects_ctx,
+                confirmed_projects=confirmed_projects_ctx,
+                pending_question=pending_question,
+                scope_reset_reason=scope_reset_reason,
+                evidence_mode=evidence_mode,
+                on_event=on_event,
+                partial_stats=partial_stats,
+            )
             if turn_client_cm is not None:
                 with turn_client_cm as http_client:
                     loop_result = loop.run(
                         ctx,
-                        question,
-                        catalog=catalog,
-                        server_time_cst=_cst_time(now),
-                        knowledge_at_cst=_cst_time(snapshot[1]) if requested_time else None,
-                        recent_turns=recent_turns,
-                        rolling_summary=rolling_summary,
-                        active_projects=active_projects_ctx,
-                        pending_question=pending_question,
-                        scope_reset_reason=scope_reset_reason,
-                        on_event=on_event,
+                        effective_question,
                         http_client=http_client,
-                        partial_stats=partial_stats,
+                        **loop_kwargs,
                     )
             else:
                 loop_result = loop.run(
                     ctx,
-                    question,
-                    catalog=catalog,
-                    server_time_cst=_cst_time(now),
-                    knowledge_at_cst=_cst_time(snapshot[1]) if requested_time else None,
-                    recent_turns=recent_turns,
-                    rolling_summary=rolling_summary,
-                    active_projects=active_projects_ctx,
-                    pending_question=pending_question,
-                    scope_reset_reason=scope_reset_reason,
-                    on_event=on_event,
-                    partial_stats=partial_stats,
+                    effective_question,
+                    **loop_kwargs,
                 )
         except TurnCancelledError as error:
             self._persist_cancelled_run(
@@ -2228,6 +2272,13 @@ class AnswerService:
                 processing_steps=partial_stats["processing_steps"],
             )
             raise
+
+        effective_snapshot = (
+            (snapshot[0], ctx.requested_as_of)
+            if ctx.requested_as_of is not None and not requested_time
+            else snapshot
+        )
+        effective_requested_time = requested_time or (ctx.requested_as_of is not None)
 
         evidence_by_id = {item["id"]: item for item in loop_result.evidence}
         fields = ("source_id", "project_id", "locator", "applicable_project_ids", "knowledge_version_id")
@@ -2253,28 +2304,34 @@ class AnswerService:
                 item["project_id"] for item in evidence_by_id.values()
                 if item.get("project_id") and item["project_id"] != SHARED_PROJECT
             ))
-        # Resolve exact real source project_ids for memory/read tool provenance so multi-project
+        # Resolve exact real source project_ids for memory/read/governance provenance so multi-project
         # validation never tags a Project-A source as requiring Project-B applicability.
-        if loop_result.memory_sources:
+        provenance_sids = list(dict.fromkeys([
+            *loop_result.memory_sources,
+            *loop_result.governance_refs.keys(),
+        ]))
+        if provenance_sids:
             with self.store.database.connect() as conn:
-                ph = ", ".join("?" for _ in loop_result.memory_sources)
+                ph = ", ".join("?" for _ in provenance_sids)
                 src_rows = conn.execute(
                     f"SELECT id, project_id FROM sources WHERE id IN ({ph})",
-                    tuple(loop_result.memory_sources),
+                    tuple(provenance_sids),
                 ).fetchall()
             src_proj = {row["id"]: row["project_id"] for row in src_rows}
-            for sid in loop_result.memory_sources:
+            for sid in provenance_sids:
                 pid = src_proj.get(sid)
                 if pid and pid != SHARED_PROJECT and pid not in projects_used:
                     projects_used.append(pid)
                 ref_id = f"memory_tool:{sid}"
-                # Keep applicable_project_ids scoped strictly to this source's real project
-                # (or empty for shared so evidence_visible validates against combined scope).
-                refs.setdefault(ref_id, {
+                gov_ref = loop_result.governance_refs.get(sid)
+                entry: dict = {
                     "id": ref_id,
                     "source_id": sid,
                     "applicable_project_ids": [pid] if pid and pid != SHARED_PROJECT else [],
-                })
+                }
+                if isinstance(gov_ref, dict) and gov_ref.get("source_digest"):
+                    entry["source_digest"] = gov_ref["source_digest"]
+                refs.setdefault(ref_id, entry)
         if not projects_used and refs:
             # Shared-only evidence fallback when no non-shared project was touched.
             for item in evidence_by_id.values():
@@ -2287,7 +2344,7 @@ class AnswerService:
 
         run_id = uuid4().hex
         scope_issue = (
-            {"reason": "scope_unresolved", "candidate_project_ids": list(loop_result.clarify_candidates)}
+            {"reason": loop_result.clarify_reason, "candidate_project_ids": list(loop_result.clarify_candidates)}
             if loop_result.status == "clarify"
             else None
         )
@@ -2299,7 +2356,7 @@ class AnswerService:
             "citations": citations,
             "conversation_id": conversation,
             "run_id": run_id,
-            "knowledge_at": iso_time(snapshot[1]),
+            "knowledge_at": iso_time(effective_snapshot[1]),
         }
         if include_steps or on_event is not None:
             response["processing_steps"] = loop_result.processing_steps
@@ -2313,25 +2370,32 @@ class AnswerService:
             "retrieval": loop_result.retrieval,
             "mode": "harness",
             "agent_loop": True,
+            "evidence_mode": evidence_mode,
             "tool_trace": loop_result.tool_trace,
             "stop_reason": loop_result.stop_reason,
             "loop_steps": loop_result.steps,
             "model": self.model.name,
             "request_id": request_id,
-            "knowledge_revision": snapshot[0],
-            "requested_time": requested_time,
+            "knowledge_revision": effective_snapshot[0],
+            "requested_time": effective_requested_time,
             "prompt_version": PROMPT_VERSION,
             "llm_calls": loop_result.llm_calls,
             "usage": loop_result.usage,
             "search_first": True,
             "intent": "current",
         }
+        if effective_question != question:
+            record["resolved_question"] = effective_question
+        if continued_from_run_id:
+            record["continued_from_run_id"] = continued_from_run_id
+        if scope_reset_reason:
+            record["session_state_reset"] = scope_reset_reason
         if loop_result.answer_parts:
             record["answer_parts"] = loop_result.answer_parts
         if summary_refs:
             record["summary_refs"] = summary_refs
         if loop_result.status == "clarify":
-            record["pending_project_question"] = question
+            record["pending_project_question"] = pending_question or question
 
         db_started = perf_counter()
         with self.store.database.connect(write=True) as connection:
@@ -2357,7 +2421,7 @@ class AnswerService:
             )
             if conversation.startswith("chat:"):
                 _recent_after, computed_summary = self._contextual_window(
-                    actor, conversation, selected, snapshot,
+                    actor, conversation, selected, effective_snapshot,
                     role_ceiling=role_ceiling, connection=connection,
                 )
                 updated_state = next_session_state(
@@ -2367,11 +2431,11 @@ class AnswerService:
                     scope_issue=scope_issue,
                     projects=projects_used,
                     selected=selected,
-                    pending_question=question,
+                    pending_question=record.get("pending_project_question") or question,
                     run_id=run_id,
-                    knowledge_at=iso_time(snapshot[1]) if requested_time else None,
+                    knowledge_at=iso_time(effective_snapshot[1]) if effective_requested_time else None,
                     citations=citations,
-                    revision=snapshot[0],
+                    revision=effective_snapshot[0],
                     rolling_summary=computed_summary or rolling_summary,
                 )
                 connection.execute(
@@ -2418,6 +2482,7 @@ class AnswerService:
                 now=now,
                 requested_time=knowledge_at is not None,
                 started=started,
+                evidence_mode=evidence_mode,
                 include_steps=include_steps,
                 include_timeline=include_timeline,
                 allowed_projects=allowed_projects,

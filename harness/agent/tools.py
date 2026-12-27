@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 import json
 from threading import Lock
 from time import time
@@ -19,6 +20,82 @@ from .cancellation import CancellationToken
 
 
 MAX_READ_SECTION_CHARS = 4000
+_UTC_PLUS_EIGHT = timezone(timedelta(hours=8))
+_PENDING_CHANGE_KINDS = frozenset({"proposal", "suspected_rule_change"})
+_RESOLVING_CHANGE_KINDS = frozenset({"owner_decision", "cancellation"})
+
+
+def _cst_time(timestamp: float) -> str:
+    return datetime.fromtimestamp(timestamp, _UTC_PLUS_EIGHT).isoformat()
+
+
+def _parse_as_of_timestamp(as_of: str) -> float:
+    raw = as_of.strip()
+    dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    if dt.utcoffset() is None:
+        dt = dt.replace(tzinfo=_UTC_PLUS_EIGHT)
+    ts = dt.timestamp()
+    iso_time(ts)
+    _cst_time(ts)
+    return ts
+
+
+def _resolve_tool_snapshot(ctx: "ToolContext", as_of: str | None) -> tuple[tuple[int, float] | None, str | None]:
+    if not as_of or not as_of.strip():
+        return ctx.snapshot, None
+    # Explicit caller-locked historical snapshot takes precedence over tool-level overrides.
+    if ctx.requested_time:
+        return ctx.snapshot, None
+    try:
+        ts = _parse_as_of_timestamp(as_of)
+    except (ValueError, OverflowError, OSError):
+        return None, "as_of 时间格式无效，请使用 ISO 8601 格式（如 2025-03-01 或 2025-03-01T12:00:00+08:00）。"
+    ctx.record_as_of(ts)
+    return (ctx.snapshot[0], ts), None
+
+
+def _mark_superseded_proposals(evidence: list[dict]) -> list[dict]:
+    """Deterministic port of AnswerService._resolve_changes (zero LLM calls).
+
+    Marks pending proposals superseded by a later verified owner decision or cancellation
+    so the Agent never mistakes a resolved/overridden chat proposal for a live rule.
+    """
+    by_id = {item["id"]: item for item in evidence if item.get("id")}
+    authorities = [
+        item for item in evidence
+        if item.get("change_evidence", {}).get("kind") in _RESOLVING_CHANGE_KINDS
+        and item["change_evidence"].get("owner_verified")
+    ]
+    if not authorities:
+        return evidence
+    superseded_by: dict[str, str] = {}
+    for item in evidence:
+        pending = item.get("change_evidence") or {}
+        if pending.get("kind") not in _PENDING_CHANGE_KINDS:
+            continue
+        res_ids = set(item.get("resolution_ids") or ())
+        resolvers = [
+            cand for cand in authorities
+            if cand["project_id"] == item["project_id"]
+            and cand["change_evidence"]["occurred_at"] >= pending["occurred_at"]
+            and (cand["id"] in res_ids or item["id"] in (cand.get("linked_evidence_ids") or ()))
+        ]
+        if resolvers:
+            best = max(
+                resolvers,
+                key=lambda row: (row["change_evidence"]["occurred_at"], row["change_evidence"]["kind"] == "cancellation"),
+            )
+            superseded_by[item["id"]] = best["id"]
+    if not superseded_by:
+        return evidence
+    out = []
+    for item in evidence:
+        resolver_id = superseded_by.get(item["id"])
+        if resolver_id and resolver_id in by_id:
+            out.append({**item, "event_state": "superseded", "resolved_by_chunk_id": resolver_id})
+        else:
+            out.append(item)
+    return out
 
 
 @dataclass
@@ -35,10 +112,15 @@ class ToolContext:
     role_ceiling: dict[str, str] | None = None
     cancel_token: CancellationToken | None = None
     allow_write_tools: bool = False
+    now: float = field(default_factory=time)
+    requested_time: bool = False
+    evidence_mode: Literal["governed", "records"] = "records"
+    requested_as_of: float | None = None
     evidence_pool: dict[str, dict] = field(default_factory=dict)
     ref_to_chunk_id: dict[str, str] = field(default_factory=dict)
     chunk_id_to_ref: dict[str, str] = field(default_factory=dict)
     memory_sources: set[str] = field(default_factory=set)
+    governance_refs: dict[str, dict] = field(default_factory=dict)
     retrieval_traces: list[dict] = field(default_factory=list)
     _lock: Lock = field(default_factory=Lock, repr=False)
 
@@ -90,6 +172,19 @@ class ToolContext:
             for sid in source_ids:
                 if isinstance(sid, str) and sid:
                     self.memory_sources.add(sid)
+
+    def register_governance_refs(self, refs: list[dict] | None) -> None:
+        if not refs:
+            return
+        with self._lock:
+            for ref in refs:
+                sid = ref.get("source_id") if isinstance(ref, dict) else None
+                if isinstance(sid, str) and sid:
+                    self.governance_refs[sid] = dict(ref)
+
+    def record_as_of(self, ts: float) -> None:
+        with self._lock:
+            self.requested_as_of = ts
 
     def record_retrieval_trace(self, trace: dict) -> None:
         with self._lock:
@@ -229,9 +324,14 @@ class SearchKnowledgeArgs(BaseModel):
     project_ids: list[str] = Field(min_length=1, max_length=20, description="目标项目 ID 列表（须来自授权目录）")
     channel: Literal["all", "knowledge", "decisions", "pending_changes", "discussion"] = Field(
         default="all",
-        description="检索通道：all(综合)、knowledge(正式文档)、decisions(已确认决策)、pending_changes(待审变更)、discussion(群聊讨论)",
+        description="检索通道：all(综合)、knowledge(正式文档与已生效审核结论)、decisions(已确认决策)、pending_changes(待审变更)、discussion(群聊讨论)",
     )
     limit: int = Field(default=8, ge=1, le=12, description="返回证据切片数量上限（1-12）")
+    as_of: str | None = Field(
+        default=None,
+        max_length=64,
+        description="可选的历史查询时点（ISO 8601，如 '2025-03-01' 或 '2025-03-01T12:00:00+08:00'）；留空则查当前实时快照",
+    )
 
 
 class LookupEntityMemoryArgs(BaseModel):
@@ -240,6 +340,11 @@ class LookupEntityMemoryArgs(BaseModel):
     project_ids: list[str] = Field(min_length=1, max_length=20, description="限定查询的项目 ID 列表")
     include_hops: int = Field(default=2, ge=0, le=2, description="因果依赖图扩展跳数（0-2）")
     limit: int = Field(default=6, ge=1, le=10, description="最多返回的实体数（1-10）")
+    as_of: str | None = Field(
+        default=None,
+        max_length=64,
+        description="可选的历史查询时点（ISO 8601）；留空则查当前实时快照",
+    )
 
 
 class ReadSourceSectionArgs(BaseModel):
@@ -263,9 +368,13 @@ class ProposeDocRevisionArgs(BaseModel):
 
 class AskClarificationArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    message: str = Field(min_length=1, max_length=800, description="向用户提出的简明澄清问题（可列出 2-4 个最可能的候选项目名）")
+    message: str = Field(min_length=1, max_length=800, description="向用户提出的简明澄清问题（可列出 2-4 个最可能的候选项目名，或请用户确认具体历史日期）")
     candidate_project_ids: list[str] = Field(
         default_factory=list, max_length=10, description="最可能相关的候选项目 ID 列表（须来自授权目录）"
+    )
+    reason: Literal["scope_unresolved", "time_unresolved", "evidence_conflict"] = Field(
+        default="scope_unresolved",
+        description="澄清原因：scope_unresolved(缺少项目归属)、time_unresolved(历史时间表述含糊)、evidence_conflict(多个项目均命中冲突)",
     )
 
 
@@ -278,24 +387,74 @@ def _handle_list_projects(ctx: ToolContext, args: ListProjectsArgs) -> ToolResul
     with ctx.connect() as conn:
         roles = ctx.effective_roles(conn)
         if not roles:
-            return ToolResult(ok=True, data={"projects": []})
+            return ToolResult(ok=True, data={"projects": [], "total": 0})
         ph = ", ".join("?" for _ in roles)
         rows = conn.execute(
             f"SELECT id, name FROM projects WHERE id IN ({ph}) ORDER BY name ASC, id ASC",
             tuple(roles.keys()),
         ).fetchall()
+        aliases_map: dict[str, set[str]] = {}
+        for arow in conn.execute(
+            """
+            SELECT DISTINCT cp.project_id, cp.aliases FROM container_projects AS cp
+            JOIN containers AS c ON c.id = cp.container_id
+            WHERE c.actor_id = ? OR EXISTS (
+                SELECT 1 FROM container_readers AS r WHERE r.container_id = c.id AND r.user_id = ?
+            )
+            """,
+            (ctx.actor["id"], ctx.actor["id"]),
+        ).fetchall():
+            pid = arow["project_id"]
+            if pid in roles:
+                try:
+                    aliases_map.setdefault(pid, set()).update(json.loads(arow["aliases"] or "[]"))
+                except ValueError:
+                    pass
     keyword = (args.keyword or "").strip().casefold()
     projects = []
     for row in rows:
-        item = {"id": row["id"], "name": row["name"], "role": roles[row["id"]]}
-        if keyword and keyword not in row["name"].casefold() and keyword not in row["id"].casefold():
+        aliases = sorted(aliases_map.get(row["id"], ()))
+        item: dict[str, Any] = {"id": row["id"], "name": row["name"], "role": roles[row["id"]]}
+        if aliases:
+            item["aliases"] = aliases
+        if keyword and not (
+            keyword in row["name"].casefold()
+            or keyword in row["id"].casefold()
+            or any(keyword in alias.casefold() for alias in aliases)
+        ):
             continue
         projects.append(item)
     return ToolResult(ok=True, data={"projects": projects, "total": len(projects)})
 
 
+def _format_governance_for_agent(gov: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
+    out = dict(gov)
+    for key in ("replacement_chunk_ids", "upstream_chunk_ids"):
+        if key in out and isinstance(out[key], list):
+            refs = [ctx.ref_for(cid) for cid in out[key] if ctx.ref_for(cid)]
+            out.pop(key, None)
+            if refs:
+                out[key.replace("_chunk_ids", "_refs")] = refs
+    for clause_key, id_key in (("superseded_clauses", "replacement_chunk_ids"), ("stale_clauses", "upstream_chunk_ids")):
+        if clause_key in out and isinstance(out[clause_key], list):
+            formatted_clauses = []
+            for clause in out[clause_key]:
+                if not isinstance(clause, dict):
+                    continue
+                item = {k: v for k, v in clause.items() if k != id_key}
+                refs = [ctx.ref_for(cid) for cid in clause.get(id_key, ()) if ctx.ref_for(cid)]
+                if refs:
+                    item[id_key.replace("_chunk_ids", "_refs")] = refs
+                formatted_clauses.append(item)
+            out[clause_key] = formatted_clauses
+    return out
+
+
 def _handle_search_knowledge(ctx: ToolContext, args: SearchKnowledgeArgs) -> ToolResult:
     ctx.raise_if_cancelled()
+    snapshot, err_msg = _resolve_tool_snapshot(ctx, args.as_of)
+    if snapshot is None:
+        return ToolResult(ok=False, error_code="invalid_arguments", error_message=err_msg, retryable=True)
     requested = list(dict.fromkeys(args.project_ids))
     with ctx.connect() as conn:
         roles = ctx.effective_roles(conn)
@@ -313,15 +472,18 @@ def _handle_search_knowledge(ctx: ToolContext, args: SearchKnowledgeArgs) -> Too
         requested,
         args.query,
         limit=args.limit,
-        snapshot=ctx.snapshot,
+        snapshot=snapshot,
         channel=args.channel,
         role_ceiling=ctx.role_ceiling,
     )
     ctx.raise_if_cancelled()
+    evidence = _mark_superseded_proposals(evidence)
     new_ids = ctx.register_evidence(evidence)
-    ctx.record_retrieval_trace(trace)
+    ctx.record_retrieval_trace({"query": args.query, "channel": args.channel, **trace})
     if trace.get("memory_sources"):
         ctx.register_memory_sources(trace["memory_sources"])
+    if trace.get("governance_refs"):
+        ctx.register_governance_refs(trace["governance_refs"])
 
     # Attach character span info when available so Agent can follow up with read_source_section.
     spans: dict[str, tuple[int | None, int | None]] = {}
@@ -335,6 +497,10 @@ def _handle_search_knowledge(ctx: ToolContext, args: SearchKnowledgeArgs) -> Too
             ).fetchall():
                 spans[row["id"]] = (row["char_start"], row["char_end"])
 
+    rule_status = (
+        "scheduled_for_requested_time" if snapshot[1] > ctx.now else "effective_at_requested_time"
+    )
+    has_team_reviews = False
     cards = []
     for item in evidence:
         char_start, char_end = spans.get(item["id"], (None, None))
@@ -343,33 +509,89 @@ def _handle_search_knowledge(ctx: ToolContext, args: SearchKnowledgeArgs) -> Too
             "chunk_id": item["id"],
             "source_id": item["source_id"],
             "project_id": item["project_id"],
+            "name": item.get("name") or "",
             "locator": item.get("locator") or "",
             "text": (item.get("text") or "")[:900],
         }
+        if item.get("origin_kind"):
+            card["source_kind"] = item["origin_kind"]
         if char_start is not None and char_end is not None:
             card["char_start"] = char_start
             card["char_end"] = char_end
-        if item.get("governance"):
-            card["governance"] = item["governance"]
+        occurred_ts = (
+            item.get("record_occurred_at")
+            or item.get("source_recorded_at")
+            or (item.get("change_evidence") or {}).get("occurred_at")
+        )
+        if occurred_ts is not None:
+            card["occurred_at_cst"] = _cst_time(occurred_ts)
+        if item.get("knowledge_version_id"):
+            card["rule_effective_status"] = rule_status
+            if pub := item.get("rule_publication"):
+                pub_card: dict[str, Any] = {
+                    "rule_key": pub["rule_key"],
+                    "published_at_cst": _cst_time(pub["published_at"]),
+                    "effective_at_cst": _cst_time(pub["effective_at"]),
+                }
+                if pub.get("authority") == "member_vote":
+                    pub_card["authority"] = "member_vote"
+                    pub_card["review_id"] = pub["review_id"]
+                    has_team_reviews = True
+                card["rule_publication"] = pub_card
+        if item.get("team_reviews"):
+            has_team_reviews = True
+            card["team_reviews"] = [
+                {
+                    "id": rev["id"],
+                    "status": rev["status"],
+                    "statement": (rev.get("statement") or "")[:200],
+                }
+                for rev in item["team_reviews"][:4]
+            ]
         if item.get("source_review_state"):
             card["source_review_state"] = item["source_review_state"]
+        if ce := item.get("change_evidence"):
+            ce_card: dict[str, Any] = {
+                "kind": ce["kind"],
+                "owner_verified": bool(ce.get("owner_verified")),
+            }
+            if ce.get("occurred_at") is not None:
+                ce_card["occurred_at_cst"] = _cst_time(ce["occurred_at"])
+            if item.get("matter_state"):
+                ce_card["matter_state"] = item["matter_state"]
+            card["change_evidence"] = ce_card
+        if item.get("event_state"):
+            card["event_state"] = item["event_state"]
+            if item.get("resolved_by_chunk_id"):
+                res_ref = ctx.ref_for(item["resolved_by_chunk_id"])
+                if res_ref:
+                    card["resolved_by_ref"] = res_ref
+        if isinstance(item.get("governance"), dict):
+            card["governance"] = _format_governance_for_agent(item["governance"], ctx)
         cards.append(card)
+    payload: dict[str, Any] = {
+        "project_ids": requested,
+        "channel": args.channel,
+        "knowledge_at_cst": _cst_time(snapshot[1]),
+        "count": len(cards),
+        "evidence": cards,
+    }
+    if has_team_reviews:
+        payload["team_review_policy"] = {"method": "member_net_votes", "required_net_votes": 2}
     return ToolResult(
         ok=True,
-        data={
-            "project_ids": requested,
-            "channel": args.channel,
-            "count": len(cards),
-            "evidence": cards,
-        },
+        data=payload,
         new_evidence_ids=tuple(new_ids),
     )
 
 
 def _handle_lookup_entity_memory(ctx: ToolContext, args: LookupEntityMemoryArgs) -> ToolResult:
     ctx.raise_if_cancelled()
+    snapshot, err_msg = _resolve_tool_snapshot(ctx, args.as_of)
+    if snapshot is None:
+        return ToolResult(ok=False, error_code="invalid_arguments", error_message=err_msg, retryable=True)
     requested = list(dict.fromkeys(args.project_ids))
-    snap_revision, snap_at = ctx.snapshot
+    snap_revision, snap_at = snapshot
     service = OperatingMemoryService(ctx.store)
     catalog = CanonicalCatalog(ctx.store, service)
     embedder = getattr(ctx.retriever, "embedder", None)
@@ -801,6 +1023,7 @@ def _handle_ask_clarification(ctx: ToolContext, args: AskClarificationArgs) -> T
         ok=True,
         data={
             "clarify": True,
+            "reason": args.reason,
             "message": args.message.strip(),
             "candidate_project_ids": valid_candidates,
         },
@@ -828,7 +1051,7 @@ def build_default_tool_registry() -> ToolRegistry:
         concurrency_safe=True,
         read_only=True,
         timeout_s=15.0,
-        max_output_chars=4200,
+        max_output_chars=5600,
     ))
     registry.register(ToolSpec(
         name="lookup_entity_memory",

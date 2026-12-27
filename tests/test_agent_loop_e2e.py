@@ -50,7 +50,7 @@ class _ScriptedToolModel:
         if cancel_token is not None:
             cancel_token.raise_if_cancelled()
         call_index = len(self.calls)
-        self.calls.append({"task": task, "messages": list(messages), "tools": tools})
+        self.calls.append({"task": task, "messages": list(messages), "tools": tools, "tool_choice": tool_choice})
         return self._script_fn(call_index, task, messages, tools, cancel_token)
 
 
@@ -474,7 +474,7 @@ class AgentLoopE2ETests(unittest.TestCase):
         ss = json.loads(raw_ss)
         self.assertIsNone(ss.get("active_scope"))
 
-    def test_multiturn_pairs_user_and_assistant_history_without_orphan_user_turns(self):
+    def test_multiturn_keeps_history_in_system_prompt_without_toolless_assistant_turns(self):
         # T1 answered normally.
         def script_t1(idx, task, messages, tools, cancel_token):
             if idx == 0:
@@ -491,7 +491,8 @@ class AgentLoopE2ETests(unittest.TestCase):
             r1 = self.chat.ask(self.member, self.team_id, "sess-pair", "618大促总预算是多少？", "req-pair-1")
         self.assertEqual(r1["status"], "answered")
 
-        # T2 inspects message roles sent to model: MUST alternate system -> user -> assistant -> user.
+        # T2 inspects message roles: MUST strictly be [system, user] (no tool-less assistant turns)
+        # while same-revision history topic appears inside the read-only system prompt section.
         captured_messages = []
         t2_step = {"n": 0}
 
@@ -513,8 +514,177 @@ class AgentLoopE2ETests(unittest.TestCase):
             r2 = self.chat.ask(self.member, self.team_id, "sess-pair", "那广告投放是多少？", "req-pair-2")
         self.assertEqual(r2["status"], "answered")
         roles = [m["role"] for m in captured_messages]
-        self.assertEqual(roles, ["system", "user", "assistant", "user"])
-        self.assertIn("10000元", captured_messages[2]["content"])
+        self.assertEqual(roles, ["system", "user"])
+        self.assertIn("618大促总预算是多少？", captured_messages[0]["content"])
+        self.assertIn("10000元", captured_messages[0]["content"])
+
+    def test_revision_bump_prunes_stale_answer_a_and_surfaces_live_review_metadata(self):
+        from harness.schedule.reviews import ReviewService
+
+        # T1 answers old value 10000元 at revision R1.
+        def script_t1(idx, task, messages, tools, cancel_token):
+            if idx == 0:
+                return ToolTurnResult(
+                    content="",
+                    tool_calls=(ToolCallItem("rev1", "search_knowledge", json.dumps({"query": "总预算", "project_ids": [self.proj_id]})),),
+                    finish_reason="tool_calls",
+                    usage={"total_tokens": 30},
+                )
+            return ToolTurnResult("总预算为10000元 [E1]。", (), "stop", {"total_tokens": 20})
+
+        self.model._script_fn = script_t1
+        with patch.dict(os.environ, {"HARNESS_AGENT_LOOP": "1"}):
+            r1 = self.chat.ask(self.member, self.team_id, "sess-fresh", "618大促总预算是多少？", "req-fr-1")
+        self.assertEqual(r1["status"], "answered")
+
+        # Background real-time state transition: chat/source arrives & review approves new budget 25000元 (bumps revision!).
+        src_update = self.store.queue_import(
+            self.owner, self.proj_id, "群聊更新.md", "经会议拍板，2025年618总预算调整为25000元。", [], "project", "req-upd-b"
+        )
+        while self.store.process_next():
+            pass
+        while self.qa.retriever.index_next():
+            pass
+        reviews = ReviewService(self.store)
+        rev_detail = reviews.create(
+            self.owner,
+            self.team_id,
+            src_update["id"],
+            {
+                "subject": "618总预算",
+                "statement": "2025年618总预算正式调整为25000元。",
+                "quote": "2025年618总预算调整为25000元。",
+            },
+        )
+        while self.store.process_next():
+            pass
+        while self.qa.retriever.index_next():
+            pass
+        # Vote +2 net votes -> approved & published as official rule_publication!
+        reviews.vote(self.owner, rev_detail["id"], vote="agree", content_hash=rev_detail["content_digest"], request_id="v1")
+        reviews.vote(self.member, rev_detail["id"], vote="agree", content_hash=rev_detail["content_digest"], request_id="v2")
+
+        # T2 asks again: prompt MUST NOT contain stale answer "10000元", and search_knowledge MUST expose
+        # live rule_publication & team_reviews metadata!
+        captured_sys = []
+        captured_obs = []
+        t2_step = {"n": 0}
+
+        def script_t2(idx, task, messages, tools, cancel_token):
+            step = t2_step["n"]
+            t2_step["n"] += 1
+            if step == 0:
+                captured_sys.append(messages[0]["content"])
+                return ToolTurnResult(
+                    content="",
+                    tool_calls=(ToolCallItem("rev2", "search_knowledge", json.dumps({"query": "618总预算", "project_ids": [self.proj_id]})),),
+                    finish_reason="tool_calls",
+                    usage={"total_tokens": 30},
+                )
+            captured_obs.append(json.loads(messages[-1]["content"]))
+            return ToolTurnResult("最新已生效口径显示，2025年618总预算已调整为25000元 [E1]。", (), "stop", {"total_tokens": 25})
+
+        self.model._script_fn = script_t2
+        with patch.dict(os.environ, {"HARNESS_AGENT_LOOP": "1"}):
+            r2 = self.chat.ask(self.member, self.team_id, "sess-fresh", "现在618大促总预算是多少？", "req-fr-2")
+        self.assertEqual(r2["status"], "answered")
+        self.assertIn("25000元", r2["answer"])
+        # Old value "10000元" MUST be completely pruned from T2's system prompt after revision bump!
+        self.assertNotIn("10000元", captured_sys[0])
+        self.assertIn("旧答复已作废", captured_sys[0])
+        # search_knowledge tool output MUST include live publication and review metadata!
+        obs = captured_obs[0]
+        self.assertIn("team_review_policy", obs)
+        has_pub = any(ev.get("rule_publication", {}).get("authority") == "member_vote" for ev in obs["evidence"])
+        has_rev = any(ev.get("team_reviews") and ev["team_reviews"][0]["status"] == "approved" for ev in obs["evidence"])
+        self.assertTrue(has_pub, f"expected rule_publication in {obs['evidence']}")
+        self.assertTrue(has_rev, f"expected approved team_reviews in {obs['evidence']}")
+
+    def test_ungrounded_fact_guard_intercepts_zero_tool_fabrication_and_forces_tool_call(self):
+        step_n = {"n": 0}
+
+        def script(idx, task, messages, tools, cancel_token):
+            s = step_n["n"]
+            step_n["n"] += 1
+            if s == 0:
+                # Model tries to skip tools and fabricate a fake number directly!
+                return ToolTurnResult(
+                    content="618大促总预算是99999元，包含广告50000元。",
+                    tool_calls=(),
+                    finish_reason="stop",
+                    usage={"total_tokens": 25},
+                )
+            if s == 1:
+                # After grounding_guard intercepts, model is forced with tool_choice='required'.
+                return ToolTurnResult(
+                    content="",
+                    tool_calls=(ToolCallItem("g1", "search_knowledge", json.dumps({"query": "618 总预算", "project_ids": [self.proj_id]})),),
+                    finish_reason="tool_calls",
+                    usage={"total_tokens": 30},
+                )
+            return ToolTurnResult("2025年618活动方案总预算为10000元 [E1]。", (), "stop", {"total_tokens": 25})
+
+        self.model._script_fn = script
+        self.model.calls.clear()
+        with patch.dict(os.environ, {"HARNESS_AGENT_LOOP": "1"}):
+            reply = self.chat.ask(self.member, self.team_id, "sess-guard", "618大促总预算是多少？", "req-guard-1")
+        self.assertEqual(reply["status"], "answered")
+        self.assertIn("10000元", reply["answer"])
+        self.assertNotIn("99999", reply["answer"])
+        self.assertEqual(self.model.calls[1]["tool_choice"], "required")
+        rec = self.qa.run(self.member, reply["run_id"])
+        self.assertTrue(any(st.get("stage") == "grounding_guard" for st in rec.get("processing_steps") or ()))
+
+    def test_clarify_fast_path_locks_project_and_as_of_time_and_loads_aliases(self):
+        # T1 calls ask_clarification with candidate proj_id.
+        def script_t1(idx, task, messages, tools, cancel_token):
+            return ToolTurnResult(
+                content="",
+                tool_calls=(ToolCallItem(
+                    "fp1",
+                    "ask_clarification",
+                    json.dumps({"message": "请问您想查哪个项目的预算？", "candidate_project_ids": [self.proj_id]}),
+                ),),
+                finish_reason="tool_calls",
+                usage={"total_tokens": 25},
+            )
+
+        self.model._script_fn = script_t1
+        with patch.dict(os.environ, {"HARNESS_AGENT_LOOP": "1"}):
+            r1 = self.chat.ask(self.member, self.team_id, "sess-fp", "咱们这边总预算批了多少？", "req-fp-1")
+        self.assertEqual(r1["status"], "clarify")
+
+        # T2 user replies with exact project name -> deterministic fast-path merges question & locks project!
+        seen_t2 = []
+        t2_step = {"n": 0}
+
+        def script_t2(idx, task, messages, tools, cancel_token):
+            s = t2_step["n"]
+            t2_step["n"] += 1
+            if s == 0:
+                seen_t2.extend(messages)
+                return ToolTurnResult(
+                    content="",
+                    tool_calls=(ToolCallItem(
+                        "fp2",
+                        "search_knowledge",
+                        json.dumps({"query": "总预算", "project_ids": [self.proj_id], "as_of": "2026-12-27"}),
+                    ),),
+                    finish_reason="tool_calls",
+                    usage={"total_tokens": 30},
+                )
+            return ToolTurnResult("618大促上线总预算为10000元 [E1]。", (), "stop", {"total_tokens": 20})
+
+        self.model._script_fn = script_t2
+        with patch.dict(os.environ, {"HARNESS_AGENT_LOOP": "1"}):
+            r2 = self.chat.ask(self.member, self.team_id, "sess-fp", "618大促上线", "req-fp-2")
+        self.assertEqual(r2["status"], "answered")
+        self.assertIn("关于618大促上线，咱们这边总预算批了多少？", seen_t2[1]["content"])
+        self.assertIn("【本轮已确定锁定的目标项目】618大促上线", seen_t2[0]["content"])
+        rec2 = self.qa.run(self.member, r2["run_id"])
+        self.assertEqual(rec2["continued_from_run_id"], r1["run_id"])
+        self.assertTrue(rec2["requested_time"])
+        self.assertTrue(rec2["knowledge_at"].startswith("2026-12-26T16:00:00"))
 
     def test_ask_clarification_tool_sets_pending_and_resumes_or_cancels_cleanly(self):
         # T1 calls ask_clarification control tool -> deterministic clarify + pending state.

@@ -10,8 +10,8 @@ import re
 from typing import Any, Callable, Literal
 
 from harness.backend.knowledge import iso_time
-from harness.backend.store import SHARED_PROJECT
-from harness.qa.providers import ChatModel, ToolCallItem, ToolTurnResult
+from harness.backend.store import SHARED_PROJECT, StoreError
+from harness.qa.providers import ChatModel, ModelRequestError, ToolCallItem, ToolTurnResult
 from .cancellation import TurnCancelledError
 from .executor import ToolExecutionRecord, ToolExecutor, canonical_args_signature
 from .tools import ToolContext, ToolRegistry, build_default_tool_registry
@@ -20,11 +20,34 @@ from .tools import ToolContext, ToolRegistry, build_default_tool_registry
 _CITATION_BRACKET = re.compile(r"\[([^\[\]\n]{1,120})\]")
 _REF_TOKEN = re.compile(r"\bE(\d+)\b|([A-Za-z0-9._:-]+:\d+)")
 _CLARIFY_HINT = re.compile(
-    r"(?:请确认|请问您.*哪|哪一个项目|哪几个项目|请指定具体项目|请说明.*项目|先跟您确认|你指的是.*哪|方便的话请告诉我.*哪|您看是指以下哪)"
+    r"(?:请确认|请问您.*哪|哪一个项目|哪几个项目|请指定具体项目|请说明.*项目|先跟您确认|你指的是.*哪|方便的话请告诉我.*哪|您看是指以下哪|请确认.*时间|请提供具体日期)"
 )
 _INSUFFICIENT_HINT = re.compile(
     r"(?:证据不足|未找到(?:相关|对应|任何|关于)|没有找到(?:相关|对应|任何|关于)|暂无.*记录|无法确认|无法给出结论|未查到|不包含.*信息)"
 )
+_PENDING_CONFIRM_HINT = re.compile(
+    r"(?:待确认|尚待确认|未决.*(?:变更|冲突)|等待.*(?:审核|确认))"
+)
+_PURE_CHITCHAT_OR_CANCEL = re.compile(
+    r"^(?:(?:好的?|嗯+?|行|明白|收到|了解|知道了|多谢|谢谢|感谢|辛苦了?|没问题|可以|ok|okay|thanks?|thank you|got it|你好|您好|嗨|哈喽|hello|hi|hey|早上好|下午好|晚上好|算了|先不查了|不查了|不用了|不用查了|取消|没事了?|再见|拜拜|先这样)[\s，,。\.！!~～、]*)+$",
+    re.IGNORECASE,
+)
+_FACTUAL_CLAIM_MARKER = re.compile(r"(?:\d+(?:\.\d+)?\s*(?:%|％|元|万|分|天|篇|人|家|次|小时|工作日)|\|[^|\n]+\|)")
+
+
+def _is_pure_chitchat_or_cancel(question: str) -> bool:
+    text = (question or "").strip()
+    if not text or len(text) > 28 or "?" in text or "？" in text:
+        return False
+    return _PURE_CHITCHAT_OR_CANCEL.fullmatch(text) is not None
+
+
+def _is_pure_clarification_prose(text: str) -> bool:
+    cleaned = (text or "").strip()
+    if not cleaned or not _CLARIFY_HINT.search(cleaned):
+        return False
+    # Reject answers that mix fabricated numeric claims/tables into a supposed clarification.
+    return _FACTUAL_CLAIM_MARKER.search(cleaned) is None
 
 
 def agent_loop_enabled() -> bool:
@@ -47,7 +70,7 @@ class AgentLoopConfig:
 
 @dataclass(frozen=True)
 class AgentLoopResult:
-    status: Literal["answered", "clarify", "insufficient_evidence", "conversational"]
+    status: Literal["answered", "clarify", "insufficient_evidence", "conversational", "pending_confirmation"]
     answer: str
     citation_ids: list[str]
     answer_parts: list[dict[str, Any]]
@@ -62,6 +85,8 @@ class AgentLoopResult:
     memory_sources: list[str]
     processing_steps: list[dict[str, Any]] = field(default_factory=list)
     clarify_candidates: list[str] = field(default_factory=list)
+    clarify_reason: str = "scope_unresolved"
+    governance_refs: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
 def _merge_usage(target: dict[str, int], usage: dict | None) -> None:
@@ -170,23 +195,30 @@ def _build_system_prompt(
     catalog: list[dict],
     server_time_cst: str,
     knowledge_at_cst: str | None,
-    rolling_summary: dict | None,
+    recent_turns: list[dict] | None = None,
+    rolling_summary: dict | None = None,
     active_projects: list[dict] | None = None,
+    named_projects: list[dict] | None = None,
+    confirmed_projects: list[dict] | None = None,
     pending_question: str | None = None,
     scope_reset_reason: str | None = None,
+    evidence_mode: Literal["governed", "records"] = "records",
     extra_instructions: str | None = None,
 ) -> str:
-    catalog_lines = [
-        f"- {item['name']} (id={item['id']}, role={item.get('role', 'member')})"
-        for item in catalog[:40]
-    ]
+    catalog_by_id = {item["id"]: item for item in catalog}
+    catalog_lines = []
+    for item in catalog[:40]:
+        aliases = item.get("aliases") or ()
+        alias_part = f", 别称: {'/'.join(aliases[:6])}" if aliases else ""
+        catalog_lines.append(f"- {item['name']} (id={item['id']}{alias_part}, role={item.get('role', 'member')})")
     catalog_block = "\n".join(catalog_lines) if catalog_lines else "（暂无已授权项目，可先调用 list_authorized_projects 确认）"
     if len(catalog) > 40:
         catalog_block += f"\n（共 {len(catalog)} 个项目，以上为前 40 个，可用 list_authorized_projects 按关键词检索）"
 
     lines = [
-        "你是 SuperEmployee 企业知识问答与治理数字员工，运行在受严格权限与引用约束的 Agent Harness 中。",
+        "你是 SuperEmployee 企业知识问答与治理数字员工，运行在受严格权限、实时版本与引用约束的 Agent Harness 中。",
         f"当前时间（CST）：{server_time_cst}",
+        f"当前证据模式：{evidence_mode}",
     ]
     if knowledge_at_cst:
         lines.append(f"用户指定查询历史时点（CST）：{knowledge_at_cst}")
@@ -200,28 +232,76 @@ def _build_system_prompt(
         lines.extend(["", f"【当前会话活跃项目范围】{active_desc}"])
     else:
         lines.extend(["", "【当前会话活跃项目范围】尚未锁定具体项目"])
+    if confirmed_projects:
+        conf_desc = "、".join(f"{p['name']} (id={p['id']})" for p in confirmed_projects)
+        lines.append(f"【本轮已确定锁定的目标项目】{conf_desc}（请严格仅在这些项目范围内检索作答）")
+    elif named_projects:
+        named_desc = "、".join(f"{p['name']} (id={p['id']})" for p in named_projects)
+        lines.append(f"【本轮问句显式点名项目】{named_desc}")
     if pending_question:
         lines.append(f"【待澄清原始问题】上一轮正在等待用户明确项目以回答：{pending_question}")
     if scope_reset_reason:
         lines.append(f"【权限状态提示】此前会话关联项目的访问权限已变更或撤销（{scope_reset_reason}），严禁沿用或复述任何无权项目的历史内容。")
 
+    # Inject read-only history inside the system prompt (never as tool-less assistant turns in messages)
+    # so the model resolves coreferences without mimicking tool-free direct answering or repeating stale answers.
+    if recent_turns:
+        hist_lines = []
+        for idx, turn in enumerate(recent_turns[-4:], 1):
+            q_text = (turn.get("question") or "").strip()
+            if not q_text:
+                continue
+            pnames = [
+                catalog_by_id[pid]["name"] if pid in catalog_by_id else pid
+                for pid in (turn.get("project_ids") or ())
+            ]
+            proj_tag = f" [项目: {'、'.join(pnames)}]" if pnames else ""
+            if turn.get("stale_by_revision"):
+                hist_lines.append(f"{idx}. 问：{q_text}{proj_tag} → （知识库此后已发生实时更新，旧答复已作废，严禁沿用旧结论，须重新调用工具查最新口径）")
+            else:
+                turn_status = turn.get("status")
+                ans_brief = (turn.get("answer") or "").strip()
+                if turn_status == "insufficient_evidence":
+                    hist_lines.append(f"{idx}. 问：{q_text}{proj_tag} → （此前未能查到足够依据）")
+                elif ans_brief:
+                    hist_lines.append(f"{idx}. 问：{q_text}{proj_tag} → 已答主题摘要：{ans_brief[:160]}")
+                else:
+                    hist_lines.append(f"{idx}. 问：{q_text}{proj_tag} → （已回复）")
+        if hist_lines:
+            lines.extend([
+                "",
+                "【本会话已答历史（仅用于理解代词指代，均已回答完毕；绝不重复回答，也绝不可直接当作本轮事实证据）】",
+                *hist_lines,
+            ])
+
+    if rolling_summary and rolling_summary.get("text"):
+        lines.extend(["", "【本会话早期摘要（仅作主题衔接，非事实证据，须以实时检索结果为准）】", rolling_summary["text"]])
+
     lines.extend([
         "",
         "【执行规则】",
-        "1. 只回答用户的**最新一条提问**，绝不重复回答之前已经回答过的历史问题。",
+        "1. 只回答用户的**最新一条提问**，绝不重复回答历史已答问题。",
         "2. 纯寒暄、致谢、确认收到或放弃提问（如“好的谢谢”“我知道了”“算了先不查了”）：**严禁调用任何工具**，直接一句简短礼貌回复即可。",
-        "3. 项目范围定位（极其重要）：",
-        "   - 若问句包含明确业务对象、专项简称或领域词（例如“法务合同合规专项”→商业合同审批、印章与风控合规专项，“供应商/采购寻源投标”→供应商准入与年度考核专项，“618专项”→年中618促销与用户运营专项），**直接锁定最匹配的单个 project_id 检索，不要多余反问**；",
+        "3. 实时取证铁律（极其重要）：**凡是涉及任何具体数字、条款、指标、评分、流程、状态或规则的实质提问，本轮必须至少调用一次检索/查询工具获取实时证据（含 `[E1]` 编号）**，严禁跳过工具调用凭记忆、常识或历史摘要直接作答。",
+        "4. 项目范围定位：",
+        "   - 若【本轮已确定锁定的目标项目】已给出，严格仅检索这些 project_id；",
+        "   - 若【本轮问句显式点名项目】已给出，或问句包含明确业务对象、专项简称或别称（请对照目录中的正式名与别称），**直接锁定最匹配的项目检索，不要多余反问**；",
         "   - 若有【待澄清原始问题】且本轮用户给出了项目名（单选或多选对比），直接将项目名与原始问题合并检索并作答；",
         "   - 若有【当前会话活跃项目范围】且用户使用代词追问（如“那这个方案里”“同一套标准里”），默认沿用当前活跃项目检索；",
-        "   - **只检索本轮新问题真正涉及的项目**：若本轮问题明确要求同时对比/汇总多个项目，才并行检索这些项目；若本轮切换或新增项目后，具体提问只针对新项目（即使口头提到“范围再加上某项目”或“前一个先放一边”），**仅检索新项目，严禁重复检索上一轮已回答过的旧项目**；",
+        "   - **只检索本轮新问题真正涉及的项目**：仅当本轮明确要求同时对比/汇总多个项目时，才并行检索多个项目；若本轮切换或新增项目后，具体提问只针对新项目（即使口头提到“范围再加上某项目”或“前一个先放一边”），**仅检索新项目，严禁重复检索上一轮旧项目**；",
         "   - 仅当问句是无明确项目归属的泛指（如“咱们这边广告投放预算总共批了多少？”）、且当前会话**尚未锁定活跃项目**、授权目录中多个项目同样可能命中时，**禁止挨个项目盲搜**，必须调用 `ask_clarification` 工具列出 2-4 个候选项目向用户确认。",
-        "4. 查证企业知识时，可在一轮内并行调用只读工具（例如跨项目对比并行查 search_knowledge，涉及规则变更/覆盖/依赖时并行查 lookup_entity_memory）；若切片截断表格或条款，调用 read_source_section 按偏移补读完整内容。",
-        "5. 严守双时态治理标记：governance.status 为 'superseded' 或 'expired_ttl' 的片段属于历史失效口径，绝不可当作当前生效规则引用；若存在 'stale_recheck'，须明确指出受上游变更影响需复核。",
-        "6. 事实与引用规范（极其重要）：回答中**每一条事实断言句末都必须标注简短引用标记 `[E1]`、`[E2]`**（精确复制工具返回证据卡片中的 `ref` 字段）。严禁编造不存在的编号、数字或未证实的审批状态；若授权范围内确实找不到依据，直接明确说明“未找到相关规定/证据不足”及缺失内容。",
+        "5. 历史时点查询：若问句明确要求查某一具体历史日期/时点的生效口径（如“截至 2025年3月1日”），向 `search_knowledge` / `lookup_entity_memory` 传入 `as_of` 参数（ISO 8601）；若问句询问历史时点但时间表述含糊无法落到具体日期（如“以前某天/早先那次”），调用 `ask_clarification(reason='time_unresolved', ...)` 请用户确认日期。",
+        "6. 实时权威口径与审核状态铁律（极其重要）：",
+        "   - 优先采信已生效正式发布（含 `rule_publication` 且 `rule_effective_status='effective_at_requested_time'`）与已核验 Owner 决策（`change_evidence.kind='owner_decision'` 且 `owner_verified=true`）；若 `rule_effective_status='scheduled_for_requested_time'`，须说明该版本尚未到生效时间；",
+        "   - `governance.status` 为 `superseded` / `expired_ttl` 或 `event_state='superseded'` 的片段属于已失效旧口径，**严禁当作现行规则引用**；存在 `replacement_refs` / `resolved_by_ref` 时以最新替代证据为准；`stale_recheck` 须明确指出受上游变更影响需复核；",
+        "   - `team_reviews` 中 `status='pending'` 或 `source_review_state='unclassified_chat'` 的群聊/变更属于**尚未通过审核生效的内容**，不可冒充现行正式规则（若用户问最新动态可如实说明“当前正式口径为 X，另有待审提议 Y”）；`status='rejected'` 已被团队否决，**不可采信**。",
+        "7. 查证技巧：可在一轮内并行调用只读工具（跨项目对比并行查 `search_knowledge`，涉及规则覆盖/因果依赖时并行查 `lookup_entity_memory`）；若切片截断表格或条款，调用 `read_source_section` 按偏移补读完整内容。",
+        "8. 事实与引用规范：回答中**每一条事实断言句末都必须标注简短引用标记 `[E1]`、`[E2]`**（精确复制工具返回证据卡片中的 `ref` 字段）。严禁编造不存在的数字或条款；若授权范围内确实找不到依据，直接明确说明“未找到相关规定/证据不足”及缺失内容。",
     ])
-    if rolling_summary and rolling_summary.get("text"):
-        lines.extend(["", "【本会话早期摘要（仅供衔接上下文，事实仍须以实时检索证据为准）】", rolling_summary["text"]])
+    if evidence_mode == "governed":
+        lines.append(
+            "9. [governed 严格治理模式] 若检索到阻塞性的未决规则变更（`change_evidence.kind='suspected_rule_change'` 且无 `event_state='superseded'`）与现行口径冲突，须在首句明确指出“存在待确认的规则变更冲突（待确认）”并列出双方依据，绝不擅自替团队拍板。"
+        )
     if extra_instructions:
         lines.extend(["", extra_instructions.strip()])
     return "\n".join(lines)
@@ -253,8 +333,11 @@ class BoundedAgentLoop:
         recent_turns: list[dict] | None = None,
         rolling_summary: dict | None = None,
         active_projects: list[dict] | None = None,
+        named_projects: list[dict] | None = None,
+        confirmed_projects: list[dict] | None = None,
         pending_question: str | None = None,
         scope_reset_reason: str | None = None,
+        evidence_mode: Literal["governed", "records"] = "records",
         extra_instructions: str | None = None,
         allowed_tool_names: set[str] | None = None,
         on_event: Callable[[str, dict], None] | None = None,
@@ -266,26 +349,22 @@ class BoundedAgentLoop:
             catalog=catalog,
             server_time_cst=server_time_cst,
             knowledge_at_cst=knowledge_at_cst,
+            recent_turns=recent_turns,
             rolling_summary=rolling_summary,
             active_projects=active_projects,
+            named_projects=named_projects,
+            confirmed_projects=confirmed_projects,
             pending_question=pending_question,
             scope_reset_reason=scope_reset_reason,
+            evidence_mode=evidence_mode,
             extra_instructions=extra_instructions,
         )
-        messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
-        for turn in (recent_turns or [])[-4:]:
-            q_text = (turn.get("question") or "").strip()
-            a_text = (turn.get("answer") or "").strip()
-            if not q_text:
-                continue
-            messages.append({"role": "user", "content": q_text})
-            # Always pair every historical user turn with an assistant reply so the model
-            # never mistakes answered history turns for pending unanswered questions.
-            if not a_text:
-                turn_status = turn.get("status") or "answered"
-                a_text = "（上一轮未能找到足够依据，已向用户说明。）" if turn_status == "insufficient_evidence" else "（上一轮已回复。）"
-            messages.append({"role": "assistant", "content": a_text[:600]})
-        messages.append({"role": "user", "content": question})
+        # Keep messages strictly to [system, user(current_question)] so historical turns never
+        # create tool-less (user, assistant) few-shot demonstrations that induce tool skipping.
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": question},
+        ]
 
         openai_tools = self.registry.to_openai_tools(ctx, allowed_names=allowed_tool_names)
         signature_counts: Counter[str] = Counter()
@@ -300,6 +379,8 @@ class BoundedAgentLoop:
         steps_taken = 0
         reading_emitted = False
         explicit_clarify: dict[str, Any] | None = None
+        grounding_guard_fired = False
+        next_tool_choice = "auto"
 
         def emit_progress(step_data: dict[str, Any]) -> None:
             if on_event is not None:
@@ -312,15 +393,32 @@ class BoundedAgentLoop:
                 stop_reason = "token_budget"
                 break
 
-            result = self.model.complete_with_tools(
-                "agent_loop",
-                messages,
-                tools=openai_tools,
-                tool_choice="auto",
-                max_tokens=self.config.max_output_tokens,
-                cancel_token=ctx.cancel_token,
-                client=http_client,
-            )
+            requested_choice = next_tool_choice
+            next_tool_choice = "auto"
+            try:
+                result = self.model.complete_with_tools(
+                    "agent_loop",
+                    messages,
+                    tools=openai_tools,
+                    tool_choice=requested_choice,
+                    max_tokens=self.config.max_output_tokens,
+                    cancel_token=ctx.cancel_token,
+                    client=http_client,
+                )
+            except (ModelRequestError, StoreError):
+                if requested_choice == "required":
+                    # Graceful fallback if a specific OpenAI-compatible gateway rejects tool_choice="required".
+                    result = self.model.complete_with_tools(
+                        "agent_loop",
+                        messages,
+                        tools=openai_tools,
+                        tool_choice="auto",
+                        max_tokens=self.config.max_output_tokens,
+                        cancel_token=ctx.cancel_token,
+                        client=http_client,
+                    )
+                else:
+                    raise
             llm_calls += 1
             if partial_stats is not None:
                 partial_stats["calls"] = llm_calls
@@ -328,7 +426,41 @@ class BoundedAgentLoop:
             ctx.raise_if_cancelled()
 
             if not result.tool_calls:
-                final_text = result.content or ""
+                candidate_text = result.content or ""
+                # Deterministic Ungrounded-Fact Guard: never accept a 0-tool factual reply on a
+                # substantive enterprise question (prevents both stale reuse and fabrication).
+                if (
+                    not tool_trace
+                    and openai_tools
+                    and not _is_pure_chitchat_or_cancel(question)
+                    and not _is_pure_clarification_prose(candidate_text)
+                ):
+                    if not grounding_guard_fired and step < self.config.max_steps:
+                        grounding_guard_fired = True
+                        guard_event = {
+                            "stage": "grounding_guard",
+                            "status": "triggered",
+                            "step": step,
+                            "reason": "zero_tool_substantive_reply",
+                        }
+                        processing_steps.append(guard_event)
+                        emit_progress(guard_event)
+                        messages.append({
+                            "role": "user",
+                            "content": (
+                                "【系统硬性校验拦截】当前问题属于实质性企业知识查询，当前证据池为空，"
+                                "严禁不调用任何工具凭记忆、常识或历史摘要直接作答。"
+                                "请立即调用 search_knowledge 或 lookup_entity_memory 检索实时证据；"
+                                "若确实缺少项目或时间范围无法检索，请调用 ask_clarification。"
+                            ),
+                        })
+                        next_tool_choice = "required"
+                        continue
+                    # Even after the guard fired, never release ungrounded prose as a factual answer.
+                    final_text = "当前未能从授权知识库检索到可验证的实时证据，请明确项目范围后重试。"
+                    stop_reason = "grounding_guard_blocked"
+                    break
+                final_text = candidate_text
                 stop_reason = "length_limit" if result.finish_reason == "length" else "completed"
                 break
 
@@ -422,7 +554,7 @@ class BoundedAgentLoop:
             stop_reason = "max_steps"
 
         # Force Finalize when loop exited due to budget / spin protection without a final text reply.
-        if not final_text.strip() and stop_reason not in ("completed", "clarify"):
+        if not final_text.strip() and stop_reason not in ("completed", "clarify", "grounding_guard_blocked"):
             ctx.raise_if_cancelled()
             messages.append({
                 "role": "user",
@@ -451,6 +583,7 @@ class BoundedAgentLoop:
         lead_text = re.split(r"\n{2,}", answer, maxsplit=1)[0] if answer else ""
         if (
             explicit_clarify is None
+            and stop_reason != "grounding_guard_blocked"
             and not citation_ids
             and ctx.evidence_pool
             and not _CLARIFY_HINT.search(answer)
@@ -461,11 +594,12 @@ class BoundedAgentLoop:
                 citation_ids = fallback_cids
                 if answer_parts:
                     answer_parts[-1]["citation_ids"] = list(fallback_cids)
-        status = (
-            "clarify"
-            if explicit_clarify is not None
-            else self._classify_status(answer, citation_ids, tool_trace, ctx)
-        )
+        if explicit_clarify is not None:
+            status: Literal["answered", "clarify", "insufficient_evidence", "conversational", "pending_confirmation"] = "clarify"
+        elif stop_reason == "grounding_guard_blocked":
+            status = "insufficient_evidence"
+        else:
+            status = self._classify_status(answer, citation_ids, tool_trace, ctx)
         if status in ("clarify", "insufficient_evidence") and not ctx.evidence_pool:
             citation_ids = []
         elif status == "insufficient_evidence" and _INSUFFICIENT_HINT.search(lead_text):
@@ -493,6 +627,8 @@ class BoundedAgentLoop:
             memory_sources=sorted(ctx.memory_sources),
             processing_steps=processing_steps,
             clarify_candidates=list((explicit_clarify or {}).get("candidate_project_ids") or ()),
+            clarify_reason=str((explicit_clarify or {}).get("reason") or "scope_unresolved"),
+            governance_refs=dict(ctx.governance_refs),
         )
 
     @staticmethod
@@ -501,7 +637,7 @@ class BoundedAgentLoop:
         citation_ids: list[str],
         tool_trace: list[dict[str, Any]],
         ctx: ToolContext,
-    ) -> Literal["answered", "clarify", "insufficient_evidence", "conversational"]:
+    ) -> Literal["answered", "clarify", "insufficient_evidence", "conversational", "pending_confirmation"]:
         lead = re.split(r"\n{2,}", answer or "", maxsplit=1)[0]
         if not tool_trace and not ctx.evidence_pool:
             if _CLARIFY_HINT.search(answer):
@@ -511,6 +647,17 @@ class BoundedAgentLoop:
             return "clarify"
         if _INSUFFICIENT_HINT.search(lead):
             return "insufficient_evidence"
+        if (
+            ctx.evidence_mode == "governed"
+            and citation_ids
+            and _PENDING_CONFIRM_HINT.search(lead)
+            and any(
+                (ev.get("change_evidence") or {}).get("kind") == "suspected_rule_change"
+                and ev.get("event_state") != "superseded"
+                for ev in ctx.evidence_pool.values()
+            )
+        ):
+            return "pending_confirmation"
         if citation_ids:
             return "answered"
         if _INSUFFICIENT_HINT.search(answer):
