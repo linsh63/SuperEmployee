@@ -352,35 +352,26 @@ class Chat:
                 if callable(summarizer) and record["status"] == "answered" and record["citations"]:
                     token.raise_if_cancelled()
                     parts = record.get("answer_parts") or []
-                    lead_conclusion = (
-                        parts[0]["text"].strip()
-                        if len(parts) >= 2
+                    has_uncited_lead = (
+                        len(parts) >= 2
                         and parts[0].get("presentation_role") == "conclusion"
                         and not parts[0].get("citation_ids")
                         and "\n\n".join(part["text"] for part in parts) == record["answer"]
-                        else None
                     )
-                    remaining_parts = parts[1:] if lead_conclusion is not None else parts
-                    remaining_answer = "\n\n".join(part["text"] for part in remaining_parts) if lead_conclusion is not None else record["answer"]
-                    if (
-                        lead_conclusion
-                        and 0 < len(lead_conclusion) <= 72
-                        and "\n" not in lead_conclusion
-                        and "\r" not in lead_conclusion
-                        and _summary_numbers(lead_conclusion) <= _summary_numbers(remaining_answer)
-                    ):
-                        # Reuse the model's concise uncited lead conclusion as the bold top summary
-                        # and promote remaining cited points as the body so there is never a duplicate heading.
-                        summary = lead_conclusion
-                        elapsed = 0
-                        step = {"stage": "summarizing", "status": "completed"}
-                    else:
-                        if on_event:
-                            progress("progress", {"stage": "summarizing", "status": "running"})
-                        started = perf_counter()
-                        summary = self._summarize(summarizer, record)
-                        elapsed = round((perf_counter() - started) * 1000)
-                        step = {"stage": "summarizing", "status": "completed" if summary else "unavailable"}
+                    remaining_parts = parts[1:] if has_uncited_lead else parts
+                    remaining_answer = "\n\n".join(part["text"] for part in remaining_parts) if has_uncited_lead else record["answer"]
+                    lead_is_colon_intro = has_uncited_lead and parts[0]["text"].rstrip().endswith((":", "："))
+                    summary_source = (
+                        {**record, "answer": remaining_answer}
+                        if lead_is_colon_intro and remaining_answer
+                        else record
+                    )
+                    if on_event:
+                        progress("progress", {"stage": "summarizing", "status": "running"})
+                    started = perf_counter()
+                    summary = self._summarize(summarizer, summary_source)
+                    elapsed = round((perf_counter() - started) * 1000)
+                    step = {"stage": "summarizing", "status": "completed" if summary else "unavailable"}
                     with self.store.database.connect(write=True) as conn:
                         _check_team(conn, actor, team_id)
                         self._session(conn, actor, session_id, team_id)
@@ -389,7 +380,7 @@ class Chat:
                         record["summary_elapsed_ms"] = elapsed
                         if summary:
                             record["summary"] = summary
-                            if lead_conclusion is not None and remaining_parts:
+                            if has_uncited_lead and remaining_parts:
                                 record["answer_parts"] = remaining_parts
                                 record["answer"] = remaining_answer
                         conn.execute("UPDATE qa_runs SET record = ? WHERE id = ? AND actor_id = ?",

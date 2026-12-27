@@ -866,7 +866,7 @@ class AgentLoopE2ETests(unittest.TestCase):
         # Verify single-newline numbered output + decorative heading is normalized into atomic cited
         # `point` parts, `chat.py` promotes concise lead summary without duplication, `reading_sources`
         # resolves to document names, and `load_skill` stays hidden from user processing_steps.
-        self.model.summarize_answer = lambda q, a: "2025年618方案总预算为10000元，分四项科目分配。"
+        self.model.summarize_answer = lambda q, a: "本次方案总预算为10000元，分四项科目分配。"
 
         def script(idx, task, messages, tools, cancel_token):
             if idx == 0:
@@ -882,7 +882,7 @@ class AgentLoopE2ETests(unittest.TestCase):
             return ToolTurnResult(
                 content=(
                     "## 结论\n"
-                    "本次方案总预算为10000元。\n\n"
+                    "当前检索到的预算分配明细分别是：\n\n"
                     "### 详情\n"
                     "1. 奖品成本5000元，包含会员时长与实物周边 [E1]。\n"
                     "2. 广告投放3000元、设计制作1000元、应急备用1000元，合计10000元 [E1]。"
@@ -897,9 +897,10 @@ class AgentLoopE2ETests(unittest.TestCase):
             reply = self.chat.ask(self.member, self.team_id, "sess-layout", "618的预算怎么分配的？", "req-lay-1")
 
         self.assertEqual(reply["status"], "answered")
-        # Concise uncited lead sentence (whose numbers all appear in cited body) promoted into top bold summary
-        # and removed from body to prevent duplicate conclusions.
-        self.assertEqual(reply["summary"], "本次方案总预算为10000元。")
+        # Hollow colon intro must NEVER be promoted into summary; summarizer produces the real bold summary
+        # while the uncited colon intro is stripped from answer_parts.
+        self.assertEqual(reply["summary"], "本次方案总预算为10000元，分四项科目分配。")
+        self.assertNotIn("分别是：", reply["answer"])
         self.assertNotIn("## 结论", reply["answer"])
         self.assertNotIn("### 详情", reply["answer"])
         self.assertEqual(len(reply["answer_parts"]), 2)
