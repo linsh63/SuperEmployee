@@ -868,6 +868,8 @@ class OperatingMemoryService:
                     old_cond_key = old_edge["condition_key"] or normalize_key(old_edge["condition_text"])
                     same_val = normalize_key(old_edge["value_text"]) == normalize_key(value_text)
                     diff_cond = old_cond_key != condition_key
+                    if same_val and not diff_cond:
+                        continue
                     if old_cond_key and condition_key and diff_cond and not same_val:
                         continue
                     if old_edge["authority_status"] == "approved":
@@ -1128,6 +1130,7 @@ class OperatingMemoryService:
         ).fetchall()
 
         hop1_subjects: list[tuple[str, str]] = []
+        hop1_subjects_seen: set[str] = set()
         for dep in hop1_rows:
             if dep['subject_entity_id'] in visited_entities:
                 continue
@@ -1164,10 +1167,12 @@ class OperatingMemoryService:
                 """,
                 (_collapse_ws(summary)[:240], trigger_edge_id, dep["id"]),
             )
-            if dep["subject_entity_id"] not in visited_entities:
-                visited_entities.add(dep["subject_entity_id"])
+            if dep["subject_entity_id"] not in hop1_subjects_seen:
+                hop1_subjects_seen.add(dep["subject_entity_id"])
                 hop1_subjects.append((dep["subject_entity_id"], dep["subject_name"]))
 
+        visited_entities.update(hop1_subjects_seen)
+        hop2_seen_edges: set[str] = set()
         for hop1_entity_id, hop1_name in hop1_subjects:
             hop2_rows = connection.execute(
                 f"""
@@ -1184,11 +1189,12 @@ class OperatingMemoryService:
                 (team_id, project_id, visibility, hop1_entity_id, trigger_edge_id, *dep_rels, now),
             ).fetchall()
             for dep2 in hop2_rows:
-                if dep2["subject_entity_id"] in visited_entities:
+                if dep2["subject_entity_id"] in visited_entities or dep2["id"] in hop2_seen_edges:
                     continue
                 dep2_sources = self._edge_live_system(connection, dep2)
                 if not dep2_sources or any(s["source_id"] == trigger_source_id for s in dep2_sources):
                     continue
+                hop2_seen_edges.add(dep2["id"])
                 primary2 = dep2_sources[0]
                 summary2 = (
                     f"二级关联影响：「{subject_entity['name']}」变更→影响「{hop1_name}」→"
@@ -1219,7 +1225,6 @@ class OperatingMemoryService:
                     """,
                     (_collapse_ws(summary2)[:240], trigger_edge_id, dep2["id"]),
                 )
-                visited_entities.add(dep2["subject_entity_id"])
         return created
 
     def record_role_memories_in_transaction(
@@ -1288,7 +1293,8 @@ class OperatingMemoryService:
             domain_key = normalize_key(domain_raw)
             provenance = self._collect_provenance(connection, source, quote)
             corrected=connection.execute('''SELECT id FROM project_role_memories WHERE team_id=? AND project_id=?
-                AND visibility=? AND user_id=? AND facet=? AND domain_key=? AND origin='user_corrected'
+                AND visibility=? AND user_id=? AND facet=? AND domain_key=?
+                AND (origin='user_corrected' OR (status='retracted' AND corrected_by IS NOT NULL))
                 ORDER BY updated_at DESC,id DESC LIMIT 1''',
                 (team_id,project_id,target_visibility,target_user_id,facet,domain_key)).fetchone()
             if corrected is not None:

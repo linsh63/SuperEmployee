@@ -854,6 +854,9 @@ class ChatModel:
             result, _ = json.JSONDecoder().raw_decode(stripped, first)
         if not isinstance(result, dict):
             raise ValueError("expected a JSON object")
+        # Strip DeepSeek json_object protocol echo centrally when payload fields are present.
+        if result.get("type") == "json_object" and len(result) > 1:
+            result = {k: v for k, v in result.items() if k != "type"}
         return result
 
     @staticmethod

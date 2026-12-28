@@ -136,7 +136,9 @@ class SpaceLiveDocService(GovernanceViews):
                 (draft_id,doc['team_id'],doc['id'],doc['active_version'],doc['base_digest'],doc['title'],
                  parsed.proposed_content,digest,diff,parsed.summary,origin_mode,
                  canonical([e['id'] for e in context['edges']]),canonical(context['proofs']),canonical(context),actor['id'],now,now))
-            if origin_mode!='manual' and team_autonomy_level(c,doc['team_id'])=='full_access' and self._can_auto_apply(c,actor,current,context):
+            if origin_mode!='manual' and team_autonomy_level(c,doc['team_id'])=='full_access' and self._can_auto_apply(
+                c,actor,current,context,parsed=parsed,original=original
+            ):
                 c.execute("UPDATE space_revision_drafts SET origin_mode='auto_applied' WHERE id=?",(draft_id,))
                 self._apply(c,actor,draft_id,doc['active_version'],'auto:'+draft_id)
             result=self._public_draft(c.execute('SELECT * FROM space_revision_drafts WHERE id=?',(draft_id,)).fetchone())
@@ -150,11 +152,18 @@ class SpaceLiveDocService(GovernanceViews):
                 and team_role(c,team_id,actor['id']) in ('owner','admin')
                 and team_autonomy_level(c,team_id)!='manual')
 
-    def _can_auto_apply(self,c,actor,doc,context):
+    def _can_auto_apply(self,c,actor,doc,context,*,parsed=None,original=None):
         if len(doc['project_ids'])!=1 or doc['version']!=doc['active_version']:return False
         if doc['stale_recheck'] or doc['expired_ttl'] or not doc['superseded']:return False
         if any(u['edge_id'] not in {e['id'] for e in context['edges']} or
                not u.get('replacement') for u in doc['superseded']):return False
+        if parsed is not None:
+            required_edges={u['edge_id'] for u in doc['superseded']}
+            if not required_edges<=set(parsed.applied_edge_ids):return False
+            if original is not None:
+                orig_len=len(original.strip())
+                prop_len=len(parsed.proposed_content.strip())
+                if orig_len>=300 and prop_len<int(orig_len*0.4):return False
         # Superseded anchor edges are necessarily historical. Every replacement
         # carrying new content must be approved, live and free of impact chains.
         for change in doc['superseded']:
@@ -247,17 +256,20 @@ class SpaceLiveDocService(GovernanceViews):
             prior=c.execute('SELECT * FROM space_item_revisions WHERE item_id=? AND version=?',(doc['id'],target_version)).fetchone()
             if prior is None:raise StoreError(404,'space_revision_not_found')
             roles=self.store._project_roles(c,actor)
-            if not set(json.loads(prior['project_ids']))<=roles.keys():raise StoreError(404,'not_found')
+            prior_scopes=json.loads(prior['project_ids'])
+            if not set(prior_scopes)<=roles.keys():raise StoreError(404,'not_found')
             # Recalls are authoritative tombstones even for historical content.
             for src in c.execute('SELECT s.* FROM space_sources x JOIN sources s ON s.id=x.source_id WHERE x.item_id=? AND x.version=?',
                                  (doc['id'],target_version)):
                 if c.execute('SELECT 1 FROM feishu_recalled_sources WHERE source_id=?',(src['id'],)).fetchone():
                     raise StoreError(409,'governance_proof_stale')
             self.space._read_text(prior['digest'])
-            scopes=json.loads(item['project_ids'])
-            task=self.space._queue(c,actor,doc['id'],prior['title'],prior['file_name'],prior['digest'],scopes,request_id,
-                                   action='rollback',previous=scopes)
-            if not scopes:task=doc['id']
+            previous_scopes=json.loads(item['project_ids'])
+            active_prior=[project for project in prior_scopes if not c.execute(
+                'SELECT 1 FROM team_projects WHERE project_id=? AND archived_at IS NOT NULL',(project,)).fetchone()]
+            task=self.space._queue(c,actor,doc['id'],prior['title'],prior['file_name'],prior['digest'],prior_scopes,request_id,
+                                   action='rollback',previous=previous_scopes)
+            if not active_prior:task=doc['id']
             response={'id':doc['id'],'version':item['version']+1,'task_id':task,'target_version':target_version}
             self._save_request(c,actor,request_id,'rollback',doc['id'],payload,response)
             return response
@@ -274,7 +286,19 @@ class SpaceLiveDocService(GovernanceViews):
                 AND NOT EXISTS(SELECT 1 FROM space_revision_drafts d WHERE d.item_id=i.id AND d.base_version=i.version)
                 AND NOT EXISTS(SELECT 1 FROM governance_doc_leases l WHERE l.item_id=i.id AND l.lease_until>?)
                 ORDER BY i.updated_at,i.id,m.user_id''',(self.clock(),)).fetchall()
-        for candidate in candidates:
+            ready_candidates=[]
+            seen_items=set()
+            for candidate in candidates:
+                if candidate['id'] in seen_items:continue
+                try:
+                    actor=self.store.actor_by_id(c,candidate['user_id'])
+                    if not self._automation_allowed(c,actor,candidate['team_id']):continue
+                    self._context(c,actor,candidate['id'])
+                except StoreError:
+                    continue
+                seen_items.add(candidate['id'])
+                ready_candidates.append(candidate)
+        for candidate in ready_candidates:
             lease=uuid4().hex
             try:
                 with self.store.database.connect(write=True) as c:

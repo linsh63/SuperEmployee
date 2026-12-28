@@ -438,10 +438,16 @@ class BackendStore:
                 return True
 
             actor = {"id": claimed["actor"], "is_admin": bool(claimed["is_admin"])}
-            try:
-                self._require_job_import(connection, actor, claimed)
-            except StoreError:
-                error = "access_revoked"
+            if error is None and connection.execute(
+                "SELECT 1 FROM feishu_recalled_sources WHERE source_id = ?",
+                (job["source_id"],),
+            ).fetchone() is not None:
+                error = "feishu_message_recalled"
+            if error is None:
+                try:
+                    self._require_job_import(connection, actor, claimed)
+                except StoreError:
+                    error = "access_revoked"
 
             if error is None:
                 connection.execute("DELETE FROM source_fts WHERE source_id = ?", (job["source_id"],))
@@ -467,7 +473,11 @@ class BackendStore:
                         """,
                         (job["source_id"],),
                     ).fetchone() is not None
-                    if not is_pending_review and not is_chat_proj:
+                    is_space_source = connection.execute(
+                        "SELECT 1 FROM space_sources WHERE source_id = ?",
+                        (job["source_id"],),
+                    ).fetchone() is not None
+                    if not is_pending_review and not is_chat_proj and not is_space_source:
                         OperatingMemoryExtractor(self, None).enqueue_in_transaction(
                             connection, actor["id"], job["source_id"], trigger_kind="document_ready",
                         )

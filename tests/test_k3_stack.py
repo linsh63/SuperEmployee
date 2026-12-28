@@ -37,7 +37,7 @@ class K3StackTests(unittest.TestCase):
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler,HTTPServer
 role=sys.argv[1]
-Path(role+'-env.json').write_text(json.dumps({'has_key':bool(os.environ.get('DEEPSEEK_API_KEY')),'has_feishu_secret':bool(os.environ.get('FEISHU_APP_SECRET')),'team_id':os.environ.get('HARNESS_FEISHU_TEAM_ID')}))
+Path(role+'-env.json').write_text(json.dumps({'has_key':bool(os.environ.get('DEEPSEEK_API_KEY')),'has_feishu_secret':bool(os.environ.get('FEISHU_APP_SECRET')),'team_id':os.environ.get('HARNESS_FEISHU_TEAM_ID'),'embedded_worker':os.environ.get('FEISHU_EMBEDDED_WORKER')}))
 if role in ('worker','feishu'):
  if role=='worker' and len(sys.argv)>2:raise SystemExit(3)
  if role=='feishu':
@@ -149,6 +149,8 @@ stack.supervise(config,json.load(sys.stdin))
             env=json.loads((self.root/(role+'-env.json')).read_text())
             self.assertTrue(env['has_key']);self.assertTrue(env['has_feishu_secret'])
             self.assertEqual(env['team_id'],'team_fixture')
+            if role == 'feishu':
+                self.assertEqual(env['embedded_worker'], '0')
         web=json.loads((self.root/'web-env.json').read_text())
         self.assertFalse(web['has_key']);self.assertFalse(web['has_feishu_secret'])
         for path in self.root.rglob('*'):

@@ -251,7 +251,13 @@ class SQLiteRetriever:
                 SELECT s.id, s.name, f.body FROM sources AS s
                 JOIN source_fts AS f ON f.source_id = s.id
                 LEFT JOIN qa_index AS i ON i.source_id = s.id
-                WHERE s.status = 'ready' AND (i.source_id IS NULL OR i.embedding_model != ? OR EXISTS (
+                WHERE s.status = 'ready'
+                  AND NOT EXISTS (SELECT 1 FROM feishu_recalled_sources r WHERE r.source_id = s.id)
+                  AND NOT EXISTS (
+                      SELECT 1 FROM space_sources sx JOIN space_items si ON si.id = sx.item_id
+                      WHERE sx.source_id = s.id AND (si.deleted_at IS NOT NULL OR sx.version < si.version)
+                  )
+                  AND (i.source_id IS NULL OR i.embedding_model != ? OR EXISTS (
                     SELECT 1 FROM qa_chunks AS old WHERE old.source_id = s.id
                     AND (old.char_start IS NULL OR old.char_end IS NULL)
                 ))
@@ -271,7 +277,20 @@ class SQLiteRetriever:
                 pass
 
         with self.store.database.connect(write=True) as connection:
-            if not connection.execute("SELECT 1 FROM sources WHERE id = ? AND status = 'ready'", (source["id"],)).fetchone():
+            still_valid = connection.execute("""
+                SELECT 1 FROM sources AS s
+                WHERE s.id = ? AND s.status = 'ready'
+                  AND NOT EXISTS (SELECT 1 FROM feishu_recalled_sources r WHERE r.source_id = s.id)
+                  AND NOT EXISTS (
+                      SELECT 1 FROM space_sources sx JOIN space_items si ON si.id = sx.item_id
+                      WHERE sx.source_id = s.id AND (si.deleted_at IS NOT NULL OR sx.version < si.version)
+                  )
+            """, (source["id"],)).fetchone()
+            if not still_valid:
+                connection.execute("DELETE FROM qa_fts WHERE chunk_id IN (SELECT id FROM qa_chunks WHERE source_id = ?)",
+                                   (source["id"],))
+                connection.execute("DELETE FROM qa_chunks WHERE source_id = ?", (source["id"],))
+                connection.execute("DELETE FROM qa_index WHERE source_id = ?", (source["id"],))
                 return True
             connection.execute("DELETE FROM qa_fts WHERE chunk_id IN (SELECT id FROM qa_chunks WHERE source_id = ?)",
                                (source["id"],))
@@ -293,6 +312,33 @@ class SQLiteRetriever:
             rebind_source_chunks_in_transaction(connection, source["id"], source_text=source["body"])
             revision = self.store.database.bump_revision(connection)
             connection.execute("INSERT OR IGNORE INTO qa_index_availability VALUES (?, ?)", (source["id"], revision))
+            # Enqueue operating-memory extraction for Space revisions strictly AFTER
+            # qa_index_availability activates space_items.active_version, skipping rollbacks
+            # (never re-extract stale rolled-back history) and unreviewed non-owner edits.
+            from harness.operating_memory.extractor import OperatingMemoryExtractor, auto_extract_enabled
+            if auto_extract_enabled():
+                activated = connection.execute("""
+                    SELECT x.item_id, x.version, e.actor_id, e.action
+                    FROM space_sources x
+                    JOIN space_items i ON i.id = x.item_id
+                    LEFT JOIN space_edits e
+                        ON e.item_id = x.item_id AND e.version = x.version AND e.action != 'delete'
+                    WHERE x.source_id = ? AND i.deleted_at IS NULL AND i.active_version = x.version
+                """, (source["id"],)).fetchone()
+                if activated is not None and activated["action"] != "rollback":
+                    extractor = OperatingMemoryExtractor(self.store, None)
+                    for sx in connection.execute("""
+                        SELECT x.source_id, s.project_id, s.imported_by
+                        FROM space_sources x JOIN sources s ON s.id = x.source_id
+                        WHERE x.item_id = ? AND x.version = ? AND s.status = 'ready'
+                    """, (activated["item_id"], activated["version"])).fetchall():
+                        editor_id = activated["actor_id"] or sx["imported_by"]
+                        editor = self.store.actor_by_id(connection, editor_id)
+                        is_owner = self.store._project_roles(connection, editor).get(sx["project_id"]) == "owner"
+                        if is_owner or activated["action"] == "governance_apply":
+                            extractor.enqueue_in_transaction(
+                                connection, editor_id, sx["source_id"], trigger_kind="document_ready",
+                            )
         return True
 
     def _lexical(self, connection, scope, args, terms, identifiers, pool):

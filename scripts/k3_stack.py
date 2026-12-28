@@ -252,7 +252,11 @@ def supervise(config, payload):
             if stop:
                 break
             child_env = env
-            if name == 'web':
+            if name == 'feishu':
+                # k3_stack already launches a dedicated `worker` process; disable the
+                # embedded BackgroundWorker inside feishu_live to avoid duplicate polling/indexing.
+                child_env = {**env, 'FEISHU_EMBEDDED_WORKER': '0'}
+            elif name == 'web':
                 child_env = {k: v for k, v in env.items() if not k.endswith('_API_KEY') and k != 'FEISHU_APP_SECRET'}
                 child_env.update(VITE_DATA_MODE='api', VITE_CHAT_MODE='',
                                  VITE_API_PROXY_TARGET=f"http://127.0.0.1:{config['api_port']}")
