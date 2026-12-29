@@ -1196,6 +1196,228 @@ class WriteSideSemanticUpgradeTDDTests(unittest.TestCase):
             else:
                 os.environ["HARNESS_CHAT_MEMORY_CONTEXT"] = prev_mem
 
+    # ------------------------------------------------------------------
+    # General write-side polish fixes (same-language, list coercion, parallel windows)
+    # ------------------------------------------------------------------
+
+    def test_extracted_assertion_coerces_list_and_scalar_values_while_rejecting_empty(self):
+        from pydantic import ValidationError
+        from harness.operating_memory.extractor import parse_extraction_output
+
+        parsed = parse_extraction_output({
+            "assertions": [
+                {
+                    "operation": "upsert",
+                    "subject": "preferred furniture stores",
+                    "subject_type": "other",
+                    "subject_aliases": "furniture shops",
+                    "predicate_kind": "state_value",
+                    "relation": "preferred_stores",
+                    "value": ["West Elm", "Crate & Barrel", "", None],
+                    "condition": ["living room", "weekend shopping"],
+                    "fact": ["User prefers West Elm", "and Crate & Barrel."],
+                    "quote": "I usually shop at West Elm and Crate & Barrel.",
+                    "confidence": 0.9,
+                },
+                {
+                    "operation": "upsert",
+                    "subject": "采购免审额度",
+                    "subject_type": "metric",
+                    "relation": "threshold",
+                    "value": 800,
+                    "condition": "",
+                    "fact": "采购免审额度为800。",
+                    "quote": "采购免审额度为800。",
+                    "confidence": 0.9,
+                },
+                {
+                    "operation": "keep_unchanged",
+                    "subject": "年假政策",
+                    "subject_type": "policy",
+                    "relation": "days",
+                    "value": [],
+                    "quote": "年假政策维持不变。",
+                    "confidence": 0.8,
+                },
+            ],
+            "role_memories": [],
+        })
+        self.assertEqual(len(parsed.assertions), 3)
+        self.assertEqual(parsed.assertions[0].value, "West Elm, Crate & Barrel")
+        self.assertEqual(parsed.assertions[0].condition, "living room, weekend shopping")
+        self.assertEqual(parsed.assertions[0].subject_aliases, ["furniture shops"])
+        self.assertEqual(parsed.assertions[0].fact, "User prefers West Elm, and Crate & Barrel.")
+        self.assertEqual(parsed.assertions[1].value, "800")
+        self.assertEqual(parsed.assertions[2].value, "")
+
+        # Empty or whitespace-only list MUST still fail strict validation on upsert.
+        with self.assertRaises(ValidationError):
+            parse_extraction_output({
+                "assertions": [
+                    {
+                        "operation": "upsert",
+                        "subject": "preferred furniture stores",
+                        "subject_type": "other",
+                        "relation": "preferred_stores",
+                        "value": ["  ", None],
+                        "quote": "I shop there.",
+                    }
+                ],
+                "role_memories": [],
+            })
+
+    def test_extraction_prompt_enforces_same_language_discipline_and_versions_bumped(self):
+        from harness.operating_memory.extractor import (
+            EXTRACTION_PROMPT,
+            EXTRACT_PROMPT_VERSION,
+            RECONCILE_PROMPT,
+            RECONCILE_PROMPT_VERSION,
+        )
+
+        self.assertEqual(EXTRACT_PROMPT_VERSION, "operating-memory-k2-v4")
+        self.assertEqual(RECONCILE_PROMPT_VERSION, "operating-memory-reconcile-v3")
+        self.assertIn("同语言", EXTRACTION_PROMPT)
+        self.assertIn("严禁把英文原文", EXTRACTION_PROMPT)
+        self.assertIn("同语言", RECONCILE_PROMPT)
+
+    def test_parallel_windowed_extraction_runs_concurrently_and_merges_deterministically(self):
+        import threading
+        from time import sleep
+
+        filler = ("常规周报背景说明：本周设计评审与研发排期保持平稳推进，无新增变更项。" * 15) + "\n\n"
+        win0_fact = "W0_FACT：首段确认研发部编制为 30 人。\n\n"
+        win1_fact = "W1_FACT：中段说明将触发模拟窗口异常。\n\n"
+        win2_fact = "W2_FACT：尾段确认办公地点搬迁至上海张江。\n\n"
+        long_doc = win0_fact + (filler * 22) + win1_fact + (filler * 22) + win2_fact
+        self.assertGreater(len(long_doc), 21000)
+        s_long = self._add_source(self.project_a, "超长并行会议纪要.md", long_doc)
+
+        lock = threading.Lock()
+        active = {"count": 0, "max": 0}
+
+        def extract_fn(payload):
+            win_idx = payload.get("window_index", 1)
+            with lock:
+                active["count"] += 1
+                if active["count"] > active["max"]:
+                    active["max"] = active["count"]
+            try:
+                # Deliberately make earlier window slower than later window to verify deterministic merge order.
+                if win_idx == 1:
+                    sleep(0.18)
+                    return {
+                        "assertions": [
+                            {
+                                "operation": "upsert",
+                                "subject": "研发部编制",
+                                "subject_type": "metric",
+                                "predicate_kind": "state_value",
+                                "relation": "headcount",
+                                "value": "30人",
+                                "condition": "",
+                                "fact": "研发部编制为30人（首窗版本）。",
+                                "quote": "W0_FACT：首段确认研发部编制为 30 人。",
+                                "confidence": 0.9,
+                            }
+                        ],
+                        "role_memories": [],
+                    }, {"prompt_tokens": 100, "completion_tokens": 30, "total_tokens": 130}
+                if win_idx == 2:
+                    sleep(0.10)
+                    raise RuntimeError("transient_window_error")
+                sleep(0.05)
+                return {
+                    "assertions": [
+                        {
+                            "operation": "upsert",
+                            "subject": "研发部编制",
+                            "subject_type": "metric",
+                            "predicate_kind": "state_value",
+                            "relation": "headcount",
+                            "value": "30人",
+                            "condition": "",
+                            "fact": "研发部编制为30人（尾窗重复版本）。",
+                            "quote": "W2_FACT：尾段确认办公地点搬迁至上海张江。",
+                            "confidence": 0.9,
+                        },
+                        {
+                            "operation": "upsert",
+                            "subject": "办公地点",
+                            "subject_type": "location",
+                            "predicate_kind": "state_value",
+                            "relation": "current_address",
+                            "value": "上海张江",
+                            "condition": "",
+                            "fact": "办公地点搬迁至上海张江。",
+                            "quote": "W2_FACT：尾段确认办公地点搬迁至上海张江。",
+                            "confidence": 0.92,
+                        },
+                    ],
+                    "role_memories": [],
+                }, {"prompt_tokens": 90, "completion_tokens": 35, "total_tokens": 125}
+            finally:
+                with lock:
+                    active["count"] -= 1
+
+        self.model.extract_fn = extract_fn
+        job = self._run_extract(self.project_a, s_long)
+        self.assertEqual(job["status"], "completed")
+        self.assertGreaterEqual(active["max"], 2, "Expected multi-window extraction to run concurrently")
+        self.assertEqual(job["usage"]["total_tokens"], 255)
+
+        with self.store.database.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT e.value_text, e.fact_text
+                FROM memory_edges AS e
+                WHERE e.project_id = ? AND e.authority_status = 'approved' AND e.expired_at IS NULL
+                ORDER BY e.value_text ASC
+                """,
+                (self.project_a,),
+            ).fetchall()
+        vals = {r["value_text"]: r["fact_text"] for r in rows}
+        self.assertEqual(set(vals.keys()), {"30人", "上海张江"})
+        # Equal-confidence duplicate key MUST deterministically keep Window 1 (earlier window), even though Window 3 finished first.
+        self.assertIn("首窗版本", vals["30人"])
+
+    def test_diagnostic_chat_model_failure_metadata_is_thread_local(self):
+        import threading
+        from time import sleep
+        from evaluation.public_benchmarks.conflict_transport import DiagnosticChatModel
+
+        class _FakeDiagModel(DiagnosticChatModel):
+            def __init__(self):
+                super().__init__("http://localhost:9", "k", "m")
+
+            def _request(self, task, payload, **kwargs):
+                tag = payload["messages"][1]["content"]
+                if "slow_fail" in tag:
+                    self._set_failure_metadata({"diagnostic": {"tag": "slow_fail"}})
+                    sleep(0.10)
+                    raise RuntimeError("boom_slow")
+                self._set_failure_metadata({"diagnostic": {"tag": "fast_ok"}})
+                sleep(0.02)
+                raise RuntimeError("boom_fast")
+
+        m = _FakeDiagModel()
+        self.addCleanup(m.close)
+        seen = {}
+
+        def run_call(name):
+            try:
+                m.complete_json("test", "sys", {"tag": name}, max_tokens=10)
+            except RuntimeError as exc:
+                seen[name] = getattr(exc, "benchmark_failure_metadata", None)
+
+        t1 = threading.Thread(target=run_call, args=("slow_fail",))
+        t2 = threading.Thread(target=run_call, args=("fast_ok",))
+        t1.start()
+        t2.start()
+        t1.join()
+        t2.join()
+        self.assertEqual(seen["slow_fail"], {"diagnostic": {"tag": "slow_fail"}})
+        self.assertEqual(seen["fast_ok"], {"diagnostic": {"tag": "fast_ok"}})
+
 
 if __name__ == "__main__":
     unittest.main()

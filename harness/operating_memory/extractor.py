@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from array import array
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from hashlib import sha256
 import json
@@ -21,15 +22,44 @@ from .catalog import _entity_index_document, infer_predicate_kind
 from .service import OperatingMemoryService, _fts_match_expr, _quote_in_text, normalize_key
 
 
-EXTRACT_PROMPT_VERSION = "operating-memory-k2-v3"
-RECONCILE_PROMPT_VERSION = "operating-memory-reconcile-v2"
+EXTRACT_PROMPT_VERSION = "operating-memory-k2-v4"
+RECONCILE_PROMPT_VERSION = "operating-memory-reconcile-v3"
 EXTRACT_MAX_TOKENS = 6000
 RECONCILE_MAX_TOKENS = 3600
 RECONCILE_MAX_CANDIDATE_EDGES = 28
 EXTRACT_WINDOW_CHARS = 10000
 EXTRACT_WINDOW_OVERLAP = 600
 EXTRACT_MAX_WINDOWS = 8
+EXTRACT_WINDOW_WORKERS = 3
 LEASE_SECONDS = 300
+
+
+def _extract_window_workers() -> int:
+    raw = os.environ.get("HARNESS_EXTRACT_WINDOW_WORKERS", "").strip()
+    if raw:
+        try:
+            return max(1, min(4, int(raw)))
+        except ValueError:
+            pass
+    return EXTRACT_WINDOW_WORKERS
+
+
+def _coerce_text_field(val, *, max_len: int | None = None):
+    if isinstance(val, list):
+        parts: list[str] = []
+        for item in val:
+            if item is None or isinstance(item, (dict, list)):
+                continue
+            text = str(item).strip()
+            if text:
+                parts.append(text)
+        joined = ", ".join(parts)
+        return joined[:max_len] if max_len is not None else joined
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    if isinstance(val, (int, float)):
+        return str(val)
+    return val
 
 EXTRACTION_PROMPT = """你是结构化运行记忆提取器。请从给定的单份资料、事实记录、会议纪要或对话文本中，抽取明确陈述的【实体事实、属性状态、实体间关系、依赖规则与状态变更】以及【明确成员职责】，用于后台语义图谱构建、冲突覆写与多跳关联检索。
 
@@ -37,7 +67,9 @@ EXTRACTION_PROMPT = """你是结构化运行记忆提取器。请从给定的单
 1. **忠实抽取所有明确陈述的客观事实与状态变更**（支持中文与英文原文；严禁脑补原文未写的细节）：
    - **必须抽取**：文档、事实清单、会议或对话中明确陈述的实体属性（地点、时间、数值、额度、人选、归属、偏好、配置、角色、关系）、业务规则、决策承诺，以及发言人对既有状态的**更新/变更**。
    - **严禁误抽噪音**：**绝不要**把单纯的提问、尚未拍板的假设、寒暄客套、或助手给出的通用建议/模板/选项清单抽成既定事实。
-2. 每条 assertion 和 role_memory 必须携带 `quote`，且必须是原文中的**逐字连续片段**（英文原文必须保留英文原句，不得翻译改写 `quote`）。
+2. **逐字引文与同语言忠实原则**：
+   - 每条 assertion 和 role_memory 必须携带 `quote`，且必须是原文中的**逐字连续片段**（英文原文必须保留英文原句，不得翻译改写 `quote`）。
+   - **同语言输出**：`subject`、`value`、`object`、`condition`、`fact` 和 `subject_aliases` 必须与原文主体语言保持一致（中文原文用中文，英文原文保留英文原词与短语，中英混排保留原文实体名称）；**严禁把英文原文中的实体名、状态值或事实陈述翻译成中文**（`relation` 可统一使用简短规范的英文蛇形标识符如 `current_address` / `depends_on` / `screen_time_limit`）。
 3. 严格执行规范实体对齐（EDC）与**实体名洁净原则**：
    - 先核对 `existing_entities`（含 `id`、`name`、`aliases`、`description`、`relations`、`active_states`）。
    - 若原文主体与 `existing_entities` 中某条目语义一致（包括同义词、简称或别称），**必须将 `reuse_entity_id` 填为该条目的精确 `id`**，并尽量复用其规范 `name` 与 `relation`（把原文新出现的简称或别称填入 `subject_aliases`）。
@@ -202,6 +234,31 @@ class ExtractedAssertion(BaseModel):
     quote: str = Field(min_length=1, max_length=4000)
     confidence: float = Field(default=0.8, ge=0.0, le=1.0)
 
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce_model_inputs(cls, data):
+        if not isinstance(data, dict):
+            return data
+        out = dict(data)
+        for field_name in ("value", "condition", "fact"):
+            if field_name in out and out[field_name] is not None:
+                out[field_name] = _coerce_text_field(out[field_name], max_len=240)
+        if "subject_aliases" in out and out["subject_aliases"] is not None:
+            raw_aliases = out["subject_aliases"]
+            if isinstance(raw_aliases, str):
+                cleaned = raw_aliases.strip()
+                out["subject_aliases"] = [cleaned] if cleaned else []
+            elif isinstance(raw_aliases, list):
+                cleaned_list: list[str] = []
+                for alias in raw_aliases:
+                    if alias is None or isinstance(alias, (dict, list)):
+                        continue
+                    text = str(alias).strip()
+                    if text and text not in cleaned_list:
+                        cleaned_list.append(text)
+                out["subject_aliases"] = cleaned_list[:8]
+        return out
+
     @model_validator(mode="after")
     def _validate_fields(self):
         if self.operation is None:
@@ -263,7 +320,7 @@ RECONCILE_PROMPT = """你是运行记忆图谱的分区内语义冲突裁决器�
 请为每条 `candidate_assertions[idx]` 判定它与 `existing_active_edges` 的语义关系，四选一：
 1. `"equivalent"`：与某条已有边表达**实质相同的现行事实/取值/条件**（仅措辞、单位格式或简称不同，例如 `"800元"` 与 `"人民币800元"`），没有发生状态变化。`target_edge_ids` 必须填该条已有边的精确 `edge_id`（仅 1 个）。
 2. `"scoped_coexist"`：属于**不同适用范围、不同群体/地区或并行特批例外**（例如“上海团队加班餐补100元”与“北京团队加班餐补100元”，或“VIP客户特例”与“通用规则”），不应覆盖旧边。`target_edge_ids` 可填相关共存旧边的 `edge_id`（或空数组）。
-3. `"supersede"`：新事实**更新、取代、推翻或反转**了某条/某些已有边（即使主体措辞或 `relation` 名称不同，例如“公司办公地点搬到上海”覆盖“总部办公地址为北京”、“Alice moved to Berlin”覆盖“Alice lives in Paris”，或“外包类也适用”反转“外包类除外”）。`target_edge_ids` 必须填被覆盖旧边的精确 `edge_id`（至少 1 个）；若新旧指代同一底层实体，**请把 `reuse_entity_id` 填为被覆盖旧边的精确 `subject_entity_id`** 以统一实体时间线。
+3. `"supersede"`：新事实**更新、取代、推翻或反转**了某条/某些已有边（同语言下即使主体措辞或 `relation` 名称不同，例如中文“公司办公地点搬到上海”覆盖“总部办公地址为北京”、英文 `"evening screen time rule"` 覆盖 `"bedtime phone limit"`、`"Alice moved to Berlin"` 覆盖 `"Alice lives in Paris"`，或“外包类也适用”反转“外包类除外”）。`target_edge_ids` 必须填被覆盖旧边的精确 `edge_id`（至少 1 个）；若新旧指代同一底层实体，**请把 `reuse_entity_id` 填为被覆盖旧边的精确 `subject_entity_id`** 以统一实体时间线。
 4. `"add"`：与所有已有边无关的全新独立事实，`target_edge_ids` 填 `[]`。
 
 硬性约束：
@@ -850,13 +907,9 @@ class OperatingMemoryExtractor:
                 )
             return True
 
-        # Model extraction calls strictly outside write locks.
-        merged_assertions: dict[tuple, ExtractedAssertion] = {}
-        merged_roles: dict[tuple, ExtractedRoleMemory] = {}
-        usage_dict: dict | None = None
-        error_code: str | None = None
-        succeeded_windows = 0
-        for win_idx, (win_text, win_entities) in enumerate(zip(windows, window_entities_list)):
+        # Model extraction calls strictly outside write locks (parallel across independent windows,
+        # merged strictly in window-index order for deterministic deduplication and tie-breaking).
+        def _extract_one_window(win_idx: int, win_text: str, win_entities: list[dict]):
             started = perf_counter()
             payload = {
                 "source_name": source_row["name"],
@@ -872,39 +925,64 @@ class OperatingMemoryExtractor:
                 raw_out, raw_usage = self.model.complete_json(
                     "extract_operating_memory", EXTRACTION_PROMPT, payload, max_tokens=EXTRACT_MAX_TOKENS
                 )
-                usage_dict = _merge_usage(usage_dict, _normalize_usage(raw_usage, perf_counter() - started))
+                win_usage = _normalize_usage(raw_usage, perf_counter() - started)
                 win_parsed = parse_extraction_output(raw_out)
-                succeeded_windows += 1
-                for item in win_parsed.assertions:
-                    akey = (
-                        item.operation,
-                        item.reuse_entity_id or normalize_key(item.subject),
-                        normalize_key(item.relation),
-                        normalize_key(item.value or ""),
-                        normalize_key(item.condition),
-                        item.reuse_object_entity_id or normalize_key(item.object or ""),
-                    )
-                    prev = merged_assertions.get(akey)
-                    if prev is None or item.confidence > prev.confidence or (
-                        item.reuse_entity_id and not prev.reuse_entity_id
-                    ):
-                        merged_assertions[akey] = item
-                for ritem in win_parsed.role_memories:
-                    rkey = (
-                        ritem.user_id,
-                        ritem.facet,
-                        normalize_key(ritem.domain),
-                        normalize_key(ritem.summary),
-                    )
-                    prev_r = merged_roles.get(rkey)
-                    if prev_r is None or ritem.confidence > prev_r.confidence:
-                        merged_roles[rkey] = ritem
+                return win_idx, win_parsed, win_usage, None
             except (ValidationError, ValueError) as exc:
-                usage_dict = _merge_usage(usage_dict, _normalize_usage(None, perf_counter() - started))
-                error_code = f"extraction_invalid:{str(exc)[:180]}"
+                return win_idx, None, _normalize_usage(None, perf_counter() - started), f"extraction_invalid:{str(exc)[:180]}"
             except Exception as exc:
-                usage_dict = _merge_usage(usage_dict, _normalize_usage(None, perf_counter() - started))
-                error_code = f"extraction_failed:{type(exc).__name__}"
+                return win_idx, None, _normalize_usage(None, perf_counter() - started), f"extraction_failed:{type(exc).__name__}"
+
+        worker_cap = _extract_window_workers()
+        if len(windows) > 1 and worker_cap > 1:
+            with ThreadPoolExecutor(max_workers=min(worker_cap, len(windows))) as pool:
+                futures = [
+                    pool.submit(_extract_one_window, win_idx, win_text, win_entities)
+                    for win_idx, (win_text, win_entities) in enumerate(zip(windows, window_entities_list))
+                ]
+                window_results = [fut.result() for fut in futures]
+        else:
+            window_results = [
+                _extract_one_window(win_idx, win_text, win_entities)
+                for win_idx, (win_text, win_entities) in enumerate(zip(windows, window_entities_list))
+            ]
+        window_results.sort(key=lambda item: item[0])
+
+        merged_assertions: dict[tuple, ExtractedAssertion] = {}
+        merged_roles: dict[tuple, ExtractedRoleMemory] = {}
+        usage_dict: dict | None = None
+        error_code: str | None = None
+        succeeded_windows = 0
+        for _win_idx, win_parsed, win_usage, win_error in window_results:
+            usage_dict = _merge_usage(usage_dict, win_usage)
+            if win_error is not None or win_parsed is None:
+                error_code = win_error
+                continue
+            succeeded_windows += 1
+            for item in win_parsed.assertions:
+                akey = (
+                    item.operation,
+                    item.reuse_entity_id or normalize_key(item.subject),
+                    normalize_key(item.relation),
+                    normalize_key(item.value or ""),
+                    normalize_key(item.condition),
+                    item.reuse_object_entity_id or normalize_key(item.object or ""),
+                )
+                prev = merged_assertions.get(akey)
+                if prev is None or item.confidence > prev.confidence or (
+                    item.reuse_entity_id and not prev.reuse_entity_id
+                ):
+                    merged_assertions[akey] = item
+            for ritem in win_parsed.role_memories:
+                rkey = (
+                    ritem.user_id,
+                    ritem.facet,
+                    normalize_key(ritem.domain),
+                    normalize_key(ritem.summary),
+                )
+                prev_r = merged_roles.get(rkey)
+                if prev_r is None or ritem.confidence > prev_r.confidence:
+                    merged_roles[rkey] = ritem
 
         parsed: ExtractionOutput | None = None
         if succeeded_windows > 0:
