@@ -2265,7 +2265,11 @@ class AnswerService:
                 if on_event is not None:
                     on_event("progress", scope_step)
 
-        skill_registry = build_default_skill_registry() if agent_skills_enabled() else None
+        skill_registry = (
+            build_default_skill_registry(data_dir=self.store.database.path.parent)
+            if agent_skills_enabled()
+            else None
+        )
         ctx = ToolContext(
             store=self.store,
             retriever=self.retriever,

@@ -693,6 +693,9 @@ class ChatMultiTurnWorkspace:
                 "retrieval_calls": len(self.searches),
                 "evidence_reused": bool((trace or {}).get("evidence_reused")),
                 "memory_context_ids": list((trace or {}).get("memory_context_ids") or ()),
+                "tool_trace": list((trace or {}).get("tool_trace") or ()),
+                "loaded_skills": list((trace or {}).get("loaded_skills") or ()),
+                "stop_reason": (trace or {}).get("stop_reason"),
                 "qa_tokens": sum(int(u.get("total_tokens") or 0) for u in self.observed.usage),
                 "latency_ms": latency_ms,
                 "session_phase": (state or {}).get("phase"),
@@ -840,6 +843,35 @@ def summarize_results(results: list[dict]) -> dict:
             "mean_latency_ms": round(mean(t["latency_ms"] for t in turns), 1) if turns else 0.0,
         }
 
+    latencies = sorted(float(t["latency_ms"]) for t in all_turns if t.get("latency_ms") is not None)
+
+    def _percentile(sorted_vals: list[float], p: float) -> float:
+        if not sorted_vals:
+            return 0.0
+        idx = (len(sorted_vals) - 1) * p
+        lo = int(idx)
+        hi = min(lo + 1, len(sorted_vals) - 1)
+        return round(sorted_vals[lo] + (idx - lo) * (sorted_vals[hi] - sorted_vals[lo]), 1)
+
+    total_tool_calls = 0
+    tool_error_calls = 0
+    self_healed_turns = 0
+    skills_loaded_turns = 0
+    stop_reason_counts: dict[str, int] = {}
+    for t in all_turns:
+        trace_items = t.get("tool_trace") or ()
+        if trace_items:
+            total_tool_calls += len(trace_items)
+            errs = sum(1 for item in trace_items if isinstance(item, dict) and item.get("ok") is False)
+            tool_error_calls += errs
+            if errs > 0 and t["score"]["pass"]:
+                self_healed_turns += 1
+        if t.get("loaded_skills"):
+            skills_loaded_turns += 1
+        sr = t.get("stop_reason")
+        if sr:
+            stop_reason_counts[sr] = stop_reason_counts.get(sr, 0) + 1
+
     return {
         'planned_judgments':sum(t.get('planned_judgment',False) for t in all_turns),
         'judged':sum(t.get('semantic_pass') is not None for t in all_turns),
@@ -859,6 +891,16 @@ def summarize_results(results: list[dict]) -> dict:
         "memory_context_turns": sum(bool(t.get("memory_context_ids")) for t in all_turns),
         "mean_tokens_per_turn": round(mean(t.get("qa_tokens", 0) for t in all_turns), 1) if all_turns else 0.0,
         "mean_latency_ms": round(mean(t["latency_ms"] for t in all_turns), 1) if all_turns else 0.0,
+        "p50_latency_ms": _percentile(latencies, 0.50),
+        "p95_latency_ms": _percentile(latencies, 0.95),
+        "trajectory": {
+            "total_tool_calls": total_tool_calls,
+            "tool_error_calls": tool_error_calls,
+            "self_healed_turns": self_healed_turns,
+            "skills_loaded_turns": skills_loaded_turns,
+            "finalize_turns": sum(1 for t in all_turns if "agent_finalize" in (t.get("tasks") or ())),
+            "stop_reasons": stop_reason_counts,
+        },
         "bypass_turns_checked": len(bypass_turns),
         "by_bucket": bucket_summary,
     }

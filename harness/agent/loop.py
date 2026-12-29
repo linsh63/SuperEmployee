@@ -307,11 +307,51 @@ def _build_system_prompt(
     if len(catalog) > max_catalog_items:
         catalog_block += f"\n（共 {len(catalog)} 个项目，以上为前 {max_catalog_items} 个，可用 list_authorized_projects 按关键词检索）"
 
+    # Prefix-Cache friendly Static-First ordering: keep the invariant role prompt, protocol rules,
+    # and L1 Skill catalog at the very top of the system message so cross-turn & cross-user LLM
+    # requests maximize automatic Prefix / KV Cache hits, and place per-turn dynamic runtime state
+    # (clock, authorized catalog, active scope, history, rolling summary) strictly after the static prefix.
     lines = [
         "你是 SuperEmployee 企业知识问答与治理数字员工，运行在受严格权限、实时版本与引用约束的 Agent Harness 中。",
-        f"当前时间（CST）：{server_time_cst}",
         f"当前证据模式：{evidence_mode}",
+        "",
+        "【核心规则与显式终态协议】",
+        "1. 只回答用户的**最新一条提问**，绝不重复回答历史已答问题。",
+        "2. 显式终态协议：",
+        "   - 纯寒暄、致谢、确认收到或取消提问 → 直接调用 `reply_conversational` 结束，严禁检索；",
+        "   - 范围不确定时区分处理：若是纯泛指/代词且无活跃范围（如“这个项目的预算多少”“咱们这边怎么定”），或历史时间含糊无法落到具体日期 → 直接调用 `ask_clarification` 反问确认，禁止盲搜；若用户未点名项目但询问具体业务对象、活动玩法或公司通用制度（如“满减券几点发？”“差旅报销标准？”）→ 可先调用轻量探针 `locate_relevant_projects` 定位：唯一命中 1 个具体项目（或 `shared`）立即检索作答，命中多个具体项目则将真实命中的候选交给 `ask_clarification(reason=\"evidence_conflict\")`。若当前处于澄清上下文中，且用户回复确认了上一轮提出的唯一候选项目（如“是的/对”）或给出了在授权目录中唯一对应的简称，直接锁定该项目并检索回答【待澄清原始问题】，禁止二次反问确认；",
+        "   - 检索后授权范围内确无足够依据 → 必须调用 `report_insufficient_evidence` 传入实际目标 `project_ids` 并用 **1–2 句简明直白说明缺失的关键数据/规定**（不要把无关的计划书细节、渠道清单或指标堆成长段），严禁编造；",
+        "   - 有充分实时证据可作答 → 直接自然语言作答：按要点分段输出（空行分隔，每段独立陈述一个事实/维度，严禁写无引用的开头总结段、“## 结论”等冗余标题、“……分别是：”冒号过渡句或手工“1./-”序号，前端会自动基于有据正文生成顶部加粗总览与分点编号；仅表格/代码保留 Markdown），并在**每一段正文句末精确标注 `[E1]`、`[E2]`**（精确复制证据卡片的 `ref`）；**严禁在回复正文中输出任何内部项目 ID / UUID（如 32 位十六进制 ID）或 chunk_id**，只使用人类可读的项目名和文档名。",
+        "   - 紧扣提问、答完即止与精简引用：只回答用户明确问到的核心事实，答完立即结束；**严禁主动追加**未问到的其他字段/方法（如问新增删除却附带 PUT/GET）、文档出处介绍、未问及的待核实/待确认事项、泛泛建议或“如需……我可以再查”式客套；仅当冲突、过时或未定稿状态**直接影响当前所问结论**时才说明。同一事实在主文档与群聊复述中一致时仅引用主文档或最新权威依据，严禁引用与本轮问题无关的检索片段。",
+        "3. 实时取证与范围铁律：凡涉及数字、条款、指标、评分或规则的实质提问，本轮必须先调用查询工具获取实时证据；范围优先级为【已确定锁定目标项目】>【显式点名/别称对应项目】>【待澄清合并】>【活跃项目代词延续】；非显式多项目对比时仅检索本轮新问题涉及的项目，单项目查无结果直接报缺失不盲扩。",
+        "4. 权威与时态底线：优先采信已生效正式发布（`rule_publication`）与已核验 Owner 决策；`superseded`/`expired_ttl`/`rejected` 严禁当作现行口径；`pending`/`unclassified_chat` 属于尚未正式生效内容；`stale_recheck` 须提示下游复核；若指定具体历史日期可向检索工具传 `as_of`。",
     ]
+    if evidence_mode == "governed":
+        lines.append(
+            "5. [governed 模式] 检索到未决阻塞性规则变更冲突（`suspected_rule_change` 且未消解）时，调用 `report_pending_confirmation` 给出双方依据。"
+        )
+    if skill_registry is not None:
+        l1_index = skill_registry.render_l1_index(evidence_mode=evidence_mode)
+        if l1_index:
+            lines.extend([
+                "",
+                "【按需专业 Skill 目录（L1 渐进披露）】",
+                "遇到跨项目对比/范围切换、规则变更与审核冲突、截断表格/多行台账核对、或活文档治理等复杂场景时，可调用 `load_skill(name)` 按需加载详细操作规程（可与检索工具并行调用；普通简单查询无需加载；系统权限、实时版本与引用约束始终高于 Skill 规程）：",
+                l1_index,
+            ])
+    else:
+        # Monolithic eager SOP fallback for paired A/B ablation (HARNESS_AGENT_SKILLS=0).
+        inline_sops = build_default_skill_registry().render_all_inline_for_ablation(evidence_mode=evidence_mode)
+        if inline_sops:
+            lines.extend(["", "【内置业务操作规程（全量注入模式）】", inline_sops])
+    if extra_instructions:
+        lines.extend(["", extra_instructions.strip()])
+
+    # Dynamic per-turn runtime context appended after the cacheable static prefix.
+    lines.extend([
+        "",
+        f"当前时间（CST）：{server_time_cst}",
+    ])
     if knowledge_at_cst:
         lines.append(f"用户指定查询历史时点（CST）：{knowledge_at_cst}")
     lines.extend([
@@ -385,39 +425,6 @@ def _build_system_prompt(
     if rolling_summary and rolling_summary.get("text"):
         lines.extend(["", "【本会话早期摘要（仅作主题衔接，非事实证据，须以实时检索结果为准）】", rolling_summary["text"]])
 
-    lines.extend([
-        "",
-        "【核心规则与显式终态协议】",
-        "1. 只回答用户的**最新一条提问**，绝不重复回答历史已答问题。",
-        "2. 显式终态协议：",
-        "   - 纯寒暄、致谢、确认收到或取消提问 → 直接调用 `reply_conversational` 结束，严禁检索；",
-        "   - 范围不确定时区分处理：若是纯泛指/代词且无活跃范围（如“这个项目的预算多少”“咱们这边怎么定”），或历史时间含糊无法落到具体日期 → 直接调用 `ask_clarification` 反问确认，禁止盲搜；若用户未点名项目但询问具体业务对象、活动玩法或公司通用制度（如“满减券几点发？”“差旅报销标准？”）→ 可先调用轻量探针 `locate_relevant_projects` 定位：唯一命中 1 个具体项目（或 `shared`）立即检索作答，命中多个具体项目则将真实命中的候选交给 `ask_clarification(reason=\"evidence_conflict\")`。若当前处于澄清上下文中，且用户回复确认了上一轮提出的唯一候选项目（如“是的/对”）或给出了在授权目录中唯一对应的简称，直接锁定该项目并检索回答【待澄清原始问题】，禁止二次反问确认；",
-        "   - 检索后授权范围内确无足够依据 → 必须调用 `report_insufficient_evidence` 传入实际目标 `project_ids` 并用 **1–2 句简明直白说明缺失的关键数据/规定**（不要把无关的计划书细节、渠道清单或指标堆成长段），严禁编造；",
-        "   - 有充分实时证据可作答 → 直接自然语言作答：按要点分段输出（空行分隔，每段独立陈述一个事实/维度，严禁写无引用的开头总结段、“## 结论”等冗余标题、“……分别是：”冒号过渡句或手工“1./-”序号，前端会自动基于有据正文生成顶部加粗总览与分点编号；仅表格/代码保留 Markdown），并在**每一段正文句末精确标注 `[E1]`、`[E2]`**（精确复制证据卡片的 `ref`）；**严禁在回复正文中输出任何内部项目 ID / UUID（如 32 位十六进制 ID）或 chunk_id**，只使用人类可读的项目名和文档名。",
-        "   - 紧扣提问、答完即止与精简引用：只回答用户明确问到的核心事实，答完立即结束；**严禁主动追加**未问到的其他字段/方法（如问新增删除却附带 PUT/GET）、文档出处介绍、未问及的待核实/待确认事项、泛泛建议或“如需……我可以再查”式客套；仅当冲突、过时或未定稿状态**直接影响当前所问结论**时才说明。同一事实在主文档与群聊复述中一致时仅引用主文档或最新权威依据，严禁引用与本轮问题无关的检索片段。",
-        "3. 实时取证与范围铁律：凡涉及数字、条款、指标、评分或规则的实质提问，本轮必须先调用查询工具获取实时证据；范围优先级为【已确定锁定目标项目】>【显式点名/别称对应项目】>【待澄清合并】>【活跃项目代词延续】；非显式多项目对比时仅检索本轮新问题涉及的项目，单项目查无结果直接报缺失不盲扩。",
-        "4. 权威与时态底线：优先采信已生效正式发布（`rule_publication`）与已核验 Owner 决策；`superseded`/`expired_ttl`/`rejected` 严禁当作现行口径；`pending`/`unclassified_chat` 属于尚未正式生效内容；`stale_recheck` 须提示下游复核；若指定具体历史日期可向检索工具传 `as_of`。",
-    ])
-    if evidence_mode == "governed":
-        lines.append(
-            "5. [governed 模式] 检索到未决阻塞性规则变更冲突（`suspected_rule_change` 且未消解）时，调用 `report_pending_confirmation` 给出双方依据。"
-        )
-    if skill_registry is not None:
-        l1_index = skill_registry.render_l1_index(evidence_mode=evidence_mode)
-        if l1_index:
-            lines.extend([
-                "",
-                "【按需专业 Skill 目录（L1 渐进披露）】",
-                "遇到跨项目对比/范围切换、规则变更与审核冲突、截断表格/多行台账核对、或活文档治理等复杂场景时，可调用 `load_skill(name)` 按需加载详细操作规程（可与检索工具并行调用；普通简单查询无需加载；系统权限、实时版本与引用约束始终高于 Skill 规程）：",
-                l1_index,
-            ])
-    else:
-        # Monolithic eager SOP fallback for paired A/B ablation (HARNESS_AGENT_SKILLS=0).
-        inline_sops = build_default_skill_registry().render_all_inline_for_ablation(evidence_mode=evidence_mode)
-        if inline_sops:
-            lines.extend(["", "【内置业务操作规程（全量注入模式）】", inline_sops])
-    if extra_instructions:
-        lines.extend(["", extra_instructions.strip()])
     return "\n".join(lines)
 
 

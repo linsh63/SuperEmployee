@@ -239,6 +239,58 @@ class SkillProgressiveDisclosureTests(unittest.TestCase):
                 self.assertNotIn("load_skill", seen_ablation["tool_names"])
                 self.assertIn("严禁盲目加总多行记录", seen_ablation["sys"])
 
+    def test_static_first_prompt_prefix_stability_and_team_skill_auto_discovery(self):
+        from harness.agent.loop import _build_system_prompt
+        from harness.agent.skills import build_default_skill_registry
+
+        with TemporaryDirectory() as tmp:
+            data_dir = Path(tmp) / "workspace"
+            team_skill = data_dir / "skills" / "conflict-audit"
+            team_skill.mkdir(parents=True)
+            (team_skill / "SKILL.md").write_text(
+                "---\nname: conflict-audit\ndescription: 团队定制冲突审计规程\npriority: 10\n---\n优先核对团队财务口径。",
+                encoding="utf-8",
+            )
+            env_dir = Path(tmp) / "env-skills" / "release-playbook"
+            env_dir.mkdir(parents=True)
+            (env_dir / "SKILL.md").write_text(
+                "---\nname: release-playbook\ndescription: 团队发版SOP\npriority: 60\n---\n发版前必须完成灰度核对。",
+                encoding="utf-8",
+            )
+            with patch.dict(os.environ, {"HARNESS_TEAM_SKILLS_DIR": str(Path(tmp) / "env-skills")}):
+                reg = build_default_skill_registry(data_dir=data_dir)
+            doc = reg.load("conflict-audit")
+            self.assertIsNotNone(doc)
+            self.assertEqual(doc.metadata.source_tier, "team")
+            self.assertIn("团队财务口径", doc.body)
+            self.assertIsNotNone(reg.load("release-playbook"))
+
+            # Static-First Prefix Cache invariant: changing server_time_cst, catalog, and recent_turns
+            # MUST preserve an identical long static prefix containing all core rules & L1 Skill index.
+            p1 = _build_system_prompt(
+                catalog=[{"id": "p1", "name": "项目A", "role": "member"}],
+                server_time_cst="2026-12-29 10:00:01 CST",
+                knowledge_at_cst=None,
+                recent_turns=[{"question": "旧问题1", "answer": "旧答复1", "project_ids": ["p1"], "status": "answered"}],
+                skill_registry=reg,
+            )
+            p2 = _build_system_prompt(
+                catalog=[{"id": "p2", "name": "项目B", "role": "owner"}],
+                server_time_cst="2026-12-29 11:30:45 CST",
+                knowledge_at_cst="2026-12-01 CST",
+                recent_turns=[{"question": "旧问题2", "answer": "旧答复2", "project_ids": ["p2"], "status": "answered"}],
+                skill_registry=reg,
+            )
+            marker = "\n\n当前时间（CST）："
+            self.assertIn(marker, p1)
+            self.assertIn(marker, p2)
+            prefix1 = p1.split(marker, 1)[0]
+            prefix2 = p2.split(marker, 1)[0]
+            self.assertEqual(prefix1, prefix2)
+            self.assertIn("【核心规则与显式终态协议】", prefix1)
+            self.assertIn("【按需专业 Skill 目录（L1 渐进披露）】", prefix1)
+            self.assertIn("release-playbook", prefix1)
+
 
 if __name__ == "__main__":
     unittest.main()

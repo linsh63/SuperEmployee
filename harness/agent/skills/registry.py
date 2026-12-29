@@ -233,10 +233,19 @@ class SkillRegistry:
 
 def build_default_skill_registry(
     *,
+    data_dir: Path | None = None,
     extra_dirs: list[tuple[Path, Literal["builtin", "team", "project"]]] | None = None,
 ) -> SkillRegistry:
     registry = SkillRegistry()
     registry.register_directory(BUILTIN_SKILLS_DIR, source_tier="builtin")
+    if data_dir is not None:
+        registry.register_directory(Path(data_dir) / "skills", source_tier="team")
+    env_dirs = os.environ.get("HARNESS_TEAM_SKILLS_DIR", "").strip()
+    if env_dirs:
+        for raw in env_dirs.split(os.pathsep):
+            cleaned = raw.strip()
+            if cleaned:
+                registry.register_directory(Path(cleaned), source_tier="team")
     for path, tier in extra_dirs or ():
         registry.register_directory(path, source_tier=tier)
     return registry
