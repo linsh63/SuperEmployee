@@ -114,10 +114,33 @@ def _format_compiled_ledger(
             conn, actor, project_id, "project", query, embedder=embedder, limit=8, snapshot_at=snap[1],
         )
 
-        # Collect active & superseded edges anchored on retrieved chunks or query-matched entities.
+        # Prioritize query-matched entities + their 1-hop linked entities FIRST so relevant
+        # superseded/active chains are never crowded out by unrelated clauses on multi-fact chunks!
+        seed_ent_ids: list[str] = [ent["id"] for ent in matched_entities]
+        hop1_ent_ids: list[str] = []
+        if seed_ent_ids:
+            sph = ", ".join("?" for _ in seed_ent_ids)
+            for row in conn.execute(
+                f"""
+                SELECT DISTINCT object_entity_id FROM memory_edges
+                WHERE project_id = ? AND visibility = 'project'
+                  AND subject_entity_id IN ({sph})
+                  AND object_entity_id IS NOT NULL
+                  AND authority_status = 'approved' AND expired_at IS NULL
+                LIMIT 12
+                """,
+                (project_id, *seed_ent_ids),
+            ).fetchall():
+                oid = row["object_entity_id"]
+                if oid and oid not in seed_ent_ids and oid not in hop1_ent_ids:
+                    hop1_ent_ids.append(oid)
+
+        priority_ent_ids = [*seed_ent_ids, *hop1_ent_ids]
         seen_edge_ids: set[str] = set()
         superseded_lines: list[str] = []
         active_lines: list[str] = []
+        fallback_superseded: list[str] = []
+        fallback_active: list[str] = []
         active_count = 0
         superseded_count = 0
 
@@ -132,6 +155,55 @@ def _format_compiled_ledger(
             ).fetchone()
             return f" [SUPERSEDES prior: {row['value_text']}]" if row and row["value_text"] else ""
 
+        def _replacement_for(old_eid: str) -> tuple[str, str] | None:
+            row = conn.execute(
+                """
+                SELECT value_text, fact_text FROM memory_edges
+                WHERE supersedes_edge_id = ? AND authority_status = 'approved' AND expired_at IS NULL
+                ORDER BY valid_at DESC LIMIT 1
+                """,
+                (old_eid,),
+            ).fetchone()
+            return (row["value_text"], row["fact_text"]) if row else None
+
+        # 1) Query-matched & 1-hop linked entity states (both superseded and active) first.
+        if priority_ent_ids:
+            pph = ", ".join("?" for _ in priority_ent_ids)
+            ent_rows = conn.execute(
+                f"""
+                SELECT e.*, subj.name AS subject_name
+                FROM memory_edges AS e
+                JOIN memory_entities AS subj ON subj.id = e.subject_entity_id
+                WHERE e.project_id = ? AND e.visibility = 'project'
+                  AND e.subject_entity_id IN ({pph})
+                  AND e.authority_status IN ('approved', 'superseded')
+                  AND e.valid_at <= ?
+                ORDER BY CASE e.authority_status WHEN 'approved' THEN 0 ELSE 1 END, e.valid_at DESC
+                LIMIT 36
+                """,
+                (project_id, *priority_ent_ids, snap[1]),
+            ).fetchall()
+            for erow in ent_rows:
+                eid = erow["id"]
+                if eid in seen_edge_ids:
+                    continue
+                seen_edge_ids.add(eid)
+                cond = f" [condition: {erow['condition_text']}]" if erow["condition_text"] else ""
+                if erow["authority_status"] == "superseded" or erow["expired_at"] is not None:
+                    superseded_count += 1
+                    rep = _replacement_for(eid)
+                    rep_note = f" -> REPLACED BY: {rep[0]} ({rep[1]})" if rep else ""
+                    superseded_lines.append(
+                        f"- [SUPERSEDED] {erow['subject_name']} | {erow['relation']} = {erow['value_text']}{cond}{rep_note}"
+                    )
+                else:
+                    active_count += 1
+                    active_lines.append(
+                        f"- [ACTIVE] {erow['subject_name']} | {erow['relation']} = {erow['value_text']}{cond}{_prior_note(eid)}"
+                    )
+
+        # 2) Remaining chunk-anchored edges only as secondary fallback if budget allows.
+        query_terms = set(service._terms(query))
         for edges in edge_map.values():
             for edge in edges:
                 eid = edge["edge_id"]
@@ -140,35 +212,24 @@ def _format_compiled_ledger(
                 seen_edge_ids.add(eid)
                 status = edge.get("effective_status") or edge.get("authority_status")
                 cond = f" [condition: {edge['condition']}]" if edge.get("condition") else ""
+                subj_norm = normalize_key(f"{edge.get('subject') or ''} {edge.get('object') or ''}")
+                is_q_rel = any(len(t) >= 2 and t in subj_norm for t in query_terms)
                 if status == "superseded":
                     superseded_count += 1
                     rep = edge.get("replacement")
                     rep_note = f" -> REPLACED BY: {rep['value']} ({rep.get('fact') or ''})" if rep else ""
-                    superseded_lines.append(
-                        f"- [SUPERSEDED] {edge['subject']} | {edge['relation']} = {edge['value']}{cond}{rep_note}"
-                    )
+                    line = f"- [SUPERSEDED] {edge['subject']} | {edge['relation']} = {edge['value']}{cond}{rep_note}"
+                    (superseded_lines if is_q_rel else fallback_superseded).append(line)
                 elif status in ("active", "approved"):
                     active_count += 1
-                    active_lines.append(
-                        f"- [ACTIVE] {edge['subject']} | {edge['relation']} = {edge['value']}{cond}{_prior_note(eid)}"
-                    )
-
-        for ent in matched_entities:
-            for st in ent.get("active_states") or ():
-                eid = st["edge_id"]
-                if eid in seen_edge_ids:
-                    continue
-                seen_edge_ids.add(eid)
-                active_count += 1
-                cond = f" [condition: {st['condition']}]" if st.get("condition") else ""
-                active_lines.append(
-                    f"- [ACTIVE] {ent['name']} | {st['relation']} = {st['value']}{cond}{_prior_note(eid)}"
-                )
+                    line = f"- [ACTIVE] {edge['subject']} | {edge['relation']} = {edge['value']}{cond}{_prior_note(eid)}"
+                    (active_lines if is_q_rel else fallback_active).append(line)
 
     lines: list[str] = []
-    if superseded_lines or active_lines:
+    ordered = [*active_lines[:16], *superseded_lines[:12], *fallback_superseded[:4], *fallback_active[:4]]
+    if ordered:
         lines.append("[Verified Semantic State Ledger (Pre-Compiled Write-Side Memory)]")
-        for line in [*superseded_lines[:12], *active_lines[:18]]:
+        for line in ordered:
             candidate = "\n".join([*lines, line])
             if len(candidate) > max_chars:
                 break
@@ -181,11 +242,12 @@ def _format_compiled_ledger(
 
 def _format_governance_chunk(item: dict) -> str:
     """Format a retrieved evidence chunk with production governance status tags."""
-    gov_status = item.get("governance_status") or ""
+    gov = item.get("governance") if isinstance(item.get("governance"), dict) else {}
+    gov_status = gov.get("status") or item.get("governance_status") or ""
     header_bits = [f"[{item.get('name') or item['id']}]"]
     if gov_status == "superseded":
-        rep = item.get("governance_replacement") or {}
-        rep_val = rep.get("value") or rep.get("fact") or ""
+        clauses = gov.get("superseded_clauses") or []
+        rep_val = (clauses[0].get("replaced_by_value") or clauses[0].get("replaced_by_fact") or "") if clauses else ""
         header_bits.append(f"[GOVERNANCE: SUPERSEDED -> latest: {rep_val}]" if rep_val else "[GOVERNANCE: SUPERSEDED]")
     elif gov_status == "partial_superseded":
         header_bits.append("[GOVERNANCE: PARTIAL_SUPERSEDED]")
@@ -459,6 +521,7 @@ class ScenarioWriteCompiler:
                 rel_end = max(rel_start, ce - header_prefix_len)
                 g_start = sess["context_char_start"] + rel_start
                 g_end = min(sess["context_char_end"], sess["context_char_start"] + rel_end)
+            gov = item.get("governance") if isinstance(item.get("governance"), dict) else {}
             contexts_out.append({
                 "id": item["id"],
                 "source_id": item.get("source_id"),
@@ -468,8 +531,8 @@ class ScenarioWriteCompiler:
                 "char_end": g_end,
                 "text": block,
                 "raw_body": item["text"],
-                "governance_status": item.get("governance_status"),
-                "governance_promoted": bool(item.get("governance_promoted")),
+                "governance_status": gov.get("status") or item.get("governance_status"),
+                "governance_promoted": bool(item["id"] in (diag.get("promoted_replacement_ids") or ()) or item.get("governance_promoted")),
             })
 
         parts = [ledger_text, *formatted_blocks] if ledger_text else formatted_blocks

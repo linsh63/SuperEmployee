@@ -1106,6 +1106,96 @@ class WriteSideSemanticUpgradeTDDTests(unittest.TestCase):
         domains = {r["domain"] for r in res_owner.data.get("role_memories") or []}
         self.assertEqual(domains, {"发版运维", "预算终审"})
 
+    def test_governance_rag_query_scoped_multi_clause_chunk_prevents_unrelated_hijack(self):
+        """Multi-clause doc: unrelated superseded clause must NOT hijack Rank #1; asked superseded clause MUST promote."""
+        import os
+
+        # One meeting-minutes document contains TWO distinct topics in the same chunk:
+        #   Topic 1 (stays active): 满减券档位 = 满300减50
+        #   Topic 2 (gets superseded later): 总部办公地址 = 北京中关村 -> 上海张江
+        s_meeting = self._add_source(
+            self.project_a,
+            "综合会议纪要.md",
+            "本次会议确定两项事项：1. 618满减券档位为满300减50。2. 总部办公地址位于北京中关村。",
+        )
+        self.mem.record_assertions(
+            self.owner,
+            self.project_a,
+            s_meeting,
+            [
+                {
+                    "subject": "618满减券档位",
+                    "subject_type": "policy",
+                    "relation": "tiers",
+                    "value": "满300减50",
+                    "quote": "618满减券档位为满300减50。",
+                },
+                {
+                    "subject": "总部办公地址",
+                    "subject_type": "location",
+                    "relation": "current_address",
+                    "value": "北京中关村",
+                    "quote": "总部办公地址位于北京中关村。",
+                },
+            ],
+        )
+        self._tick(120)
+
+        # Later update supersedes ONLY 总部办公地址 (unrelated to 618满减券档位!)
+        s_move = self._add_source(self.project_a, "搬迁通知.md", "最新通知：总部办公地址已变更为上海张江。")
+        self.mem.record_assertions(
+            self.owner,
+            self.project_a,
+            s_move,
+            [
+                {
+                    "subject": "总部办公地址",
+                    "subject_type": "location",
+                    "relation": "current_address",
+                    "value": "上海张江",
+                    "quote": "总部办公地址已变更为上海张江。",
+                }
+            ],
+        )
+
+        with self.store.database.connect() as conn:
+            snap = (self.store.database.revision(conn), self.now + 60.0)
+
+        prev_gov = os.environ.get("HARNESS_GOVERNANCE_RAG")
+        prev_mem = os.environ.get("HARNESS_CHAT_MEMORY_CONTEXT")
+        os.environ["HARNESS_GOVERNANCE_RAG"] = "1"
+        os.environ["HARNESS_CHAT_MEMORY_CONTEXT"] = "1"
+        try:
+            # Query 1: Ask about the ACTIVE topic (618满减券档位)
+            # -> 综合会议纪要 MUST stay Rank #1 and 搬迁通知 MUST NOT hijack Rank #1!
+            ev_coupon, _diag1 = self.retriever.search(
+                self.member, [self.project_a], "618满减券档位是多少", limit=5, snapshot=snap
+            )
+            self.assertTrue(ev_coupon)
+            self.assertEqual(ev_coupon[0]["source_id"], s_meeting)
+            self.assertNotEqual((ev_coupon[0].get("governance") or {}).get("status"), "superseded")
+
+            # Query 2: Ask about the SUPERSEDED topic (总部办公地址)
+            # -> 搬迁通知 (上海张江) MUST be promoted to Rank #1 above 综合会议纪要 (北京中关村),
+            #    and 综合会议纪要 MUST be marked superseded for this query!
+            ev_addr, _diag2 = self.retriever.search(
+                self.member, [self.project_a], "总部办公地址在哪里", limit=5, snapshot=snap
+            )
+            self.assertTrue(ev_addr)
+            self.assertEqual(ev_addr[0]["source_id"], s_move)
+            old_item = next((it for it in ev_addr if it["source_id"] == s_meeting), None)
+            self.assertIsNotNone(old_item)
+            self.assertEqual((old_item.get("governance") or {}).get("status"), "superseded")
+        finally:
+            if prev_gov is None:
+                os.environ.pop("HARNESS_GOVERNANCE_RAG", None)
+            else:
+                os.environ["HARNESS_GOVERNANCE_RAG"] = prev_gov
+            if prev_mem is None:
+                os.environ.pop("HARNESS_CHAT_MEMORY_CONTEXT", None)
+            else:
+                os.environ["HARNESS_CHAT_MEMORY_CONTEXT"] = prev_mem
+
 
 if __name__ == "__main__":
     unittest.main()

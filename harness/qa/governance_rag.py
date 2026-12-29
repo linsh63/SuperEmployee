@@ -6,7 +6,7 @@ import json
 import os
 
 from harness.operating_memory.catalog import CanonicalCatalog
-from harness.operating_memory.service import OperatingMemoryService
+from harness.operating_memory.service import OperatingMemoryService, normalize_key
 from .memory_slot import memory_context_enabled
 
 
@@ -92,6 +92,25 @@ def _chunks_from_visible_sources(connection, sources: list[dict]) -> list[str]:
     return _chunks_for_sources(connection, source_ids, explicit)
 
 
+def _edge_matches_query(
+    edge: dict,
+    *,
+    query_entity_ids: set[str] | None,
+    query_terms: set[str] | None,
+) -> bool:
+    """Check whether an operating-memory edge relates to the user's query (entities or subject/object terms)."""
+    if query_entity_ids is None and query_terms is None:
+        return True
+    if query_entity_ids:
+        if edge.get("subject_entity_id") in query_entity_ids or edge.get("object_entity_id") in query_entity_ids:
+            return True
+    if query_terms:
+        ent_text = normalize_key(f"{edge.get('subject') or ''} {edge.get('object') or ''}")
+        if ent_text and any(len(t) >= 2 and t in ent_text for t in query_terms):
+            return True
+    return False
+
+
 def expand_graph_candidates(
     connection,
     store,
@@ -107,6 +126,7 @@ def expand_graph_candidates(
     embedder=None,
     role_ceiling: dict[str, str] | None = None,
     max_extra: int = MAX_GRAPH_EXTRA_CHUNKS,
+    out_query_entity_ids: set[str] | None = None,
 ) -> tuple[list[str], dict[str, dict]]:
     """Expand main RAG candidate pool along 0-2 hop causal/entity links strictly inside authorized scope."""
     snap_revision, snap_at = snapshot
@@ -147,6 +167,10 @@ def expand_graph_candidates(
         if len(seeds) >= MAX_GRAPH_SEED_ENTITIES:
             break
 
+    direct_query_seed_ids = set(seeds.keys())
+    if out_query_entity_ids is not None:
+        out_query_entity_ids.update(direct_query_seed_ids)
+
     # Also seed from entities anchored directly on base retrieval chunks.
     if base_chunk_ids and len(seeds) < MAX_GRAPH_SEED_ENTITIES:
         base_edges = catalog.find_edges_by_chunks(
@@ -184,7 +208,7 @@ def expand_graph_candidates(
     from harness.operating_memory.batch import VisibleEdges, joined_edges
     access=VisibleEdges(connection,actor['id'],snapshot_revision=snap_revision,source_scope=(scope_sql,scope_args))
     visited=set()
-    frontier={eid:(pid,vis,name,None,[]) for eid,(pid,vis,name) in seeds.items()}
+    frontier={eid:(pid,vis,name,None,[],eid in direct_query_seed_ids) for eid,(pid,vis,name) in seeds.items()}
     for hop in range(3):
         if not frontier:break
         ids=list(frontier)[:MAX_GRAPH_SEED_ENTITIES if hop==0 else 16]
@@ -197,7 +221,7 @@ def expand_graph_candidates(
                 if eid in by_entity and len(by_entity[eid])<24:by_entity[eid].append(edge)
         following={}
         for eid in ids:
-            pid,vis,name,previous,prior_sources=frontier[eid]
+            pid,vis,name,previous,prior_sources,is_query_origin=frontier[eid]
             visited.add(eid)
             for edge in by_entity[eid]:
                 if edge['project_id']!=pid or edge['visibility']!=vis:continue
@@ -220,7 +244,9 @@ def expand_graph_candidates(
                     nxt=edge['subject_entity_id'];nname=edge['subject_name']
                 else:continue
                 if not nxt or nxt in visited or nxt in following:continue
-                following[nxt]=(pid,vis,nname or '',name,sources)
+                if is_query_origin and out_query_entity_ids is not None:
+                    out_query_entity_ids.add(nxt)
+                following[nxt]=(pid,vis,nname or '',name,sources,is_query_origin)
                 record_candidate(cids,hop+1,{'hop':hop+1,'via_relation':edge['relation'],
                     'from_entity':name,'to_entity':nname or '', '_source_ids':sources})
         frontier=following
@@ -252,6 +278,8 @@ def collect_governance_replacements(
     scope_args: list,
     role_ceiling: dict[str, str] | None = None,
     max_replacements: int = MAX_REPLACEMENT_CHUNKS,
+    query_entity_ids: set[str] | None = None,
+    query_terms: set[str] | None = None,
 ) -> tuple[dict[str, list[dict]], list[str]]:
     """Inspect governance edges bound to candidate chunks and pull authorized replacement/upstream chunks."""
     if not candidate_chunk_ids or not _has_project_edges(connection, projects, snapshot[0]):
@@ -270,27 +298,38 @@ def collect_governance_replacements(
     if not edge_map:
         return {}, []
 
+    query_scoped = query_entity_ids is not None or query_terms is not None
     existing = set(candidate_chunk_ids)
-    needed: list[str] = []
+    needed_priority: list[str] = []
+    needed_fallback: list[str] = []
     for edges in edge_map.values():
+        non_proposed = [e for e in edges if e.get("effective_status") != "proposed"]
+        pure_obsolete = bool(non_proposed) and all(
+            e.get("effective_status") in ("superseded", "expired_ttl") for e in non_proposed
+        ) and len(non_proposed) <= 2
         for ed in edges:
+            is_rel = _edge_matches_query(ed, query_entity_ids=query_entity_ids, query_terms=query_terms)
+            bucket = needed_priority if (not query_scoped or is_rel) else (needed_fallback if pure_obsolete else None)
             rep = ed.get("replacement")
             if rep:
                 rep_chunks = _chunks_for_sources(connection, rep.get("source_ids") or [], rep.get("chunk_ids") or [])
                 ed["_resolved_replacement_chunks"] = rep_chunks
-                for cid in rep_chunks:
-                    if cid not in existing and cid not in needed:
-                        needed.append(cid)
+                if bucket is not None:
+                    for cid in rep_chunks:
+                        if cid not in existing and cid not in needed_priority and cid not in needed_fallback:
+                            bucket.append(cid)
             stale_by = ed.get("stale_by")
             if stale_by:
                 up_chunks = _chunks_for_sources(
                     connection, stale_by.get("source_ids") or [], stale_by.get("chunk_ids") or []
                 )
                 ed["_resolved_upstream_chunks"] = up_chunks
-                for cid in up_chunks:
-                    if cid not in existing and cid not in needed:
-                        needed.append(cid)
+                if bucket is not None:
+                    for cid in up_chunks:
+                        if cid not in existing and cid not in needed_priority and cid not in needed_fallback:
+                            bucket.append(cid)
 
+    needed = [*needed_priority, *needed_fallback]
     if not needed:
         return edge_map, []
 
@@ -316,6 +355,8 @@ def apply_governance_assembly(
     *,
     graph_reasons: dict[str, dict] | None = None,
     replacement_ids: list[str] | None = None,
+    query_entity_ids: set[str] | None = None,
+    query_terms: set[str] | None = None,
 ) -> tuple[list[dict], dict[str, float], dict]:
     """Deterministically annotate, demote obsolete chunks, and promote authoritative replacements."""
     graph_reasons = graph_reasons or {}
@@ -326,6 +367,7 @@ def apply_governance_assembly(
             "stale_chunk_ids": [],
         }
 
+    query_scoped = query_entity_ids is not None or query_terms is not None
     adjusted = dict(scores)
     present_ids = {item["id"] for item in candidates}
     base_scores = [adjusted.get(item["id"], 0.0) for item in candidates]
@@ -344,11 +386,39 @@ def apply_governance_assembly(
         cid = item["id"]
         # A proposal may be retrieved as a document, but its graph entry must
         # never be advertised as an active authoritative rule.
-        edges = [e for e in (edge_map.get(cid) or []) if e['effective_status']!='proposed']
+        all_edges = [e for e in (edge_map.get(cid) or []) if e['effective_status']!='proposed']
         graph_path = graph_reasons.get(cid)
-        if not edges and not graph_path:
+        if not all_edges and not graph_path:
             enriched.append(item)
             continue
+
+        # Query-scoped governance: on multi-clause chunks, evaluate status & promotions strictly
+        # over edges relevant to the user's query so unrelated superseded clauses never hijack Rank #1.
+        if query_scoped and all_edges:
+            rel_edges = [
+                e for e in all_edges
+                if _edge_matches_query(e, query_entity_ids=query_entity_ids, query_terms=query_terms)
+            ]
+            if rel_edges:
+                edges = rel_edges
+                allow_promotions = True
+            else:
+                # No edge on this chunk matches the query: keep pure single-topic obsolete demotion
+                # (for small obsolete chunks), but never let unrelated clauses hijack promotions!
+                all_obsolete = all(e["effective_status"] in ("superseded", "expired_ttl") for e in all_edges)
+                if all_obsolete and len(all_edges) <= 2:
+                    edges = all_edges
+                    allow_promotions = float(adjusted.get(cid, 0.0)) >= (top_base_score * 0.85)
+                else:
+                    edges = [e for e in all_edges if e["effective_status"] == "active"] or []
+                    allow_promotions = False
+                    if not edges and not graph_path:
+                        enriched.append(item)
+                        continue
+        else:
+            edges = all_edges
+            allow_promotions = True
+
         chunk_gov_sources: list[str] = list(dict.fromkeys(sid for edge in edges for sid in edge.get('source_ids',())))
         if graph_path:chunk_gov_sources.extend(graph_path.get('_source_ids') or ())
 
@@ -421,7 +491,7 @@ def apply_governance_assembly(
                     chunk_gov_sources.extend(rep.get("source_ids") or ())
                 clauses.append(clause)
             gov["superseded_clauses"] = clauses
-            if rep_chunk_ids:
+            if rep_chunk_ids and allow_promotions:
                 dedup_reps = list(dict.fromkeys(rep_chunk_ids))
                 gov["replacement_chunk_ids"] = dedup_reps
                 promoted_replacement_ids.extend(dedup_reps)
@@ -462,7 +532,7 @@ def apply_governance_assembly(
                     chunk_gov_sources.extend(up.get("source_ids") or ())
                 s_clauses.append(clause)
             gov["stale_clauses"] = s_clauses
-            if upstream_chunk_ids:
+            if upstream_chunk_ids and allow_promotions:
                 dedup_ups = list(dict.fromkeys(upstream_chunk_ids))
                 gov["upstream_chunk_ids"] = dedup_ups
                 pair_floor = old_score * UPSTREAM_PAIR_RATIO

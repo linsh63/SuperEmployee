@@ -595,7 +595,11 @@ class SQLiteRetriever:
                     governance_rag_enabled,
                 )
                 gov_active = governance_rag_enabled()
+            query_entity_ids: set[str] = set()
+            query_terms: set[str] | None = None
             if gov_active:
+                from harness.operating_memory.service import OperatingMemoryService
+                query_terms = set(OperatingMemoryService(self.store)._terms(query))
                 graph_expanded_ids, graph_reasons = expand_graph_candidates(
                     connection,
                     self.store,
@@ -609,6 +613,7 @@ class SQLiteRetriever:
                     scope_args=args,
                     embedder=self.embedder,
                     role_ceiling=role_ceiling,
+                    out_query_entity_ids=query_entity_ids,
                 )
                 if graph_expanded_ids:
                     base_top = max(scores.values(), default=0.5)
@@ -630,6 +635,8 @@ class SQLiteRetriever:
                     scope_sql=scope,
                     scope_args=args,
                     role_ceiling=role_ceiling,
+                    query_entity_ids=query_entity_ids,
+                    query_terms=query_terms,
                 )
                 if replacement_ids:
                     base_top = max(scores.values(), default=0.5)
@@ -676,6 +683,8 @@ class SQLiteRetriever:
                 edge_map,
                 graph_reasons=graph_reasons,
                 replacement_ids=replacement_ids,
+                query_entity_ids=query_entity_ids,
+                query_terms=query_terms,
             )
         rerank_error = (getattr(self.reranker, "last_error", None)
                         if shortlist_ids and not reranked and os.environ.get("HARNESS_DISABLE_RERANK") != "1"
