@@ -168,6 +168,7 @@ def _format_compiled_ledger(
 
         # 1) Query-matched & 1-hop linked entity states (both superseded and active) first.
         if priority_ent_ids:
+            ent_rank = {eid: idx for idx, eid in enumerate(priority_ent_ids)}
             pph = ", ".join("?" for _ in priority_ent_ids)
             ent_rows = conn.execute(
                 f"""
@@ -178,12 +179,17 @@ def _format_compiled_ledger(
                   AND e.subject_entity_id IN ({pph})
                   AND e.authority_status IN ('approved', 'superseded')
                   AND e.valid_at <= ?
-                ORDER BY CASE e.authority_status WHEN 'approved' THEN 0 ELSE 1 END, e.valid_at DESC
-                LIMIT 36
                 """,
                 (project_id, *priority_ent_ids, snap[1]),
             ).fetchall()
-            for erow in ent_rows:
+            ent_rows.sort(
+                key=lambda r: (
+                    ent_rank.get(r["subject_entity_id"], 999),
+                    0 if (r["authority_status"] == "approved" and r["expired_at"] is None) else 1,
+                    -float(r["valid_at"] or 0.0),
+                )
+            )
+            for erow in ent_rows[:36]:
                 eid = erow["id"]
                 if eid in seen_edge_ids:
                     continue
