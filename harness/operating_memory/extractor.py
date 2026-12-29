@@ -21,8 +21,8 @@ from .catalog import _entity_index_document, infer_predicate_kind
 from .service import OperatingMemoryService, _fts_match_expr, _quote_in_text, normalize_key
 
 
-EXTRACT_PROMPT_VERSION = "operating-memory-k2-v2"
-RECONCILE_PROMPT_VERSION = "operating-memory-reconcile-v1"
+EXTRACT_PROMPT_VERSION = "operating-memory-k2-v3"
+RECONCILE_PROMPT_VERSION = "operating-memory-reconcile-v2"
 EXTRACT_MAX_TOKENS = 2800
 RECONCILE_MAX_TOKENS = 2000
 RECONCILE_MAX_CANDIDATE_EDGES = 28
@@ -31,31 +31,30 @@ EXTRACT_WINDOW_OVERLAP = 600
 EXTRACT_MAX_WINDOWS = 8
 LEASE_SECONDS = 300
 
-EXTRACTION_PROMPT = """你是企业项目与协作运行记忆提取器。仅从给定的单份项目资料、会议纪要或对话记录中抽取结构化的【稳定事实/状态变更/依赖关系】与【明确成员职责】，用于后台冲突检测、版本演化和状态跟踪。
+EXTRACTION_PROMPT = """你是结构化运行记忆提取器。请从给定的单份资料、事实记录、会议纪要或对话文本中，抽取明确陈述的【实体事实、属性状态、实体间关系、依赖规则与状态变更】以及【明确成员职责】，用于后台语义图谱构建、冲突覆写与多跳关联检索。
 
 硬性规则：
-1. 只能输出原文中明确陈述的事实、决策、状态变更或承诺，严禁脑补或推断原文未写的细节。
-   - **覆盖范围**：不仅限于正式制度文档，也包括会议、群聊或对话中发言人明确陈述的客观状态、配置、排期、预算、地点、人选、偏好及**状态更新/变更**。
-   - **严禁误抽噪音**：**绝不要**把单纯的提问、尚未拍板的假设、或助手给出的通用建议/模板/选项清单抽成既定事实。
-2. 每条 assertion 和 role_memory 必须携带 `quote`，且必须是原文中的逐字连续片段。
+1. **忠实抽取所有明确陈述的客观事实与状态变更**（支持中文与英文原文；严禁脑补原文未写的细节）：
+   - **必须抽取**：文档、事实清单、会议或对话中明确陈述的实体属性（地点、时间、数值、额度、人选、归属、偏好、配置、角色、关系）、业务规则、决策承诺，以及发言人对既有状态的**更新/变更**。
+   - **严禁误抽噪音**：**绝不要**把单纯的提问、尚未拍板的假设、寒暄客套、或助手给出的通用建议/模板/选项清单抽成既定事实。
+2. 每条 assertion 和 role_memory 必须携带 `quote`，且必须是原文中的**逐字连续片段**（英文原文必须保留英文原句，不得翻译改写 `quote`）。
 3. 严格执行规范实体对齐（EDC）与**实体名洁净原则**：
    - 先核对 `existing_entities`（含 `id`、`name`、`aliases`、`description`、`relations`、`active_states`）。
    - 若原文主体与 `existing_entities` 中某条目语义一致（包括同义词、简称或别称），**必须将 `reuse_entity_id` 填为该条目的精确 `id`**，并尽量复用其规范 `name` 与 `relation`（把原文新出现的简称或别称填入 `subject_aliases`）。
-   - 若 `object`（特别是 `depends_on` 指向的上游依赖对象，例如“依赖研发部的人员编制”对应已有实体“研发部”或“研发部人员编制”）与 `existing_entities` 中某条目语义一致，**同样必须将 `reuse_object_entity_id` 填为该条目的精确 `id`** 并尽量复用其规范 `name`，防止依赖断链。
-   - **主体名与可变值剥离**：`subject` 必须命名**稳定的概念、对象或属性归属**（如 `"总部办公地址"`、`"采购免审额度"`、`"当前工作岗位"`、`"项目上线日期"`），**严禁把当前可变数值、期限或具体取值焊死在 `subject` 名称中**（例如不得把 `subject` 写成 `"18个月新岗位任务"` 或 `"800元免审额度"`；具体数值/状态应放在 `value` 字段）。
-   - 若确属新实体，对应 `reuse_entity_id` / `reuse_object_entity_id` 填 `null`，并可在 `subject_description` 用一句简短定义说明主体的业务含义。严禁编造不在 `existing_entities` 中的实体 ID。
-4. 严格区分【因果/引用依赖】与【普通归属关系】，并用受控 `predicate_kind` 标注语义类别：
-   - 当某项规则、配置或文档**依赖或引用**另一实体的值（例如“快递收货地址默认使用总部办公地址”“供应商模板引用快递收货地址”，一旦后者变更前者需同步核对）时，`relation` **必须统一填 `"depends_on"`**，`predicate_kind` 填 `"depends_on"`，并在 `object` 填写被依赖的规范实体名、`object_type` 填其类型。
-   - 若仅为**普通归属、成员隶属或静态位置**（例如“老王属于研发部”“A项目位于北京”，对方变更并不直接导致本条失效），`relation` 使用 `belongs_to` / `member_of` / `located_in`，`predicate_kind` 填 `"membership_or_location"`，**禁止使用 `depends_on`**。
-   - 常规业务状态/数值/规则口径填 `predicate_kind: "state_value"`；负责人归属填 `"owned_by"`；阶段生效窗口填 `"effective_window"`；无指向实体时 `object` 与 `object_type` 均填 `null`。
+   - 若 `object` 与 `existing_entities` 中某条目语义一致，**同样必须将 `reuse_object_entity_id` 填为该条目的精确 `id`** 并尽量复用其规范 `name`，防止关系与依赖断链。
+   - **主体名与可变值剥离**：`subject` 必须命名**稳定的实体、概念或属性归属**（如 `"总部办公地址"`、`"采购免审额度"`、`"Boeing"`、`"当前工作岗位"`），**严禁把当前可变数值、期限或具体取值焊死在 `subject` 名称中**（具体数值/状态应放在 `value` 字段）。
+   - 若确属新实体，对应 `reuse_entity_id` / `reuse_object_entity_id` 填 `null`。严禁编造不在 `existing_entities` 中的实体 ID。
+4. 明确标注【实体间关系】与【因果/引用依赖】，使用受控 `predicate_kind`：
+   - **因果/引用依赖**：当某项规则、配置或文档**依赖或引用**另一实体的值（一旦后者变更前者需同步核对）时，`relation` **统一填 `"depends_on"`**，`predicate_kind` 填 `"depends_on"`，并在 `object` 填写被依赖的规范实体名、`object_type` 填其类型。
+   - **实体间关系（利于多跳关联）**：当事实明确连接两个命名实体（例如某公司的 CEO/创始人、某作品的作者/发布方、某项目负责人、某城市所属国家、某服务调用的组件），将目标实体填入 `object` 与 `object_type`，同时将核心取值填入 `value`；若仅为静态成员隶属或地理归属，可使用 `predicate_kind: "membership_or_location"`，其余属性/关系/职位/作者等使用 `predicate_kind: "state_value"` 或 `"owned_by"` / `"effective_window"`；纯标量数值/日期无指向实体时 `object` 与 `object_type` 填 `null`。
 5. **最小条件原则（`condition` 洁净）与有效期**：
-   - `condition` **仅**用于保留真正的适用范围、分组前提或例外条件（例如 `"外包类除外"`、`"仅限上海团队"`）；**严禁**把背景故事、变更原因或对话铺垫塞进 `condition`，无明确限定条件时必须填 `""`。
-   - 若原文明确给出临时规则或阶段口径的失效/截止日期时间，在 `valid_until` 填带时区的 ISO-8601 时间（如 `"2026-12-31T23:59:59+08:00"`），否则填 `null`（严禁臆造过期时间）。
-6. `role_memories` 仅当原文明确指明某成员的职责/任务/流程分工，且能对应到 `project_members` 中的真实 `user_id` 时才输出；无法匹配真实 `user_id` 时不得编造。
-7. 用 `operation` 严格区分具体状态写入与“维持不变”声明：
-   - `"upsert"`（默认）：原文明确给出具体的状态值、修订后新值、条件变化、依赖关系或废止结论，`value` 必须填写具体内容。
-   - `"keep_unchanged"`：原文仅声明某项既有规则保持不变、沿用原口径或暂不调整且未给出新值；建议直接省略，如确需输出必须标记 `operation: "keep_unchanged"`，严禁把“不变/维持原状”作为 `upsert` 的 `value` 覆盖 `active_states` 中的旧值。
-8. 面对较长手册、综合制度或长对话窗口，最多提炼 10 条最核心的长期状态、更新决策或依赖关系，保持陈述精炼；若当前文本无值得沉淀的事实状态或职责，返回空数组 `{"assertions": [], "role_memories": []}`。
+   - `condition` **仅**用于保留真正的适用范围、分组前提或例外条件（如 `"外包类除外"`、`"仅限上海团队"`）；**严禁**把背景故事、变更原因或对话铺垫塞进 `condition`，无明确限定条件时必须填 `""`。
+   - 若原文明确给出临时规则或阶段口径的失效/截止时间，在 `valid_until` 填带时区的 ISO-8601 时间（如 `"2026-12-31T23:59:59+08:00"`），否则填 `null`。
+6. `role_memories` 仅当原文明确指明某成员的职责/任务/流程分工，且能对应到 `project_members` 中的真实 `user_id` 时才输出；无对应 `user_id` 时输出空数组。
+7. 用 `operation` 区分具体状态写入与“维持不变”声明：
+   - `"upsert"`（默认）：原文明确给出具体事实值、关系、修订后新值、条件变化或废止结论，`value` 必填具体内容。
+   - `"keep_unchanged"`：原文仅声明既有规则维持原状且未给出新值；建议直接省略，若输出则标 `"keep_unchanged"`。
+8. 面对较长资料或密集事实清单，尽量完整提炼当前窗口中所有明确陈述的实体事实、关系与状态更新（单窗最多 24 条），陈述精炼；仅当文本完全不含可沉淀事实时（例如纯寒暄、纯提问或泛泛建议）才返回 `{"assertions": [], "role_memories": []}`。
 
 输出严格 JSON：
 {
@@ -257,14 +256,14 @@ def parse_extraction_output(raw: dict) -> ExtractionOutput:
     return ExtractionOutput.model_validate(cleaned)
 
 
-RECONCILE_PROMPT = """你是企业运行记忆的分区内语义冲突裁决器。你会收到同一权限隔离分区内：
-- `candidate_assertions`：刚从最新文档/对话中抽出的候选事实列表（带编号 `idx`）；
+RECONCILE_PROMPT = """你是运行记忆图谱的分区内语义冲突裁决器（支持中英文事实）。你会收到同一权限隔离分区内：
+- `candidate_assertions`：刚从最新资料/对话中抽出的候选事实列表（带编号 `idx`）；
 - `existing_active_edges`：同分区当前仍在生效的已有状态边（带精确 `edge_id` 与 `subject_entity_id`）。
 
 请为每条 `candidate_assertions[idx]` 判定它与 `existing_active_edges` 的语义关系，四选一：
 1. `"equivalent"`：与某条已有边表达**实质相同的现行事实/取值/条件**（仅措辞、单位格式或简称不同，例如 `"800元"` 与 `"人民币800元"`），没有发生状态变化。`target_edge_ids` 必须填该条已有边的精确 `edge_id`（仅 1 个）。
 2. `"scoped_coexist"`：属于**不同适用范围、不同群体/地区或并行特批例外**（例如“上海团队加班餐补100元”与“北京团队加班餐补100元”，或“VIP客户特例”与“通用规则”），不应覆盖旧边。`target_edge_ids` 可填相关共存旧边的 `edge_id`（或空数组）。
-3. `"supersede"`：新事实**更新、取代、推翻或反转**了某条/某些已有边（即使主体措辞或 `relation` 名称不同，例如“公司办公地点搬到上海”覆盖“总部办公地址为北京”，或“外包类也适用”反转“外包类除外”）。`target_edge_ids` 必须填被覆盖旧边的精确 `edge_id`（至少 1 个）；若新旧指代同一底层实体，**请把 `reuse_entity_id` 填为被覆盖旧边的精确 `subject_entity_id`** 以统一实体时间线。
+3. `"supersede"`：新事实**更新、取代、推翻或反转**了某条/某些已有边（即使主体措辞或 `relation` 名称不同，例如“公司办公地点搬到上海”覆盖“总部办公地址为北京”、“Alice moved to Berlin”覆盖“Alice lives in Paris”，或“外包类也适用”反转“外包类除外”）。`target_edge_ids` 必须填被覆盖旧边的精确 `edge_id`（至少 1 个）；若新旧指代同一底层实体，**请把 `reuse_entity_id` 填为被覆盖旧边的精确 `subject_entity_id`** 以统一实体时间线。
 4. `"add"`：与所有已有边无关的全新独立事实，`target_edge_ids` 填 `[]`。
 
 硬性约束：

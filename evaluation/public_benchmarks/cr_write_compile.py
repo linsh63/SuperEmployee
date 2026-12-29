@@ -29,7 +29,7 @@ from .stale_write_compile import ScenarioWriteCompiler
 
 
 CR_WRITE_COMPILE_PROTOCOL = "cr-write-compile-v1"
-DEFAULT_CR_BATCH_CHARS = 3200
+DEFAULT_CR_BATCH_CHARS = 1200
 _BASE_TS = datetime(2026, 1, 1, 0, 0, tzinfo=timezone.utc).timestamp()
 
 
@@ -113,16 +113,21 @@ def summarize_cr_write_compile(output: Path, plan: dict) -> dict[str, Any]:
 
     for qid in plan["ids"]:
         total += 1
-        meta = id_meta.get(qid, {})
-        g_hop = meta.get("hop", "unknown")
-        g_src = meta.get("source", "unknown")
-        for gkey in (f"hop:{g_hop}", f"source:{g_src}"):
-            by_group[gkey]["total"] += 1
+        meta = dict(id_meta.get(qid, {}))
         cp = pred_dir / f"{digest(qid)}.json"
         if not cp.is_file():
+            g_hop = meta.get("hop", "unknown")
+            g_src = meta.get("source", "unknown")
+            for gkey in (f"hop:{g_hop}", f"source:{g_src}"):
+                by_group[gkey]["total"] += 1
             missing += 1
             continue
         rec = json.loads(cp.read_text(encoding="utf-8"))
+        rec_groups = rec.get("groups") or {}
+        g_hop = rec_groups.get("hop") or meta.get("hop") or "unknown"
+        g_src = rec_groups.get("source") or meta.get("source") or "unknown"
+        for gkey in (f"hop:{g_hop}", f"source:{g_src}"):
+            by_group[gkey]["total"] += 1
         if rec.get("status") != "completed":
             failed += 1
             for gkey in (f"hop:{g_hop}", f"source:{g_src}"):
@@ -148,7 +153,7 @@ def summarize_cr_write_compile(output: Path, plan: dict) -> dict[str, Any]:
     compiled_batches = 0
     failed_batches = 0
     if compile_root.is_dir():
-        for meta_file in sorted(compile_root.glob("*/workspace/compile-state.json")):
+        for meta_file in sorted(compile_root.glob("*/workspace/compile_state.json")):
             st = json.loads(meta_file.read_text(encoding="utf-8"))
             for info in (st.get("sessions") or {}).values():
                 if info.get("status") == "completed":

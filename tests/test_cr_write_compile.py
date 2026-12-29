@@ -129,6 +129,8 @@ class CRWriteCompileTests(unittest.TestCase):
         self.assertEqual(summary["accuracy"], 1.0)
         self.assertEqual(summary["breakdown"]["hop:SH"]["accuracy"], 1.0)
         self.assertEqual(summary["breakdown"]["hop:MH"]["accuracy"], 1.0)
+        self.assertEqual(summary["write_compile"]["compiled_batches"], len(batches))
+        self.assertGreater(summary["write_compile"]["write_tokens"], 0)
         self.assertEqual(summary["write_compile"]["superseded_edges_max"], 1)
         # SH & MH share ONE compiled workspace -> extraction only ran once per batch, not twice!
         self.assertEqual(model.calls.count("extract_operating_memory"), len(batches))
