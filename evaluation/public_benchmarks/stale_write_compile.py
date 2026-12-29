@@ -39,7 +39,11 @@ from typing import Any
 
 from harness.backend.store import BackendStore
 from harness.operating_memory.catalog import CanonicalCatalog, locate_quote_span
-from harness.operating_memory.extractor import EXTRACT_PROMPT_VERSION, OperatingMemoryExtractor
+from harness.operating_memory.extractor import (
+    EXTRACT_PROMPT_VERSION,
+    RECONCILE_PROMPT_VERSION,
+    OperatingMemoryExtractor,
+)
 from harness.operating_memory.service import OperatingMemoryService, normalize_key
 from harness.qa.retrieval import SQLiteRetriever
 from .common import RunStore, atomic_json, digest, environment, freeze
@@ -226,6 +230,7 @@ class ScenarioWriteCompiler:
         state = {
             "protocol": WRITE_COMPILE_PROTOCOL,
             "extract_prompt_version": EXTRACT_PROMPT_VERSION,
+            "reconcile_prompt_version": RECONCILE_PROMPT_VERSION,
             "owner_id": owner["id"],
             "project_id": project["id"],
             "sessions": {},
@@ -531,6 +536,7 @@ def run_write_compile(
         "arm": "write_compile",
         "governance_protocol": WRITE_COMPILE_PROTOCOL,
         "extract_prompt_version": EXTRACT_PROMPT_VERSION,
+        "reconcile_prompt_version": RECONCILE_PROMPT_VERSION,
         "reader": _model_key(model),
         "embedding": _model_key(embedder),
         "reranker": _model_key(reranker),

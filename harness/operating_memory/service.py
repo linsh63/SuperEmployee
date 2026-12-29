@@ -734,6 +734,72 @@ class OperatingMemoryService:
             if (is_unclassified_chat or is_unapproved_proposal) and not verified_publication:
                 authority = "proposed"
 
+            provenance = self._collect_provenance(connection, source, quote)
+
+            # Optional partition-isolated semantic reconciliation hints (always re-verified inside this transaction!).
+            raw_rec_action = raw.get("reconcile_action")
+            reconcile_action = (
+                str(raw_rec_action)
+                if raw_rec_action in ("add", "equivalent", "scoped_coexist", "supersede")
+                else None
+            )
+            raw_target_ids = list(
+                dict.fromkeys(str(eid).strip() for eid in (raw.get("reconcile_target_edge_ids") or ()) if str(eid).strip())
+            )
+            reconcile_evaluated_ids = {
+                str(eid).strip() for eid in (raw.get("reconcile_evaluated_edge_ids") or ()) if str(eid).strip()
+            }
+            verified_reconcile_targets: list[tuple[dict, list[dict]]] = []
+            if reconcile_action and raw_target_ids:
+                tph = ", ".join("?" for _ in raw_target_ids)
+                target_rows = connection.execute(
+                    f"""
+                    SELECT * FROM memory_edges
+                    WHERE id IN ({tph})
+                      AND team_id = ? AND project_id = ? AND visibility = ?
+                      AND authority_status IN ('approved', 'proposed')
+                      AND expired_at IS NULL
+                      AND (valid_until IS NULL OR valid_until > ?)
+                    """,
+                    (*raw_target_ids, team_id, project_id, target_visibility, effective_valid_at),
+                ).fetchall()
+                by_tid = {r["id"]: r for r in target_rows}
+                for tid in raw_target_ids:
+                    trow = by_tid.get(tid)
+                    if trow is None:
+                        continue
+                    tsrc = self._edge_live_system(connection, trow)
+                    if tsrc:
+                        verified_reconcile_targets.append((dict(trow), tsrc))
+
+            # Semantic equivalence short-circuit: merge provenance onto verified same-partition edge with 0 orphan entities.
+            if reconcile_action == "equivalent" and verified_reconcile_targets:
+                matched_equiv = next(
+                    (te for te, _ in verified_reconcile_targets if te["authority_status"] == authority),
+                    None,
+                )
+                if matched_equiv is not None:
+                    for sid, sdig, q in provenance:
+                        self._insert_edge_source(
+                            connection, matched_equiv["id"], sid, sdig, q, now,
+                            primary_source_id=source_id, primary_raw_text=raw_text,
+                        )
+                    self._upsert_entity(
+                        connection,
+                        team_id=team_id,
+                        project_id=project_id,
+                        visibility=target_visibility,
+                        scope_kind=scope_kind,
+                        name=subject_name,
+                        entity_type=entity_type,
+                        aliases=[*(raw.get("subject_aliases") or []), subject_name],
+                        entity_id=matched_equiv["subject_entity_id"],
+                        now=now,
+                    )
+                    sync_entity_fts(connection, matched_equiv["subject_entity_id"], terms_fn=self._terms)
+                    deduped_edges.append(matched_equiv["id"])
+                    continue
+
             subject_ent = self._upsert_entity(
                 connection,
                 team_id=team_id,
@@ -771,8 +837,6 @@ class OperatingMemoryService:
             if edge_valid_until is not None:
                 digest_parts.append(round(edge_valid_until, 3))
             digest = canonical_digest(digest_parts)
-
-            provenance = self._collect_provenance(connection, source, quote)
 
             existing_same = connection.execute(
                 """
@@ -848,9 +912,34 @@ class OperatingMemoryService:
             supersedes_id = None
             edges_to_supersede: list[tuple[dict, list[dict], str]] = []
             pending_contradictions: list[tuple[dict, list[dict]]] = []
+            seen_superseded_ids: set[str] = set()
+            seen_pending_ids: set[str] = set()
+
+            exempt_edge_ids: set[str] = set()
+            if reconcile_action == "scoped_coexist":
+                exempt_edge_ids = {te["id"] for te, _ in verified_reconcile_targets} | reconcile_evaluated_ids
+            elif reconcile_action == "add":
+                exempt_edge_ids = set(reconcile_evaluated_ids)
+            elif reconcile_action == "equivalent":
+                # Proposed assertion semantically matching an approved rule should not emit a bogus contradiction.
+                exempt_edge_ids = {te["id"] for te, _ in verified_reconcile_targets}
 
             if authority == "approved":
+                if reconcile_action == "supersede":
+                    for old_edge, old_sources in verified_reconcile_targets:
+                        if old_edge["id"] in seen_superseded_ids:
+                            continue
+                        old_cond_key = old_edge["condition_key"] or normalize_key(old_edge["condition_text"])
+                        same_val = normalize_key(old_edge["value_text"]) == normalize_key(value_text)
+                        diff_cond = old_cond_key != condition_key
+                        ckind = "condition_conflict" if (same_val and diff_cond) else "direct_override"
+                        edges_to_supersede.append((old_edge, old_sources, ckind))
+                        seen_superseded_ids.add(old_edge["id"])
+                        if supersedes_id is None and old_edge["authority_status"] == "approved":
+                            supersedes_id = old_edge["id"]
                 for old_edge, old_sources in live_priors:
+                    if old_edge["id"] in seen_superseded_ids or old_edge["id"] in exempt_edge_ids:
+                        continue
                     old_cond_key = old_edge["condition_key"] or normalize_key(old_edge["condition_text"])
                     same_val = normalize_key(old_edge["value_text"]) == normalize_key(value_text)
                     diff_cond = old_cond_key != condition_key
@@ -860,11 +949,19 @@ class OperatingMemoryService:
                         continue
                     ckind = "condition_conflict" if (same_val and diff_cond) else "direct_override"
                     edges_to_supersede.append((old_edge, old_sources, ckind))
+                    seen_superseded_ids.add(old_edge["id"])
                     if supersedes_id is None and old_edge["authority_status"] == "approved":
                         supersedes_id = old_edge["id"]
             else:
                 # Proposed edge MUST NEVER invalidate an approved edge.
+                if reconcile_action == "supersede":
+                    for old_edge, old_sources in verified_reconcile_targets:
+                        if old_edge["authority_status"] == "approved" and old_edge["id"] not in seen_pending_ids:
+                            pending_contradictions.append((old_edge, old_sources))
+                            seen_pending_ids.add(old_edge["id"])
                 for old_edge, old_sources in live_priors:
+                    if old_edge["id"] in seen_pending_ids or old_edge["id"] in exempt_edge_ids:
+                        continue
                     old_cond_key = old_edge["condition_key"] or normalize_key(old_edge["condition_text"])
                     same_val = normalize_key(old_edge["value_text"]) == normalize_key(value_text)
                     diff_cond = old_cond_key != condition_key
@@ -874,6 +971,7 @@ class OperatingMemoryService:
                         continue
                     if old_edge["authority_status"] == "approved":
                         pending_contradictions.append((old_edge, old_sources))
+                        seen_pending_ids.add(old_edge["id"])
 
             edge_id = identifier()
             connection.execute(
@@ -1003,19 +1101,30 @@ class OperatingMemoryService:
 
             # 1-2 hop dependency impact detection ("搬家联动快递地址") strictly within the same partition!
             if authority == "approved" and (edges_to_supersede or trigger_review_id or trigger_version_id):
-                impacts = self._detect_dependency_impacts(
-                    connection,
-                    team_id=team_id,
-                    project_id=project_id,
-                    visibility=target_visibility,
-                    trigger_edge_id=edge_id,
-                    trigger_source_id=source_id,
-                    subject_entity=subject_ent,
-                    new_value=value_text,
-                    now=now,
-                    revision=revision,
-                )
-                created_conflicts.extend(impacts)
+                impact_entities: dict[str, dict] = {subject_ent["id"]: subject_ent}
+                for old_edge, _old_sources, _ckind in edges_to_supersede:
+                    oeid = old_edge["subject_entity_id"]
+                    if oeid not in impact_entities:
+                        erow = connection.execute(
+                            "SELECT * FROM memory_entities WHERE id = ? AND team_id = ? AND project_id = ? AND visibility = ?",
+                            (oeid, team_id, project_id, target_visibility),
+                        ).fetchone()
+                        if erow is not None:
+                            impact_entities[oeid] = dict(erow)
+                for impact_ent in impact_entities.values():
+                    impacts = self._detect_dependency_impacts(
+                        connection,
+                        team_id=team_id,
+                        project_id=project_id,
+                        visibility=target_visibility,
+                        trigger_edge_id=edge_id,
+                        trigger_source_id=source_id,
+                        subject_entity=impact_ent,
+                        new_value=value_text,
+                        now=now,
+                        revision=revision,
+                    )
+                    created_conflicts.extend(impacts)
 
             sync_entity_fts(connection, subject_ent["id"], terms_fn=self._terms)
 

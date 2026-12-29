@@ -15,8 +15,9 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from harness.backend.knowledge import iso_time
 from harness.backend.store import SHARED_PROJECT, StoreError
+from harness.backend.teams import directory_profile
 from harness.operating_memory.catalog import CanonicalCatalog
-from harness.operating_memory.service import OperatingMemoryService
+from harness.operating_memory.service import OperatingMemoryService, _fts_match_expr
 from .cancellation import CancellationToken
 
 
@@ -1054,10 +1055,12 @@ def _handle_lookup_entity_memory(ctx: ToolContext, args: LookupEntityMemoryArgs)
     entities_out: list[dict[str, Any]] = []
     conflicts_out: list[dict[str, Any]] = []
     impact_edges_out: list[dict[str, Any]] = []
+    roles_out: list[dict[str, Any]] = []
     disclosed_sources: set[str] = set()
     referenced_chunk_ids: list[str] = []
     seen_entity_ids: set[str] = set()
     seen_conflict_ids: set[str] = set()
+    seen_role_ids: set[str] = set()
 
     with ctx.connect() as conn:
         roles = ctx.effective_roles(conn)
@@ -1262,6 +1265,92 @@ def _handle_lookup_entity_memory(ctx: ToolContext, args: LookupEntityMemoryArgs)
             if len(entities_out) >= args.limit:
                 break
 
+        # Pull active, source-backed project_role_memories strictly within authorized (project, visibility, snapshot).
+        role_candidate_ids: list[str] = []
+        role_expr = _fts_match_expr(service._terms(args.query))
+        if role_expr:
+            pph = ", ".join("?" for _ in requested)
+            for frow in conn.execute(
+                f"""
+                SELECT item_id, project_id, visibility FROM memory_fts
+                WHERE memory_fts MATCH ? AND item_kind = 'role' AND project_id IN ({pph})
+                ORDER BY bm25(memory_fts) ASC
+                LIMIT 16
+                """,
+                (role_expr, *requested),
+            ).fetchall():
+                if frow["visibility"] in service._allowed_visibilities(roles.get(frow["project_id"])):
+                    if frow["item_id"] not in role_candidate_ids:
+                        role_candidate_ids.append(frow["item_id"])
+
+        q_lower = (args.query or "").casefold()
+        broad_role_intent = any(
+            kw in q_lower for kw in ("负责", "职责", "分工", "找谁", "谁管", "谁来", "对接", "owner", "role", "responsib")
+        )
+        if broad_role_intent and len(role_candidate_ids) < 8:
+            for pid in requested:
+                allowed_vis = list(service._allowed_visibilities(roles[pid]))
+                vph = ", ".join("?" for _ in allowed_vis)
+                for rrow in conn.execute(
+                    f"""
+                    SELECT id FROM project_role_memories
+                    WHERE project_id = ? AND visibility IN ({vph})
+                      AND status = 'active' AND expired_at IS NULL
+                      AND created_revision <= ? AND created_at <= ?
+                      AND (expired_revision IS NULL OR expired_revision > ?)
+                    ORDER BY CASE origin WHEN 'user_corrected' THEN 0 ELSE 1 END, updated_at DESC
+                    LIMIT 8
+                    """,
+                    (pid, *allowed_vis, snap_revision, snap_at, snap_revision),
+                ).fetchall():
+                    if rrow["id"] not in role_candidate_ids:
+                        role_candidate_ids.append(rrow["id"])
+
+        for rid in role_candidate_ids:
+            if len(roles_out) >= 6:
+                break
+            if rid in seen_role_ids:
+                continue
+            rrow = conn.execute(
+                """
+                SELECT * FROM project_role_memories
+                WHERE id = ? AND status = 'active' AND expired_at IS NULL
+                  AND created_revision <= ? AND created_at <= ?
+                  AND (expired_revision IS NULL OR expired_revision > ?)
+                """,
+                (rid, snap_revision, snap_at, snap_revision),
+            ).fetchone()
+            if rrow is None or rrow["project_id"] not in roles:
+                continue
+            if rrow["visibility"] not in service._allowed_visibilities(roles[rrow["project_id"]]):
+                continue
+            rsources = service._role_sources_visible(
+                conn, ctx.actor["id"], rrow, snapshot_revision=snap_revision
+            )
+            if not rsources:
+                continue
+            seen_role_ids.add(rid)
+            r_src_ids = list(dict.fromkeys(s["source_id"] for s in rsources))
+            disclosed_sources.update(r_src_ids)
+            user_row = conn.execute("SELECT email FROM users WHERE id = ?", (rrow["user_id"],)).fetchone()
+            profile = directory_profile(conn, rrow["user_id"], ctx.team_id or None)
+            member_name = (
+                profile["display_name"]
+                if profile and profile.get("display_name")
+                else (user_row["email"].split("@", 1)[0] if user_row else rrow["user_id"])
+            )
+            roles_out.append({
+                "role_memory_id": rid,
+                "project_id": rrow["project_id"],
+                "user_id": rrow["user_id"],
+                "member_name": member_name,
+                "facet": rrow["facet"],
+                "domain": rrow["domain_key"],
+                "summary": rrow["summary"][:220],
+                "origin": rrow["origin"],
+                "source_ids": r_src_ids,
+            })
+
         # Register underlying evidence chunks so entity-memory claims cite grounded [E#] refs.
         # Fall back to chunk #1 of each disclosed source if chunk_ids_json was empty.
         if disclosed_sources:
@@ -1294,11 +1383,16 @@ def _handle_lookup_entity_memory(ctx: ToolContext, args: LookupEntityMemoryArgs)
         refs = [r for cid in dep.get("chunk_ids", ()) if (r := ctx.ref_for(cid))]
         if refs:
             dep["refs"] = list(dict.fromkeys(refs))
+    for role_item in roles_out:
+        refs = [r for sid in role_item["source_ids"] if (r := ctx.ref_for(f"{sid}:1"))]
+        if refs:
+            role_item["refs"] = list(dict.fromkeys(refs))
 
     marker_ids = tuple(dict.fromkeys([
         *new_ev_ids,
         *(f"memory_entity:{e['entity_id']}" for e in entities_out),
         *(f"memory_conflict:{c['conflict_id']}" for c in conflicts_out),
+        *(f"memory_role:{r['role_memory_id']}" for r in roles_out),
     ]))
     return ToolResult(
         ok=True,
@@ -1307,6 +1401,7 @@ def _handle_lookup_entity_memory(ctx: ToolContext, args: LookupEntityMemoryArgs)
             "entities": entities_out,
             "open_conflicts": conflicts_out[:8],
             "downstream_dependencies": impact_edges_out[:8],
+            "role_memories": roles_out[:6],
         },
         new_evidence_ids=marker_ids,
     )
@@ -1822,7 +1917,7 @@ def build_default_tool_registry() -> ToolRegistry:
     ))
     registry.register(ToolSpec(
         name="lookup_entity_memory",
-        description="查询企业双时态语义记忆图谱：返回实体的当前生效口径、历史 superseded 覆盖链、TTL 有效期、未决冲突及 1-2 跳 depends_on 因果联动影响，并附带可引用的 [E#] 证据编号。",
+        description="查询企业双时态语义记忆图谱与成员职责记忆：返回实体的当前生效口径、历史 superseded 覆盖链、TTL 有效期、未决冲突、1-2 跳 depends_on 因果联动影响及项目成员职责分工（role_memories），并附带可引用的 [E#] 证据编号。",
         args_model=LookupEntityMemoryArgs,
         handler=_handle_lookup_entity_memory,
         concurrency_safe=True,
