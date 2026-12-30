@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime
 import json
+import re
 from time import time
 from typing import Any
 
@@ -13,8 +14,34 @@ from harness.backend.store import StoreError
 from harness.backend.teams import directory_profile
 from harness.governance.views import GovernanceViews
 from harness.operating_memory.catalog import CanonicalCatalog
-from harness.operating_memory.service import OperatingMemoryService
+from harness.operating_memory.service import OperatingMemoryService, normalize_key
 from .auth import AuthContext, KnowledgerAuthError, KnowledgerAuthService
+
+
+_WORD_RE = re.compile(r"[a-z0-9]{2,}|[\u4e00-\u9fff]{2,}", re.IGNORECASE)
+_STOP_TERMS = frozenset({
+    "what", "who", "where", "when", "which", "whose", "whom", "that", "this", "these", "those",
+    "with", "from", "about", "does", "have", "been", "were", "will", "would", "could", "should",
+    "their", "there", "current", "currently", "latest", "according", "based", "tell", "give",
+    "什么", "多少", "哪些", "如何", "怎么", "是否", "最新", "目前", "现在", "当前", "关于", "请问",
+})
+
+
+def _topic_terms(text: str) -> set[str]:
+    terms: set[str] = set()
+    for m in _WORD_RE.findall((text or "").casefold()):
+        if m in _STOP_TERMS:
+            continue
+        if len(m) >= 2 and "\u4e00" <= m[0] <= "\u9fff":
+            # Include both full CJK span and bigrams for robust Chinese matching.
+            terms.add(m)
+            for i in range(len(m) - 1):
+                bg = m[i:i + 2]
+                if bg not in _STOP_TERMS:
+                    terms.add(bg)
+        else:
+            terms.add(m)
+    return terms
 
 
 def _parse_as_of(as_of: str | datetime | None) -> datetime | None:
@@ -253,8 +280,23 @@ class KnowledgerService:
         citation_by_source: dict[str, str] = {}
         evidence_catalog: list[dict[str, Any]] = []
 
-        def _ensure_citation(source_id: str, title: str, excerpt: str, *, chunk_id: str | None = None, gov_status: str = "fresh") -> str:
+        def _ensure_citation(
+            source_id: str,
+            title: str,
+            excerpt: str,
+            *,
+            chunk_id: str | None = None,
+            gov_status: str = "fresh",
+            max_excerpt: int = 1400,
+        ) -> str:
             if source_id in citation_by_source:
+                # Backfill title if earlier entry had an empty title.
+                if title:
+                    existing_cid = citation_by_source[source_id]
+                    for entry in evidence_catalog:
+                        if entry["citation"] == existing_cid and not entry.get("title"):
+                            entry["title"] = title
+                            break
                 return citation_by_source[source_id]
             cid = f"[E{len(evidence_catalog) + 1}]"
             citation_by_source[source_id] = cid
@@ -263,30 +305,38 @@ class KnowledgerService:
                 "source_id": source_id,
                 "chunk_id": chunk_id,
                 "title": title,
-                "excerpt": (excerpt or "")[:400],
+                "excerpt": (excerpt or "")[:max_excerpt],
                 "governance_status": gov_status,
             })
             return cid
 
+        ev_source_ids = {ev["source_id"] for ev in evidence_items if ev.get("source_id")}
+        with self.store.database.connect() as conn:
+            ev_titles = self._source_titles(conn, ev_source_ids)
+
         for ev in evidence_items:
             gov = ev.get("governance") or {}
+            sid = ev["source_id"]
+            title = ev.get("name") or ev.get("source_name") or ev.get("title") or ev_titles.get(sid, "")
             _ensure_citation(
-                ev["source_id"],
-                ev.get("source_name") or ev.get("title") or "",
+                sid,
+                title,
                 ev.get("text") or ev.get("excerpt") or "",
                 chunk_id=ev.get("id") or ev.get("chunk_id"),
                 gov_status=gov.get("status") or "fresh",
+                max_excerpt=1400,
             )
 
         verified_facts: list[dict[str, Any]] = []
         superseded_traps: list[dict[str, Any]] = []
         open_conflicts: list[dict[str, Any]] = []
         stakeholders: list[dict[str, Any]] = []
+        query_terms = _topic_terms(cleaned_topic)
 
         with self.store.database.connect() as conn:
-            # Gather entities from both catalog search and retrieved chunks strictly inside effective_roles.
-            matched_entity_ids: list[str] = []
-            seen_ent: set[str] = set()
+            # Tier 0: Directly query-matched entities (ranked by catalog search relevance).
+            seed_ent_ids: list[str] = []
+            seed_rank: dict[str, int] = {}
             for pid in effective_pids:
                 role = roles[pid]
                 for vis in self.memory._allowed_visibilities(role):
@@ -298,16 +348,82 @@ class KnowledgerService:
                             vis,
                             cleaned_topic,
                             embedder=self.retriever.embedder,
-                            limit=8,
+                            limit=10,
                             snapshot_at=snap_at,
                         )
                     except StoreError:
                         hits = []
                     for ent in hits:
-                        if ent["id"] not in seen_ent:
-                            seen_ent.add(ent["id"])
-                            matched_entity_ids.append(ent["id"])
+                        eid = ent["id"]
+                        if eid not in seed_rank:
+                            seed_rank[eid] = len(seed_ent_ids)
+                            seed_ent_ids.append(eid)
 
+            # Tier 1: 1-hop graph expansion (object_entity_id + value-to-entity alias bridge) for multi-hop recall.
+            hop1_ent_ids: list[str] = []
+            hop1_rank: dict[str, int] = {}
+            if seed_ent_ids:
+                sph = ", ".join("?" for _ in seed_ent_ids[:16])
+                pph = ", ".join("?" for _ in effective_pids)
+                seed_out_rows = conn.execute(
+                    f"""
+                    SELECT id, project_id, visibility, subject_entity_id, object_entity_id, value_text
+                    FROM memory_edges
+                    WHERE project_id IN ({pph})
+                      AND subject_entity_id IN ({sph})
+                      AND authority_status = 'approved'
+                      AND expired_at IS NULL
+                      AND created_revision <= ?
+                      AND valid_at <= ?
+                      AND (invalid_at IS NULL OR invalid_at > ?)
+                    ORDER BY valid_at DESC
+                    LIMIT 64
+                    """,
+                    (*effective_pids, *seed_ent_ids[:16], snap_rev, snap_at, snap_at),
+                ).fetchall()
+                bridge_keys: list[tuple[str, str, str, int]] = []
+                for srow in seed_out_rows:
+                    role = roles.get(srow["project_id"])
+                    if not role or srow["visibility"] not in self.memory._allowed_visibilities(role):
+                        continue
+                    parent_rank = seed_rank.get(srow["subject_entity_id"], 10)
+                    oid = srow["object_entity_id"]
+                    if oid and oid not in seed_rank and oid not in hop1_rank:
+                        hop1_rank[oid] = len(hop1_ent_ids)
+                        hop1_ent_ids.append(oid)
+                    val_key = normalize_key(srow["value_text"] or "")
+                    if 2 <= len(val_key) <= 120:
+                        bridge_keys.append((srow["project_id"], srow["visibility"], val_key, parent_rank))
+                if bridge_keys:
+                    seen_bkeys: set[tuple[str, str, str]] = set()
+                    for bpid, bvis, bkey, _pr in bridge_keys[:40]:
+                        if (bpid, bvis, bkey) in seen_bkeys:
+                            continue
+                        seen_bkeys.add((bpid, bvis, bkey))
+                        b_rows = conn.execute(
+                            """
+                            SELECT id FROM memory_entities
+                            WHERE project_id = ? AND visibility = ? AND canonical_key = ?
+                            UNION
+                            SELECT entity_id AS id FROM memory_entity_aliases
+                            WHERE project_id = ? AND visibility = ? AND alias_key = ?
+                            LIMIT 4
+                            """,
+                            (bpid, bvis, bkey, bpid, bvis, bkey),
+                        ).fetchall()
+                        for br in b_rows:
+                            bid = br["id"]
+                            if bid not in seed_rank and bid not in hop1_rank:
+                                hop1_rank[bid] = len(hop1_ent_ids)
+                                hop1_ent_ids.append(bid)
+                                if len(hop1_ent_ids) >= 20:
+                                    break
+                        if len(hop1_ent_ids) >= 20:
+                            break
+
+            # Tier 2: Edges anchored on directly retrieved (reranked) chunks, preserving chunk rank order.
+            chunk_edge_rank: dict[str, int] = {}
+            chunk_ent_rank: dict[str, int] = {}
             chunk_ids = [ev["id"] for ev in evidence_items if ev.get("id")]
             if chunk_ids:
                 edge_map = self.catalog.find_edges_by_chunks(
@@ -316,19 +432,22 @@ class KnowledgerService:
                     snapshot=(snap_rev, snap_at),
                     role_ceiling=roles,
                 )
-                for edges in edge_map.values():
-                    for ed in edges:
-                        eid = ed.get("subject_entity_id")
-                        if eid and eid not in seen_ent:
-                            seen_ent.add(eid)
-                            matched_entity_ids.append(eid)
+                for c_idx, cid in enumerate(chunk_ids):
+                    for ed in edge_map.get(cid) or ():
+                        ed_id = ed.get("edge_id") or ed.get("id")
+                        if ed_id and ed_id not in chunk_edge_rank:
+                            chunk_edge_rank[ed_id] = c_idx
+                        seid = ed.get("subject_entity_id")
+                        if seid and seid not in seed_rank and seid not in hop1_rank and seid not in chunk_ent_rank:
+                            chunk_ent_rank[seid] = c_idx
 
-            # Query edges for matched entities (or fallback to recent active edges in effective_pids).
-            edge_rows = []
-            if matched_entity_ids:
-                eph = ", ".join("?" for _ in matched_entity_ids[:32])
-                pph = ", ".join("?" for _ in effective_pids)
-                edge_rows = conn.execute(
+            # Fetch candidate edges for Tier 0 + Tier 1 entities AND directly chunk-linked edges.
+            priority_ent_ids = [*seed_ent_ids[:16], *hop1_ent_ids[:20]]
+            raw_edge_by_id: dict[str, Any] = {}
+            pph = ", ".join("?" for _ in effective_pids)
+            if priority_ent_ids:
+                eph = ", ".join("?" for _ in priority_ent_ids)
+                for row in conn.execute(
                     f"""
                     SELECT e.*, subj.name AS subject_name, obj.name AS object_name
                     FROM memory_edges AS e
@@ -339,50 +458,147 @@ class KnowledgerService:
                       AND e.valid_at <= ?
                       AND (e.subject_entity_id IN ({eph}) OR e.object_entity_id IN ({eph}))
                     ORDER BY e.valid_at DESC, e.created_at DESC
-                    LIMIT 64
+                    LIMIT 160
                     """,
-                    (*effective_pids, snap_rev, snap_at, *matched_entity_ids[:32], *matched_entity_ids[:32]),
-                ).fetchall()
+                    (*effective_pids, snap_rev, snap_at, *priority_ent_ids, *priority_ent_ids),
+                ).fetchall():
+                    raw_edge_by_id[row["id"]] = row
 
-            # Preload visible sources for these edges.
+            missing_chunk_eids = [eid for eid in chunk_edge_rank if eid not in raw_edge_by_id][:80]
+            if missing_chunk_eids:
+                cph = ", ".join("?" for _ in missing_chunk_eids)
+                for row in conn.execute(
+                    f"""
+                    SELECT e.*, subj.name AS subject_name, obj.name AS object_name
+                    FROM memory_edges AS e
+                    JOIN memory_entities AS subj ON subj.id = e.subject_entity_id
+                    LEFT JOIN memory_entities AS obj ON obj.id = e.object_entity_id
+                    WHERE e.id IN ({cph})
+                      AND e.project_id IN ({pph})
+                      AND e.created_revision <= ?
+                      AND e.valid_at <= ?
+                    """,
+                    (*missing_chunk_eids, *effective_pids, snap_rev, snap_at),
+                ).fetchall():
+                    raw_edge_by_id[row["id"]] = row
+
+            # Filter every candidate edge through live ACL + visible source provenance.
             visible_edges: dict[str, tuple[Any, list[dict]]] = {}
             all_src_ids: set[str] = set()
-            for row in edge_rows:
+            for eid, row in raw_edge_by_id.items():
                 role = roles.get(row["project_id"])
                 if not role or row["visibility"] not in self.memory._allowed_visibilities(role):
                     continue
-                srcs = self.memory._edge_sources_visible(conn, fresh_actor["id"], row)
+                srcs = self.memory._edge_sources_visible(conn, fresh_actor["id"], row, snapshot_revision=snap_rev)
                 if srcs is None:
                     continue
-                visible_edges[row["id"]] = (row, srcs)
+                visible_edges[eid] = (row, srcs)
                 for s in srcs:
                     all_src_ids.add(s["source_id"])
 
-            # Also look up replacement edges for any superseded edge.
+            # Direct visible replacement lookup for ANY superseded edge (never silently dropped by slice cap!).
             replacement_by_old: dict[str, tuple[Any, list[dict]]] = {}
-            for eid, (row, srcs) in visible_edges.items():
+            for eid, (row, srcs) in list(visible_edges.items()):
                 old_id = row["supersedes_edge_id"]
                 if old_id and row["authority_status"] == "approved" and row["expired_at"] is None:
                     replacement_by_old[old_id] = (row, srcs)
+
+            for eid, (row, _srcs) in list(visible_edges.items()):
+                if eid in replacement_by_old:
+                    continue
+                is_old = (
+                    (row["invalid_at"] is not None and row["invalid_at"] <= snap_at)
+                    or (row["authority_status"] == "superseded" and row["invalid_at"] is None)
+                )
+                if not is_old:
+                    continue
+                rep_row = conn.execute(
+                    f"""
+                    SELECT e.*, subj.name AS subject_name, obj.name AS object_name
+                    FROM memory_edges AS e
+                    JOIN memory_entities AS subj ON subj.id = e.subject_entity_id
+                    LEFT JOIN memory_entities AS obj ON obj.id = e.object_entity_id
+                    WHERE e.supersedes_edge_id = ?
+                      AND e.project_id IN ({pph})
+                      AND e.authority_status = 'approved'
+                      AND e.expired_at IS NULL
+                      AND e.created_revision <= ?
+                      AND e.valid_at <= ?
+                    ORDER BY e.valid_at DESC, e.created_at DESC
+                    LIMIT 1
+                    """,
+                    (eid, *effective_pids, snap_rev, snap_at),
+                ).fetchone()
+                if rep_row is None:
+                    continue
+                rep_role = roles.get(rep_row["project_id"])
+                if not rep_role or rep_row["visibility"] not in self.memory._allowed_visibilities(rep_role):
+                    continue
+                rep_srcs = self.memory._edge_sources_visible(conn, fresh_actor["id"], rep_row, snapshot_revision=snap_rev)
+                if rep_srcs is None:
+                    continue
+                replacement_by_old[eid] = (rep_row, rep_srcs)
+                if rep_row["id"] not in visible_edges:
+                    visible_edges[rep_row["id"]] = (rep_row, rep_srcs)
+                    for s in rep_srcs:
+                        all_src_ids.add(s["source_id"])
+
+            # Propagate high relevance rank from superseded old edges to their live replacement edges.
+            boosted_rank: dict[str, float] = {}
+            for old_eid, (rep_row, _rep_srcs) in replacement_by_old.items():
+                if old_eid in chunk_edge_rank:
+                    prev = boosted_rank.get(rep_row["id"], 0.0)
+                    boosted_rank[rep_row["id"]] = max(prev, 240.0 - 10.0 * chunk_edge_rank[old_eid])
+
+            def _edge_relevance(eid: str, row: Any) -> tuple[float, float]:
+                subj_id = row["subject_entity_id"]
+                obj_id = row["object_entity_id"]
+                base = boosted_rank.get(eid, 0.0)
+                if subj_id in seed_rank:
+                    base = max(base, 300.0 - 12.0 * seed_rank[subj_id])
+                elif obj_id and obj_id in seed_rank:
+                    base = max(base, 245.0 - 10.0 * seed_rank[obj_id])
+                elif subj_id in hop1_rank:
+                    base = max(base, 230.0 - 6.0 * hop1_rank[subj_id])
+                if eid in chunk_edge_rank:
+                    base = max(base, 210.0 - 10.0 * chunk_edge_rank[eid])
+                elif subj_id in chunk_ent_rank:
+                    base = max(base, 130.0 - 8.0 * chunk_ent_rank[subj_id])
+                if query_terms:
+                    edge_terms = _topic_terms(
+                        f"{row['subject_name']} {row['relation']} {row['value_text']} {row['fact_text']}"
+                    )
+                    overlap = len(query_terms & edge_terms)
+                    if overlap:
+                        base += min(70.0, 22.0 * overlap)
+                return (base, float(row["valid_at"] or 0.0))
+
+            ordered_visible = sorted(
+                visible_edges.items(),
+                key=lambda kv: _edge_relevance(kv[0], kv[1][0]),
+                reverse=True,
+            )
 
             titles = self._source_titles(conn, all_src_ids)
             seen_fact_keys: set[tuple] = set()
             seen_trap_keys: set[tuple] = set()
 
-            for eid, (row, srcs) in visible_edges.items():
+            for eid, (row, srcs) in ordered_visible:
                 primary_src = srcs[0]
                 src_id = primary_src["source_id"]
                 src_title = titles.get(src_id, "")
                 quote = primary_src.get("quote") or row["fact_text"] or ""
 
                 is_superseded = (
-                    row["authority_status"] == "superseded"
-                    or (row["invalid_at"] is not None and row["invalid_at"] <= snap_at)
+                    (row["invalid_at"] is not None and row["invalid_at"] <= snap_at)
+                    or (row["authority_status"] == "superseded" and row["invalid_at"] is None)
                     or eid in replacement_by_old
                 )
                 is_expired_ttl = row["valid_until"] is not None and row["valid_until"] <= snap_at
 
                 if is_superseded:
+                    if len(superseded_traps) >= 12:
+                        continue
                     rep = replacement_by_old.get(eid)
                     if rep is None:
                         # Never disclose a hidden/unauthorized replacement.
@@ -391,7 +607,7 @@ class KnowledgerService:
                     rep_src_id = rep_srcs[0]["source_id"]
                     rep_cit = _ensure_citation(
                         rep_src_id, titles.get(rep_src_id, ""), rep_srcs[0].get("quote") or rep_row["fact_text"],
-                        gov_status="fresh",
+                        gov_status="fresh", max_excerpt=600,
                     )
                     tkey = (row["subject_name"], row["relation"], row["value_text"], rep_row["value_text"])
                     if tkey not in seen_trap_keys:
@@ -409,28 +625,32 @@ class KnowledgerService:
                     continue
 
                 if is_expired_ttl:
-                    superseded_traps.append({
-                        "subject": row["subject_name"],
-                        "relation": row["relation"],
-                        "obsolete_value": row["value_text"],
-                        "replaced_by": None,
-                        "obsolete_source": src_title,
-                        "warning": f"临时口径「{row['subject_name']}={row['value_text']}」已超过有效期（{iso_time(row['valid_until'])}）。",
-                    })
+                    if len(superseded_traps) < 12:
+                        superseded_traps.append({
+                            "subject": row["subject_name"],
+                            "relation": row["relation"],
+                            "obsolete_value": row["value_text"],
+                            "replaced_by": None,
+                            "obsolete_source": src_title,
+                            "warning": f"临时口径「{row['subject_name']}={row['value_text']}」已超过有效期（{iso_time(row['valid_until'])}）。",
+                        })
                     continue
 
                 if row["authority_status"] == "proposed":
-                    open_conflicts.append({
-                        "kind": "pending_proposal",
-                        "subject": row["subject_name"],
-                        "value": row["value_text"],
-                        "source_title": src_title,
-                        "note": "该条为未审批提案，尚未正式生效，引用前请人工确认。",
-                    })
+                    if len(open_conflicts) < 12:
+                        open_conflicts.append({
+                            "kind": "pending_proposal",
+                            "subject": row["subject_name"],
+                            "value": row["value_text"],
+                            "source_title": src_title,
+                            "note": "该条为未审批提案，尚未正式生效，引用前请人工确认。",
+                        })
                     continue
 
                 if row["authority_status"] == "approved" and row["expired_at"] is None:
-                    cit = _ensure_citation(src_id, src_title, quote, gov_status="fresh")
+                    if len(verified_facts) >= 16:
+                        continue
+                    cit = _ensure_citation(src_id, src_title, quote, gov_status="fresh", max_excerpt=600)
                     fkey = (row["subject_name"], row["relation"], row["value_text"], row["condition_text"])
                     if fkey not in seen_fact_keys:
                         seen_fact_keys.add(fkey)
@@ -438,6 +658,7 @@ class KnowledgerService:
                             "subject": row["subject_name"],
                             "relation": row["relation"],
                             "value": row["value_text"],
+                            "fact": row["fact_text"],
                             "condition": row["condition_text"],
                             "authority_status": "approved",
                             "dependency_state": row["dependency_state"],

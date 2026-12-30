@@ -19,9 +19,10 @@ knowledger brief "<主题关键词，如：618大促上线排期与预算>" --pr
 
 ## 五段输出消费规则
 
-1. **`verified_facts`（唯一可采信事实）**：
-   - 所有写入 PPT/文档的日期、金额、规则、阈值必须以此字段为准，并在脚注或备注中标注对应的 `citation`（如 `[E1]`）与 `source_title`。
+1. **`verified_facts`（优先采信的结构化事实）**：
+   - 所有写入 PPT/文档的日期、金额、规则、阈值优先以此字段为准，并在脚注或备注中标注对应的 `citation`（如 `[E1]`）与 `source_title`。
    - 若某条事实 `dependency_state == "stale_recheck"`，需在交付物中标注“上游依赖刚变更，待复核”。
+   - **未编译项目的降级规程**：若 `verified_facts` 为空但 `evidence_catalog` 非空，说明该历史项目尚未执行双时态结构化编译——此时不要直接空白拒答，而应明确说明「当前主题暂无结构化双时态规则台账」，随后按需补调 `knowledger ask` 核实关键数字/时间口径，并基于 `evidence_catalog`（保留 `[E#]` 与文档标题）整理参考提纲。
 2. **`superseded_traps`（旧口径黑名单 — 严禁沿用！）**：
    - 列表中每一条都是已被新决议覆盖或超过 TTL 有效期的旧口径（含 `obsolete_value` 与 `replaced_by`）。
    - **硬性规则**：即使你在其他旧文档或群聊中看到了 `obsolete_value`，也绝对禁止写入最终 PPT/文档；必要时在修订说明中注明“已由旧口径更新为新口径”。

@@ -41,7 +41,7 @@ knowledger auth login --server <SERVER_URL> --device-code <DEVICE_CODE> --json
 
 | 用户场景 | 推荐命令 | 消费要点 |
 |---|---|---|
-| 做 PPT / 写方案 / 汇总专题底稿 | `knowledger brief "<主题>" --json` | 以 `verified_facts` 为唯一准绳；**严禁沿用 `superseded_traps` 中的旧口径**；`open_conflicts` 标为待确认；附带 `[E#]` 与 `stakeholders`。 |
+| 做 PPT / 写方案 / 汇总专题底稿 | `knowledger brief "<主题>" --json` | 优先以 `verified_facts` 为准，**严禁沿用 `superseded_traps` 中的旧口径**，`open_conflicts` 标为待确认；若老项目尚未编译双时态规则（`verified_facts` 为空但 `evidence_catalog` 非空），先明确注明「该主题暂无结构化规则台账」，再基于 `evidence_catalog` 并补调 `knowledger ask` 核实关键口径后给出带 `[E#]` 提纲。 |
 | 核实某条具体规则、数字、截止时间或历史口径 | `knowledger ask "<问题>" [--as-of <ISO带时区>] --json` | 保留 `[E#]` 引用；若 `status == "insufficient_evidence"` 严禁脑补；关注 `superseded_warnings`。 |
 | 浏览与阅读授权项目的 Space 活文档 | `knowledger space list [--query "<词>"] --json`<br>`knowledger space read <ITEM_ID> --json` | 先看 `governance_status`；若为 `superseded / stale_recheck / expired_ttl / has_conflicts`，必须提示 `governance_warnings` 并结合 `brief/ask` 核对最新口径。 |
 | 巡检当前有哪些过时或冲突文档 | `knowledger governance stale --json` | 仅提示清单与风险点，引导用户回到工作台处理修订与升版。 |

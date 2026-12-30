@@ -869,6 +869,83 @@ class KnowledgerMCPAndCLITDDTests(unittest.TestCase):
                 self.assertTrue(blocked_call["isError"])
                 self.assertEqual(blocked_call["structuredContent"]["error_code"], "unknown_tool")
 
+    def test_get_verified_brief_relevance_ranking_1hop_bridge_and_non_empty_titles(self):
+        # Seed a 2-hop chain: 618大促网关 -> 负责组(增长中台组) -> 审批阈值(200万)
+        # Plus 30 newer unrelated noise assertions that MUST NOT crowd out the target facts!
+        self.now += 60.0
+        src_hop = self._add_space_doc(
+            self.proj_a,
+            "618网关架构.md",
+            "618大促网关由增长中台组负责维护。增长中台组的灰度审批阈值为 200万。",
+        )
+        self.mem.record_assertions(
+            self.owner,
+            self.proj_a,
+            src_hop["source_id"],
+            [
+                {
+                    "subject": "618大促网关",
+                    "subject_type": "resource",
+                    "relation": "owned_by",
+                    "value": "增长中台组",
+                    "object_name": "增长中台组",
+                    "object_type": "organization",
+                    "quote": "618大促网关由增长中台组负责维护",
+                },
+                {
+                    "subject": "增长中台组",
+                    "subject_type": "organization",
+                    "relation": "approval_threshold",
+                    "value": "200万",
+                    "quote": "增长中台组的灰度审批阈值为 200万",
+                },
+            ],
+        )
+        # Add 28 newer unrelated edges so naive ORDER BY valid_at DESC LIMIT 24 would evict 618大促网关 & 增长中台组!
+        self.now += 600.0
+        noise_lines = "\n".join(f"无关巡检项{i:02d}状态为正常{i:02d}。" for i in range(28))
+        src_noise = self._add_space_doc(self.proj_a, "每日巡检日志.md", noise_lines)
+        self.mem.record_assertions(
+            self.owner,
+            self.proj_a,
+            src_noise["source_id"],
+            [
+                {
+                    "subject": f"无关巡检项{i:02d}",
+                    "subject_type": "other",
+                    "relation": "status",
+                    "value": f"正常{i:02d}",
+                    "quote": f"无关巡检项{i:02d}状态为正常{i:02d}。",
+                }
+                for i in range(28)
+            ],
+        )
+
+        tok = self.client.post(
+            "/api/v1/knowledger/auth/tokens",
+            headers={"Authorization": f"Bearer {self.member_session}"},
+            json={"label": "brief-rank-test", "domain": "all", "project_ids": [self.proj_a]},
+        ).json()["data"]["access_token"]
+
+        res = self.client.post(
+            "/api/v1/knowledger/brief",
+            headers={"Authorization": f"Bearer {tok}"},
+            json={"topic": "618大促网关的灰度审批阈值是多少？", "project_ids": [self.proj_a]},
+        )
+        self.assertEqual(res.status_code, 200, res.text)
+        brief = res.json()["data"]
+
+        # 1. Every evidence_catalog entry MUST have a non-empty title.
+        self.assertTrue(brief["evidence_catalog"])
+        self.assertTrue(all(bool(e.get("title")) for e in brief["evidence_catalog"]), brief["evidence_catalog"])
+
+        # 2. Both hop-0 (618大促网关 -> 增长中台组) AND hop-1 (增长中台组 -> 200万) MUST appear in verified_facts
+        #    and MUST NOT be crowded out by the 28 newer unrelated edges!
+        facts_dump = json.dumps(brief["verified_facts"], ensure_ascii=False)
+        self.assertIn("增长中台组", facts_dump)
+        self.assertIn("200万", facts_dump)
+        self.assertTrue(all("fact" in f for f in brief["verified_facts"]))
+
 
 if __name__ == "__main__":
     unittest.main()
