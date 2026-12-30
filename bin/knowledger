@@ -1,14 +1,25 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Resolve symlinks portably (works on both macOS BSD and GNU/Linux).
+SRC="${BASH_SOURCE[0]}"
+while [[ -L "${SRC}" ]]; do
+  DIR="$(cd -P "$(dirname "${SRC}")" && pwd)"
+  SRC="$(readlink "${SRC}")"
+  [[ "${SRC}" != /* ]] && SRC="${DIR}/${SRC}"
+done
+SCRIPT_DIR="$(cd -P "$(dirname "${SRC}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
-if [[ -x "${REPO_ROOT}/.venv/bin/python" ]]; then
-  PYTHON_BIN="${REPO_ROOT}/.venv/bin/python"
+if [[ -n "${PYTHON_BIN:-}" && -x "${PYTHON_BIN}" ]]; then
+  PY="${PYTHON_BIN}"
+elif [[ -x "${REPO_ROOT}/.venv/bin/python" ]]; then
+  PY="${REPO_ROOT}/.venv/bin/python"
+elif [[ -n "${K3_PYTHON:-}" && -x "${K3_PYTHON}" ]]; then
+  PY="${K3_PYTHON}"
 else
-  PYTHON_BIN="${PYTHON_BIN:-python3}"
+  PY="python3"
 fi
 
 export PYTHONPATH="${REPO_ROOT}${PYTHONPATH:+:${PYTHONPATH}}"
-exec "${PYTHON_BIN}" -m knowledger_cli "$@"
+exec "${PY}" -m knowledger_cli "$@"

@@ -133,11 +133,70 @@ def _http_request(
     return resp.status_code, body
 
 
+class _UrllibResponse:
+    def __init__(self, status_code: int, raw: bytes) -> None:
+        self.status_code = status_code
+        self._raw = raw
+
+    def json(self) -> Any:
+        return json.loads(self._raw.decode("utf-8"))
+
+
+class _UrllibClient:
+    """Zero-dependency stdlib HTTP client so knowledger CLI runs on any stock python3."""
+
+    def __init__(self, timeout: float = 60.0) -> None:
+        self.timeout = timeout
+
+    def request(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: dict[str, str] | None = None,
+        json: Any = None,
+        params: dict[str, Any] | None = None,
+    ) -> _UrllibResponse:
+        import urllib.error
+        import urllib.parse
+        import urllib.request
+
+        if params:
+            pairs: list[tuple[str, str]] = []
+            for k, v in params.items():
+                if isinstance(v, (list, tuple)):
+                    for item in v:
+                        pairs.append((str(k), str(item)))
+                else:
+                    pairs.append((str(k), str(v)))
+            if pairs:
+                sep = "&" if "?" in url else "?"
+                url = f"{url}{sep}{urllib.parse.urlencode(pairs)}"
+        req_headers = dict(headers or {})
+        data: bytes | None = None
+        if json is not None:
+            import json as _json
+            data = _json.dumps(json, ensure_ascii=False).encode("utf-8")
+            req_headers.setdefault("Content-Type", "application/json")
+        req = urllib.request.Request(url, data=data, headers=req_headers, method=method.upper())
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                return _UrllibResponse(resp.status, resp.read())
+        except urllib.error.HTTPError as err:
+            return _UrllibResponse(err.code, err.read())
+
+    def close(self) -> None:
+        return None
+
+
 def _make_client(http_client):
     if http_client is not None:
         return http_client, False
-    import httpx
-    return httpx.Client(timeout=60.0), True
+    try:
+        import httpx
+        return httpx.Client(timeout=60.0), True
+    except ImportError:
+        return _UrllibClient(timeout=60.0), True
 
 
 def _require_auth(args, *, as_json: bool, stdout: TextIO) -> tuple[str, str] | None:
