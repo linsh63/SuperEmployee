@@ -360,5 +360,15 @@ class KnowledgerCollabPPTHostTests(unittest.TestCase):
         self.assertEqual(a.predicate_kind, "other")
 
 
+    def test_llm_client_disables_thinking_for_deepseek_flash(self):
+        from knowledger_collab.llm_client import OpenAICompatLLMClient
+
+        client = OpenAICompatLLMClient("https://api.deepseek.com", "sk-test", "deepseek-flash")
+        self.assertEqual(client._endpoint_url(), "https://api.deepseek.com/chat/completions")
+        body = client._build_request_body("sys", {"a": 1}, max_tokens=4096, temperature=0.2)
+        self.assertEqual(body.get("thinking"), {"type": "disabled"})
+        self.assertEqual(body.get("max_tokens"), 4096)
+
+
 if __name__ == "__main__":
     unittest.main()
