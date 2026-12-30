@@ -3,13 +3,14 @@
 from typing import Annotated, Any, Literal, Optional
 
 from fastapi import APIRouter, Depends, Query, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, ConfigDict, Field
 
 from harness.backend.store import StoreError
 from .auth import AuthContext, KnowledgerAuthError, KnowledgerAuthService
 from .service import KnowledgerService
+from .verify_page import render_verify_page
 
 
 _bearer = HTTPBearer(auto_error=False)
@@ -78,6 +79,12 @@ class KnowledgerBriefInput(BaseModel):
     limit: int = Field(default=8, ge=1, le=16)
 
 
+class KnowledgerProposeInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    item_id: str = Field(min_length=1, max_length=128)
+    reason: str = Field(default="", max_length=500)
+
+
 def knowledger_routes(
     auth: KnowledgerAuthService,
     service: KnowledgerService,
@@ -102,7 +109,15 @@ def knowledger_routes(
         except (KnowledgerAuthError, StoreError) as exc:
             return _err(exc)
 
-    # --- Auth: Split-Flow Device Login & Scoped PAT ---
+    # --- Auth: Split-Flow Device Login, Browser Verify UI & Scoped PAT ---
+
+    @router.get("/auth/verify", response_class=HTMLResponse)
+    def device_verify_page():
+        return HTMLResponse(content=render_verify_page(), headers={"Cache-Control": "no-store"})
+
+    @router.get("/auth/device/info")
+    def device_info(user_code: str = Query(min_length=1, max_length=32)):
+        return _call(lambda: _ok(auth.get_device_info(user_code)))
 
     @router.post("/auth/device/start")
     def device_start(body: DeviceStartInput, request: Request):
@@ -263,6 +278,21 @@ def knowledger_routes(
                 ctx,
                 team_id=team_id,
                 project_ids=project_id,
+                channel="cli",
+            ))
+        return _call(_run)
+
+    @router.post("/governance/propose")
+    def propose_revision(
+        body: KnowledgerProposeInput,
+        credentials: Optional[HTTPAuthorizationCredentials] = Depends(_bearer),
+    ):
+        def _run():
+            ctx = current_auth(credentials)
+            return _ok(service.propose_doc_revision(
+                ctx,
+                body.item_id,
+                reason=body.reason,
                 channel="cli",
             ))
         return _call(_run)

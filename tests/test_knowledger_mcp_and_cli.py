@@ -50,6 +50,14 @@ class _StubQAModel:
         return out
 
     def complete_json(self, task, instructions, data, **kwargs):
+        if task == "compile_space_revision":
+            updates = data.get("updates") or []
+            applied = [u["edge_id"] for u in updates if u.get("edge_id")]
+            return {
+                "summary": "同步最新决议：上线日期更新为 2026-01-15，预算上限更新为 80万。",
+                "proposed_content": "618上线日期为 2026-01-15，预算上限为 80万。发版运维由李明负责。",
+                "applied_edge_ids": applied,
+            }, {"total_tokens": 60}
         if task in ("route", "interpret"):
             pids = data.get("selected_project_ids") or [p["id"] for p in data.get("project_catalog", [])]
             return {"action": "search", "project_ids": pids, "query": data.get("question", "")}, {"total_tokens": 20}
@@ -757,6 +765,121 @@ class KnowledgerMCPAndCLITDDTests(unittest.TestCase):
         self.assertEqual(rc_audit, 0, res_audit)
         self.assertGreaterEqual(len(res_audit["data"]["logs"]), 2)
         self.assertNotIn(tok, json.dumps(res_audit))
+
+    def test_device_verify_browser_page_and_device_info_preview(self):
+        start = self.client.post(
+            "/api/v1/knowledger/auth/device/start",
+            json={"domain": "all", "label": "codex-demo-cli"},
+        )
+        self.assertEqual(start.status_code, 200, start.text)
+        data = start.json()["data"]
+        user_code = data["user_code"]
+        device_code = data["device_code"]
+        self.assertIn(f"/api/v1/knowledger/auth/verify?code={user_code}", data["verification_url"])
+
+        # Built-in browser confirmation page renders cleanly and never leaks device_code.
+        page = self.client.get(f"/api/v1/knowledger/auth/verify?code={user_code}")
+        self.assertEqual(page.status_code, 200)
+        self.assertIn("text/html", page.headers.get("content-type", ""))
+        self.assertIn("Knowledger", page.text)
+        self.assertIn("/api/v1/knowledger/auth/device/approve", page.text)
+        self.assertNotIn(device_code, page.text)
+
+        # Public preview endpoint shows pending status, label, scopes (no secret device_code).
+        info = self.client.get(f"/api/v1/knowledger/auth/device/info?user_code={user_code}")
+        self.assertEqual(info.status_code, 200, info.text)
+        info_data = info.json()["data"]
+        self.assertEqual(info_data["status"], "pending")
+        self.assertEqual(info_data["label"], "codex-demo-cli")
+        self.assertIn("qa:read", info_data["scopes"])
+        self.assertNotIn(device_code, json.dumps(info_data))
+
+        # After browser/session approval, preview reflects approved.
+        ap = self.client.post(
+            "/api/v1/knowledger/auth/device/approve",
+            headers={"Authorization": f"Bearer {self.member_session}"},
+            json={"user_code": user_code, "project_ids": [self.proj_a], "approve": True},
+        )
+        self.assertEqual(ap.status_code, 200, ap.text)
+        info2 = self.client.get(f"/api/v1/knowledger/auth/device/info?user_code={user_code}")
+        self.assertEqual(info2.status_code, 200)
+        self.assertEqual(info2.json()["data"]["status"], "approved")
+
+    def test_cli_governance_propose_enforces_exit_10_gate_scope_and_owner_draft_only(self):
+        from knowledger_cli.cli import EXIT_CONFIRM_REQUIRED, main as cli_main
+
+        def _run_cli(cfg_dir: Path, argv: list[str]) -> tuple[int, dict]:
+            out = io.StringIO()
+            err = io.StringIO()
+            prev = os.environ.get("KNOWLEDGER_CONFIG_DIR")
+            os.environ["KNOWLEDGER_CONFIG_DIR"] = str(cfg_dir)
+            try:
+                rc = cli_main(argv, http_client=self.client, stdout=out, stderr=err)
+            finally:
+                if prev is None:
+                    os.environ.pop("KNOWLEDGER_CONFIG_DIR", None)
+                else:
+                    os.environ["KNOWLEDGER_CONFIG_DIR"] = prev
+            return rc, json.loads(out.getvalue().strip())
+
+        # 1. Read-only owner token (--domain all): without --confirm MUST return exit 10 BEFORE hitting server!
+        ro_tok = self.client.post(
+            "/api/v1/knowledger/auth/tokens",
+            headers={"Authorization": f"Bearer {self.owner_session}"},
+            json={"label": "owner-ro", "domain": "all", "project_ids": [self.proj_a]},
+        ).json()["data"]["access_token"]
+        cfg_ro = self.root / "cli-ro"
+        self.assertEqual(_run_cli(cfg_ro, ["auth", "login", "--server", "http://testserver", "--token", ro_tok, "--json"])[0], 0)
+
+        rc10, res10 = _run_cli(cfg_ro, ["governance", "propose", self.src_old["item_id"], "--json"])
+        self.assertEqual(rc10, EXIT_CONFIRM_REQUIRED, res10)
+        self.assertEqual(res10["error"]["code"], "confirmation_required")
+        self.assertEqual(res10["error"]["exit_code"], 10)
+
+        # 2. With --confirm on read-only token: server returns missing_scope (proposal:write) + hint.
+        rc_ms, res_ms = _run_cli(cfg_ro, ["governance", "propose", self.src_old["item_id"], "--confirm", "--json"])
+        self.assertEqual(rc_ms, 1, res_ms)
+        self.assertEqual(res_ms["error"]["code"], "missing_scope")
+        self.assertEqual(res_ms["error"]["missing_scopes"], ["proposal:write"])
+        self.assertIn("proposal:write", res_ms["error"]["hint"])
+
+        # 3. Member token WITH proposal:write: blocked by live Owner ACL (403 owner_required).
+        mem_w_tok = self.client.post(
+            "/api/v1/knowledger/auth/tokens",
+            headers={"Authorization": f"Bearer {self.member_session}"},
+            json={"label": "mem-write", "scopes": ["proposal:write", "space:read"], "project_ids": [self.proj_a]},
+        ).json()["data"]["access_token"]
+        cfg_mem = self.root / "cli-mem-w"
+        self.assertEqual(_run_cli(cfg_mem, ["auth", "login", "--server", "http://testserver", "--token", mem_w_tok, "--json"])[0], 0)
+        rc_m, res_m = _run_cli(cfg_mem, ["governance", "propose", self.src_old["item_id"], "--confirm", "--json"])
+        self.assertEqual(rc_m, 1, res_m)
+        self.assertIn(res_m["error"]["code"], ("owner_required", "permission_denied"))
+
+        # 4. Owner token WITH proposal:write + --confirm: creates staged draft ONLY (live doc unchanged!).
+        own_w_tok = self.client.post(
+            "/api/v1/knowledger/auth/tokens",
+            headers={"Authorization": f"Bearer {self.owner_session}"},
+            json={"label": "owner-write", "scopes": ["proposal:write", "space:read"], "project_ids": [self.proj_a]},
+        ).json()["data"]["access_token"]
+        cfg_own = self.root / "cli-own-w"
+        self.assertEqual(_run_cli(cfg_own, ["auth", "login", "--server", "http://testserver", "--token", own_w_tok, "--json"])[0], 0)
+        rc_ok, res_ok = _run_cli(
+            cfg_own,
+            ["governance", "propose", self.src_old["item_id"], "--reason", "同步周会最新排期", "--confirm", "--json"],
+        )
+        self.assertEqual(rc_ok, 0, res_ok)
+        self.assertTrue(res_ok["ok"])
+        draft = res_ok["data"]
+        self.assertEqual(draft["status"], "draft")
+        self.assertTrue(draft["draft_id"])
+        self.assertIn("2026-01-15", draft["diff_preview"])
+
+        # Live published Space document MUST remain untouched until human approval!
+        live_after = self.client.get(
+            f"/api/v1/knowledger/space/files/{self.src_old['item_id']}",
+            headers={"Authorization": f"Bearer {own_w_tok}"},
+        ).json()["data"]
+        self.assertIn("2026-01-05", live_after["content"])
 
 
 if __name__ == "__main__":

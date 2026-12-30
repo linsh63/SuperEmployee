@@ -284,7 +284,11 @@ class KnowledgerAuthService:
                 ),
             )
         root = base_url.rstrip("/")
-        verify_url = f"{root}/workbench/?knowledger_code={user_code}" if root else f"/workbench/?knowledger_code={user_code}"
+        verify_url = (
+            f"{root}/api/v1/knowledger/auth/verify?code={user_code}"
+            if root
+            else f"/api/v1/knowledger/auth/verify?code={user_code}"
+        )
         return {
             "device_code": device_code,
             "user_code": user_code,
@@ -294,6 +298,39 @@ class KnowledgerAuthService:
             "label": clean_label,
             "expires_in": DEVICE_CODE_TTL_SECONDS,
             "interval": 3,
+        }
+
+    def get_device_info(self, user_code: str) -> dict[str, Any]:
+        """Return safe public preview metadata for a device user_code (never exposes device_code)."""
+        normalized = str(user_code or "").strip().upper()
+        if not normalized:
+            raise KnowledgerAuthError(422, "invalid_user_code", message="user_code is required.")
+        now = self.clock()
+        with self.store.database.connect(write=True) as conn:
+            row = conn.execute(
+                """
+                SELECT user_code, scopes_json, label, status, created_at, expires_at
+                FROM knowledger_device_codes
+                WHERE user_code = ?
+                """,
+                (normalized,),
+            ).fetchone()
+            if row is None:
+                raise KnowledgerAuthError(404, "device_code_not_found", message="Unknown or expired user_code.")
+            status = row["status"]
+            if status in ("pending", "approved") and row["expires_at"] <= now:
+                conn.execute(
+                    "UPDATE knowledger_device_codes SET status = 'expired' WHERE user_code = ?",
+                    (normalized,),
+                )
+                status = "expired"
+        return {
+            "user_code": row["user_code"],
+            "label": row["label"],
+            "scopes": json.loads(row["scopes_json"]),
+            "status": status,
+            "expires_in": max(0, int(row["expires_at"] - now)),
+            "expired": status == "expired",
         }
 
     def approve_device_flow(

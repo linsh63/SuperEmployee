@@ -34,7 +34,7 @@ description: "Knowledger 认证、身份与路由总控：使用 lark-cli 同款
 knowledger auth login --server <SERVER_URL> --domain all --no-wait --json
 ```
 
-向用户展示返回的 `verification_url` 和 `user_code`，请用户在已登录的 Knowledger / 团队工作台网页端确认授权（并可进一步限定只授权部分项目）。
+向用户展示返回的 `verification_url`（内置浏览器授权确认页 `/api/v1/knowledger/auth/verify?code=...`）和 `user_code`。用户在浏览器中点开链接登录并勾选项目点击「批准授权」即可；若需要为过时文档生成暂存态修订草案（仅项目 Owner），可显式追加 `--scope proposal:write`（`--domain all` 默认仅含只读权限）。
 
 ### Step 2：用户确认后换取作用域令牌
 
