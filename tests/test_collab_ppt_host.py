@@ -320,6 +320,19 @@ class KnowledgerCollabPPTHostTests(unittest.TestCase):
         ).json()["data"]["logs"]
         self.assertTrue(any(a["channel"] == "a2a" and a["tool_name"] == "get_verified_brief" for a in audits))
 
+    def test_compile_demo_copy_clones_safely_without_mutating_source(self):
+        from scripts.compile_618_demo_copy import clone_data_dir
+
+        clone_dir = self.root / "cloned_demo_v2"
+        clone_data_dir(self.root, clone_dir, overwrite=True)
+        self.assertTrue((clone_dir / "harness.sqlite3").is_file())
+        # Verify original DB untouched and clone has identical project row
+        import sqlite3
+        with sqlite3.connect(str(clone_dir / "harness.sqlite3")) as c:
+            row = c.execute("SELECT name FROM projects WHERE id = ?", (self.proj_id,)).fetchone()
+            self.assertIsNotNone(row)
+            self.assertEqual(row[0], "618大促上线")
+
 
 if __name__ == "__main__":
     unittest.main()

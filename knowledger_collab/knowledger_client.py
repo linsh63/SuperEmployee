@@ -8,7 +8,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-from typing import Any, Callable, Literal
+from typing import Any, Callable, Literal, Optional
 import urllib.error
 import urllib.request
 from uuid import uuid4
@@ -38,7 +38,7 @@ def load_saved_credentials(path: str | Path | None = None) -> dict[str, Any]:
         return {}
 
 
-HttpCall = Callable[[str, str, dict[str, str], dict[str, Any] | None, float], tuple[int, dict[str, Any]]]
+HttpCall = Callable[[str, str, dict[str, str], Optional[dict[str, Any]], float], tuple[int, dict[str, Any]]]
 
 
 def _default_urllib_call(
