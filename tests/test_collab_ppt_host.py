@@ -334,5 +334,31 @@ class KnowledgerCollabPPTHostTests(unittest.TestCase):
             self.assertEqual(row[0], "618大促上线")
 
 
+    def test_extractor_coerces_unknown_entity_types_to_other(self):
+        from harness.operating_memory.extractor import parse_extraction_output
+
+        parsed = parse_extraction_output({
+            "assertions": [
+                {
+                    "subject": "618大促活动",
+                    "subject_type": "campaign",
+                    "predicate_kind": "custom_rel",
+                    "relation": "channel",
+                    "object": "微信公众号",
+                    "object_type": "channel",
+                    "value": "站外推文",
+                    "fact": "618大促活动通过微信公众号推文推广",
+                    "quote": "微信公众号推文",
+                }
+            ],
+            "role_memories": [],
+        })
+        self.assertEqual(len(parsed.assertions), 1)
+        a = parsed.assertions[0]
+        self.assertEqual(a.subject_type, "other")
+        self.assertEqual(a.object_type, "other")
+        self.assertEqual(a.predicate_kind, "other")
+
+
 if __name__ == "__main__":
     unittest.main()

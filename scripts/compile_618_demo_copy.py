@@ -17,14 +17,14 @@ from pathlib import Path
 import shutil
 import sqlite3
 import sys
-from time import perf_counter, time
+from time import perf_counter, sleep, time
 from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from harness.backend.store import BackendStore
+from harness.backend.store import BackendStore, StoreError
 from harness.knowledger.auth import KnowledgerAuthService
 from harness.knowledger.service import KnowledgerService
 from harness.operating_memory.extractor import OperatingMemoryExtractor
@@ -108,11 +108,16 @@ def compile_project_demo_copy(
     *,
     project_id: str = DEFAULT_PROJECT_ID,
     overwrite: bool = False,
+    resume: bool = False,
     add_owner_confidential: bool = True,
+    max_retries: int = 2,
     model=None,
     embedder=None,
 ) -> dict:
-    clone_data_dir(source_dir, target_dir, overwrite=overwrite)
+    if not resume:
+        clone_data_dir(source_dir, target_dir, overwrite=overwrite)
+    elif not (target_dir / "harness.sqlite3").is_file():
+        clone_data_dir(source_dir, target_dir, overwrite=overwrite)
 
     if model is None and os.environ.get("DEEPSEEK_API_KEY") and not os.environ.get("DEEPSEEK_MODEL"):
         os.environ["DEEPSEEK_MODEL"] = "deepseek-chat"
@@ -126,25 +131,50 @@ def compile_project_demo_copy(
     store = BackendStore(target_dir)
     qa = AnswerService(store, resolved_model, resolved_embedder)
 
-    # Find project owner & member
+    # Find project owner & member (prefer Feishu-bound accounts / demo-owner & demo-new!)
     with store.database.connect() as conn:
         proj = conn.execute("SELECT id, name FROM projects WHERE id = ?", (project_id,)).fetchone()
         if proj is None:
             raise RuntimeError(f"Project {project_id} not found in {target_dir}")
         owner_row = conn.execute(
-            "SELECT m.user_id, u.email FROM memberships m JOIN users u ON u.id = m.user_id "
-            "WHERE m.project_id = ? AND m.role = 'owner' ORDER BY u.email LIMIT 1",
+            """
+            SELECT m.user_id, u.email,
+                   EXISTS(SELECT 1 FROM team_feishu_identities fi WHERE fi.user_id = m.user_id) AS has_feishu
+            FROM memberships m
+            JOIN users u ON u.id = m.user_id
+            WHERE m.project_id = ? AND m.role = 'owner'
+            ORDER BY
+                CASE WHEN u.email = 'demo-owner@example.com' THEN 0 ELSE 1 END,
+                has_feishu DESC,
+                u.email ASC
+            LIMIT 1
+            """,
             (project_id,),
         ).fetchone()
         if owner_row is None:
             raise RuntimeError(f"No owner found for project {project_id}")
         member_row = conn.execute(
-            "SELECT m.user_id, u.email FROM memberships m JOIN users u ON u.id = m.user_id "
-            "WHERE m.project_id = ? AND m.role = 'member' ORDER BY u.email LIMIT 1",
+            """
+            SELECT m.user_id, u.email,
+                   EXISTS(SELECT 1 FROM team_feishu_identities fi WHERE fi.user_id = m.user_id) AS has_feishu
+            FROM memberships m
+            JOIN users u ON u.id = m.user_id
+            WHERE m.project_id = ? AND m.role = 'member'
+            ORDER BY
+                CASE WHEN u.email = 'demo-new@example.com' THEN 0 ELSE 1 END,
+                has_feishu DESC,
+                u.email ASC
+            LIMIT 1
+            """,
             (project_id,),
         ).fetchone()
         owner_actor = store.actor_by_id(conn, owner_row["user_id"])
         member_actor = store.actor_by_id(conn, member_row["user_id"]) if member_row else None
+        print(
+            f"Project: {proj['name']} ({project_id}) | owner={owner_row['email']} | "
+            f"member={member_row['email'] if member_row else 'none'}",
+            flush=True,
+        )
 
     # Optionally add one realistic owners-only confidential doc for ACL isolation demo
     added_owner_source_id = None
@@ -172,7 +202,7 @@ def compile_project_demo_copy(
         else:
             added_owner_source_id = exists["id"]
 
-    # Gather unique ready sources in chronological order (dedup identical digests)
+    # Gather unique visible ready sources in chronological order (dedup identical digests)
     with store.database.connect() as conn:
         raw_rows = [
             dict(r)
@@ -182,9 +212,19 @@ def compile_project_demo_copy(
                 (project_id,),
             ).fetchall()
         ]
+        visible_rows: list[dict] = []
+        skipped_invisible = 0
+        for row in raw_rows:
+            try:
+                store._source(conn, owner_actor, row["id"])
+                visible_rows.append(row)
+            except StoreError:
+                skipped_invisible += 1
+        if skipped_invisible:
+            print(f"Skipping {skipped_invisible} source(s) not visible to owner {owner_row['email']}", flush=True)
     seen_digests: set[tuple[str, str]] = set()
     ordered_sources: list[tuple[dict, str]] = []
-    for row in raw_rows:
+    for row in visible_rows:
         key = (row["digest"], row["visibility"])
         if key in seen_digests:
             continue
@@ -204,26 +244,68 @@ def compile_project_demo_copy(
     extractor = OperatingMemoryExtractor(
         store, resolved_model, mem_service, clock=_clock, embedder=qa.retriever.embedder
     )
-    # Clear any stale queued/running jobs on the cloned copy so 618 sources execute strictly in order.
+    # Clear any stale queued/running/failed jobs on the cloned copy so 618 sources execute strictly in order.
+    completed_source_ids: set[str] = set()
     with store.database.connect(write=True) as conn:
-        conn.execute("DELETE FROM memory_extract_jobs WHERE status IN ('queued', 'running')")
-        conn.execute(
-            "DELETE FROM memory_extract_jobs WHERE project_id = ? AND trigger_kind = 'manual'",
-            (project_id,),
-        )
+        conn.execute("DELETE FROM memory_extract_jobs WHERE status IN ('queued', 'running', 'failed')")
+        if resume:
+            completed_source_ids = {
+                r["source_id"]
+                for r in conn.execute(
+                    "SELECT source_id FROM memory_extract_jobs WHERE project_id = ? AND status = 'completed'",
+                    (project_id,),
+                ).fetchall()
+            }
+        else:
+            conn.execute(
+                "DELETE FROM memory_extract_jobs WHERE project_id = ? AND trigger_kind = 'manual'",
+                (project_id,),
+            )
 
     compiled_jobs: list[dict] = []
     started_all = perf_counter()
     for idx, (src_row, _txt) in enumerate(ordered_sources, start=1):
         clock_state["t"] += 300.0
+        if resume and src_row["id"] in completed_source_ids:
+            print(
+                f"[{idx:02d}/{len(ordered_sources):02d}] {src_row['visibility']:7s} "
+                f"{src_row['name'][:36]:36s} -> skipped (already completed)",
+                flush=True,
+            )
+            compiled_jobs.append({
+                "index": idx,
+                "source_id": src_row["id"],
+                "name": src_row["name"],
+                "visibility": src_row["visibility"],
+                "status": "completed",
+                "error": None,
+                "seconds": 0.0,
+                "tokens": 0,
+            })
+            continue
+
+        status = "unknown"
+        err = None
+        usage: dict = {}
         t0 = perf_counter()
-        job = extractor.enqueue_manual(owner_actor, project_id, src_row["id"])
-        extractor.process_next()
-        with store.database.connect() as conn:
-            jrow = conn.execute("SELECT * FROM memory_extract_jobs WHERE id = ?", (job["id"],)).fetchone()
-            status = jrow["status"] if jrow else "unknown"
-            err = jrow["error"] if jrow else None
-            usage = json.loads(jrow["usage_json"]) if (jrow and jrow["usage_json"]) else {}
+        attempts_allowed = max(1, int(max_retries) + 1)
+        for attempt in range(1, attempts_allowed + 1):
+            if attempt > 1:
+                with store.database.connect(write=True) as conn:
+                    conn.execute(
+                        "DELETE FROM memory_extract_jobs WHERE source_id = ? AND trigger_kind = 'manual' AND status != 'completed'",
+                        (src_row["id"],),
+                    )
+                sleep(min(3.0, float(attempt)))
+            job = extractor.enqueue_manual(owner_actor, project_id, src_row["id"])
+            extractor.process_next()
+            with store.database.connect() as conn:
+                jrow = conn.execute("SELECT * FROM memory_extract_jobs WHERE id = ?", (job["id"],)).fetchone()
+                status = jrow["status"] if jrow else "unknown"
+                err = jrow["error"] if jrow else None
+                usage = json.loads(jrow["usage_json"]) if (jrow and jrow["usage_json"]) else {}
+            if status == "completed" or not (err and "ModelRequestError" in str(err)):
+                break
         elapsed = round(perf_counter() - t0, 2)
         compiled_jobs.append({
             "index": idx,
@@ -327,6 +409,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--target-dir", default=".local/final-demo-team-v2-compiled")
     parser.add_argument("--project-id", default=DEFAULT_PROJECT_ID)
     parser.add_argument("--overwrite", action="store_true")
+    parser.add_argument("--resume", action="store_true", help="Resume an existing target-dir, retrying only incomplete sources")
     parser.add_argument("--no-owner-confidential", action="store_true")
     args = parser.parse_args(argv)
 
@@ -335,6 +418,7 @@ def main(argv: list[str] | None = None) -> int:
         Path(args.target_dir),
         project_id=args.project_id,
         overwrite=args.overwrite,
+        resume=args.resume,
         add_owner_confidential=not args.no_owner_confidential,
     )
     print("\n=== COMPILE SUMMARY ===")

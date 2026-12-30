@@ -204,6 +204,16 @@ def auto_extract_enabled() -> bool:
     }
 
 
+_VALID_ENTITY_TYPES = frozenset({
+    "policy", "resource", "location", "schedule", "metric",
+    "deliverable", "person", "organization", "other",
+})
+_VALID_PREDICATE_KINDS = frozenset({
+    "state_value", "depends_on", "owned_by",
+    "membership_or_location", "effective_window", "other",
+})
+
+
 class ExtractedAssertion(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -243,6 +253,19 @@ class ExtractedAssertion(BaseModel):
         for field_name in ("value", "condition", "fact"):
             if field_name in out and out[field_name] is not None:
                 out[field_name] = _coerce_text_field(out[field_name], max_len=240)
+        raw_st = out.get("subject_type")
+        if raw_st is None or str(raw_st).strip().lower() not in _VALID_ENTITY_TYPES:
+            out["subject_type"] = "other"
+        else:
+            out["subject_type"] = str(raw_st).strip().lower()
+        raw_ot = out.get("object_type")
+        if raw_ot is not None:
+            norm_ot = str(raw_ot).strip().lower()
+            out["object_type"] = norm_ot if norm_ot in _VALID_ENTITY_TYPES else ("other" if norm_ot else None)
+        raw_pk = out.get("predicate_kind")
+        if raw_pk is not None:
+            norm_pk = str(raw_pk).strip().lower()
+            out["predicate_kind"] = norm_pk if norm_pk in _VALID_PREDICATE_KINDS else ("other" if norm_pk else None)
         if "subject_aliases" in out and out["subject_aliases"] is not None:
             raw_aliases = out["subject_aliases"]
             if isinstance(raw_aliases, str):
