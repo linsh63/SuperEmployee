@@ -114,6 +114,8 @@ def compile_project_demo_copy(
 ) -> dict:
     clone_data_dir(source_dir, target_dir, overwrite=overwrite)
 
+    if model is None and os.environ.get("DEEPSEEK_API_KEY") and not os.environ.get("DEEPSEEK_MODEL"):
+        os.environ["DEEPSEEK_MODEL"] = "deepseek-chat"
     resolved_model = model if model is not None else configured_model()
     if resolved_model is None:
         raise RuntimeError(
@@ -202,6 +204,13 @@ def compile_project_demo_copy(
     extractor = OperatingMemoryExtractor(
         store, resolved_model, mem_service, clock=_clock, embedder=qa.retriever.embedder
     )
+    # Clear any stale queued/running jobs on the cloned copy so 618 sources execute strictly in order.
+    with store.database.connect(write=True) as conn:
+        conn.execute("DELETE FROM memory_extract_jobs WHERE status IN ('queued', 'running')")
+        conn.execute(
+            "DELETE FROM memory_extract_jobs WHERE project_id = ? AND trigger_kind = 'manual'",
+            (project_id,),
+        )
 
     compiled_jobs: list[dict] = []
     started_all = perf_counter()
