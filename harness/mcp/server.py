@@ -76,12 +76,16 @@ class SuperEmployeeMCPServer:
         *,
         qa=None,
         registry: ToolRegistry | None = None,
+        knowledger_auth=None,
+        knowledger_service=None,
     ) -> None:
         self.store = store
         self.retriever = retriever
         self.qa = qa
         self.registry = registry or build_default_tool_registry()
         self.executor = ToolExecutor(self.registry, max_workers=4)
+        self.knowledger_auth = knowledger_auth
+        self.knowledger_service = knowledger_service
 
     def _build_context(
         self,
@@ -90,17 +94,28 @@ class SuperEmployeeMCPServer:
         team_id: str | None = None,
         allow_write_tools: bool = False,
         cancel_token: CancellationToken | None = None,
+        auth_ctx=None,
     ) -> ToolContext:
         with self.store.database.connect() as conn:
-            fresh_actor = self.store.actor_by_id(conn, actor["id"])
-            allowed_projects: frozenset[str] | None = None
-            if team_id:
-                if team_role(conn, team_id, fresh_actor["id"]) is None:
-                    raise StoreError(404, "not_found")
-                allowed_projects = _team_project_ids(conn, team_id)
-            roles = self.store._effective_project_roles(conn, fresh_actor)
-            if allowed_projects is not None:
-                roles = {pid: role for pid, role in roles.items() if pid in allowed_projects}
+            if auth_ctx is not None and self.knowledger_auth is not None:
+                fresh_actor, roles = self.knowledger_auth.effective_roles(
+                    conn, auth_ctx, team_id=team_id,
+                )
+                effective_team = team_id or auth_ctx.team_id
+                allowed_projects = frozenset(roles.keys()) if (
+                    auth_ctx.allowed_projects is not None or effective_team is not None
+                ) else None
+            else:
+                fresh_actor = self.store.actor_by_id(conn, actor["id"])
+                effective_team = team_id
+                allowed_projects = None
+                if team_id:
+                    if team_role(conn, team_id, fresh_actor["id"]) is None:
+                        raise StoreError(404, "not_found")
+                    allowed_projects = _team_project_ids(conn, team_id)
+                roles = self.store._effective_project_roles(conn, fresh_actor)
+                if allowed_projects is not None:
+                    roles = {pid: role for pid, role in roles.items() if pid in allowed_projects}
             revision = self.store.database.revision(conn)
 
         return ToolContext(
@@ -109,11 +124,13 @@ class SuperEmployeeMCPServer:
             actor=fresh_actor,
             snapshot=(revision, time()),
             qa=self.qa,
-            team_id=team_id,
+            team_id=effective_team,
             allowed_projects=allowed_projects,
             role_ceiling=roles,
             cancel_token=cancel_token,
             allow_write_tools=bool(allow_write_tools),
+            auth_ctx=auth_ctx,
+            knowledger=self.knowledger_service,
         )
 
     def handle_message(
@@ -124,6 +141,7 @@ class SuperEmployeeMCPServer:
         team_id: str | None = None,
         allow_write_tools: bool = False,
         cancel_token: CancellationToken | None = None,
+        auth_ctx=None,
     ) -> dict[str, Any] | None:
         """Process one JSON-RPC 2.0 message. Returns None for notifications (no id)."""
         if not isinstance(payload, dict) or payload.get("jsonrpc") != "2.0" or not isinstance(payload.get("method"), str):
@@ -166,12 +184,13 @@ class SuperEmployeeMCPServer:
                     team_id=team_id,
                     allow_write_tools=allow_write_tools,
                     cancel_token=cancel_token,
+                    auth_ctx=auth_ctx,
                 )
             except StoreError as error:
                 return _jsonrpc_error(req_id, -32001, f"Authorization failed: {error.code}")
             tools = [
                 _tool_spec_to_mcp(spec)
-                for spec in self.registry.list_specs(ctx)
+                for spec in self.registry.list_specs(ctx, include_mcp_only=True)
                 if spec.mcp_exposed
             ]
             return _jsonrpc_result(req_id, {"tools": tools})
@@ -192,6 +211,7 @@ class SuperEmployeeMCPServer:
                     team_id=team_id,
                     allow_write_tools=allow_write_tools,
                     cancel_token=cancel_token,
+                    auth_ctx=auth_ctx,
                 )
             except StoreError as error:
                 err_payload = {"ok": False, "error_code": error.code, "error": "无权访问指定团队或身份失效", "retryable": False}
@@ -201,9 +221,45 @@ class SuperEmployeeMCPServer:
                     "isError": True,
                 })
 
+            clean_name = tool_name.strip()
+            spec = self.registry.get(clean_name)
+            if (
+                spec is not None
+                and spec.mcp_exposed
+                and auth_ctx is not None
+                and spec.required_scope
+                and spec.required_scope not in auth_ctx.scopes
+            ):
+                missing = [spec.required_scope]
+                hint = f"knowledger auth login --scope {spec.required_scope} --no-wait --json"
+                if self.knowledger_auth is not None:
+                    self.knowledger_auth.record_audit(
+                        auth_ctx,
+                        channel="mcp",
+                        tool_name=clean_name,
+                        scope_required=spec.required_scope,
+                        team_id=team_id or auth_ctx.team_id,
+                        ok=False,
+                        error_code="missing_scope",
+                        summary={"missing_scopes": missing},
+                    )
+                err_payload = {
+                    "ok": False,
+                    "error_code": "missing_scope",
+                    "error": f"Token is missing required scope '{spec.required_scope}'.",
+                    "missing_scopes": missing,
+                    "hint": hint,
+                    "retryable": False,
+                }
+                return _jsonrpc_result(req_id, {
+                    "content": [{"type": "text", "text": json.dumps(err_payload, ensure_ascii=False)}],
+                    "structuredContent": err_payload,
+                    "isError": True,
+                })
+
             call_item = ToolCallItem(
                 id=str(req_id),
-                name=tool_name.strip(),
+                name=clean_name,
                 arguments=json.dumps(arguments, ensure_ascii=False),
             )
             mcp_allowed = {spec.name for spec in self.registry.all_specs() if spec.mcp_exposed}

@@ -165,6 +165,8 @@ class ToolContext:
     evidence_mode: Literal["governed", "records"] = "records"
     runtime_config: ToolRuntimeConfig = field(default_factory=ToolRuntimeConfig.from_env)
     skill_registry: Any = None
+    auth_ctx: Any = None
+    knowledger: Any = None
     _as_of_box: list[float] = field(default_factory=list, repr=False)
     loaded_skills: list[str] = field(default_factory=list)
     evidence_pool: dict[str, dict] = field(default_factory=dict)
@@ -458,6 +460,8 @@ class ToolSpec:
     max_output_chars: int = 3500
     raw_parameters_schema: dict[str, Any] | None = None
     mcp_exposed: bool = True
+    loop_exposed: bool = True
+    required_scope: str | None = None
     terminal_status: Literal["answered", "clarify", "insufficient_evidence", "conversational", "pending_confirmation"] | None = None
     direct_answer_capable: bool = False
     governed_only: bool = False
@@ -504,13 +508,19 @@ class ToolRegistry:
         *,
         allowed_names: set[str] | None = None,
         has_prior_tool_calls: bool | None = None,
+        include_mcp_only: bool = False,
     ) -> list[ToolSpec]:
         """Layer 1 ACL + protocol phase filtering before sending tool schemas to the LLM."""
         has_owner = None
         visible: list[ToolSpec] = []
         for spec in self._specs.values():
+            if not include_mcp_only and not spec.loop_exposed:
+                continue
             if allowed_names is not None and spec.name not in allowed_names:
                 continue
+            if ctx.auth_ctx is not None and spec.required_scope is not None:
+                if spec.required_scope not in ctx.auth_ctx.scopes:
+                    continue
             if spec.governed_only and ctx.evidence_mode != "governed":
                 continue
             if spec.requires_skill_registry and ctx.skill_registry is None:
@@ -548,6 +558,9 @@ class ToolRegistry:
 
     def check_execution_permission(self, spec: ToolSpec, ctx: ToolContext) -> tuple[bool, str | None]:
         """Layer 2 ACL: re-verify live authorization right before executing any tool call."""
+        if ctx.auth_ctx is not None and spec.required_scope is not None:
+            if spec.required_scope not in ctx.auth_ctx.scopes:
+                return False, f"Token 缺少所需权限 scope '{spec.required_scope}'"
         if spec.governed_only and ctx.evidence_mode != "governed":
             return False, "该控制工具仅在 governed 模式下可用"
         if spec.requires_skill_registry and ctx.skill_registry is None:
@@ -660,6 +673,40 @@ class ReportPendingConfirmationArgs(BaseModel):
 class LoadSkillArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
     name: str = Field(min_length=1, max_length=64, description="要按需加载的 Skill 名称（须来自系统目录中列出的 Skill 列表）")
+
+
+class AskVerifiedKnowledgeArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    question: str = Field(min_length=1, max_length=4000, description="要核实的具体业务问题（如口径、截止时间、审批规则或历史快照）")
+    project_ids: list[str] | None = Field(default=None, max_length=20, description="可选的项目 ID 列表；留空则按当前授权范围检索")
+    team_id: str | None = Field(default=None, max_length=128, description="可选的团队 ID")
+    as_of: str | None = Field(default=None, max_length=64, description="可选的历史时间点（ISO 8601，含时区偏移）")
+    evidence_mode: Literal["governed", "records"] = Field(default="governed", description="问答模式：governed(受治理最新口径) 或 records(仅原始记录)")
+
+
+class GetVerifiedBriefArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    topic: str = Field(min_length=1, max_length=1000, description="需要汇总可信事实的主题（如 618上线日期与预算上限），面向 PPT/文档等外部 Agent")
+    project_ids: list[str] | None = Field(default=None, max_length=20, description="可选的项目 ID 列表；留空则按当前授权范围聚合")
+    team_id: str | None = Field(default=None, max_length=128, description="可选的团队 ID")
+    as_of: str | None = Field(default=None, max_length=64, description="可选的历史时间点（ISO 8601，含时区偏移）")
+    limit: int = Field(default=8, ge=1, le=16, description="检索参考切片上限（1-16）")
+
+
+class ListSpaceFilesArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    team_id: str | None = Field(default=None, max_length=128, description="可选的团队 ID")
+    project_ids: list[str] | None = Field(default=None, max_length=20, description="可选的项目 ID 列表过滤")
+    query: str | None = Field(default=None, max_length=200, description="按标题、标签或来源过滤的关键词")
+    kind: str | None = Field(default=None, max_length=64, description="按类型过滤：document / meeting / group_chat")
+    limit: int = Field(default=30, ge=1, le=100, description="返回文件数量上限（1-100）")
+
+
+class ReadSpaceFileArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    item_id: str = Field(min_length=1, max_length=128, description="Space 文件 item_id（来自 list_space_files）")
+    offset: int = Field(default=0, ge=0, description="起始字符偏移（含）")
+    max_chars: int = Field(default=12000, ge=200, le=40000, description="单次读取最大字符数（200-40000）")
 
 
 # ---------------------------------------------------------------------------
@@ -1878,8 +1925,98 @@ def _handle_load_skill(ctx: ToolContext, args: LoadSkillArgs) -> ToolResult:
     )
 
 
+def _resolve_knowledger_runtime(ctx: ToolContext):
+    from harness.knowledger.auth import AuthContext, KnowledgerAuthService, VALID_SCOPES
+    from harness.knowledger.service import KnowledgerService
+
+    service = ctx.knowledger
+    if service is None:
+        if ctx.qa is None:
+            return None, None
+        auth_svc = KnowledgerAuthService(ctx.store)
+        service = KnowledgerService(ctx.store, ctx.retriever, ctx.qa, auth_svc)
+    auth_ctx = ctx.auth_ctx
+    if auth_ctx is None:
+        auth_ctx = AuthContext(
+            actor=ctx.actor,
+            token_id=None,
+            scopes=VALID_SCOPES,
+            allowed_projects=ctx.allowed_projects,
+            team_id=ctx.team_id,
+            is_scoped_token=False,
+            label="mcp-session",
+        )
+    return service, auth_ctx
+
+
+def _handle_ask_verified_knowledge(ctx: ToolContext, args: AskVerifiedKnowledgeArgs) -> ToolResult:
+    ctx.raise_if_cancelled()
+    service, auth_ctx = _resolve_knowledger_runtime(ctx)
+    if service is None:
+        return ToolResult(ok=False, error_code="service_unavailable", error_message="Knowledger QA 服务未就绪。", retryable=False)
+    data = service.ask_verified_knowledge(
+        auth_ctx,
+        args.question,
+        project_ids=args.project_ids,
+        team_id=args.team_id or ctx.team_id,
+        as_of=args.as_of,
+        evidence_mode=args.evidence_mode,
+        channel="mcp",
+    )
+    return ToolResult(ok=True, data=data)
+
+
+def _handle_get_verified_brief(ctx: ToolContext, args: GetVerifiedBriefArgs) -> ToolResult:
+    ctx.raise_if_cancelled()
+    service, auth_ctx = _resolve_knowledger_runtime(ctx)
+    if service is None:
+        return ToolResult(ok=False, error_code="service_unavailable", error_message="Knowledger Brief 服务未就绪。", retryable=False)
+    data = service.get_verified_brief(
+        auth_ctx,
+        args.topic,
+        project_ids=args.project_ids,
+        team_id=args.team_id or ctx.team_id,
+        as_of=args.as_of,
+        limit=args.limit,
+        channel="mcp",
+    )
+    return ToolResult(ok=True, data=data)
+
+
+def _handle_list_space_files(ctx: ToolContext, args: ListSpaceFilesArgs) -> ToolResult:
+    ctx.raise_if_cancelled()
+    service, auth_ctx = _resolve_knowledger_runtime(ctx)
+    if service is None:
+        return ToolResult(ok=False, error_code="service_unavailable", error_message="Knowledger Space 服务未就绪。", retryable=False)
+    data = service.list_space_files(
+        auth_ctx,
+        team_id=args.team_id or ctx.team_id,
+        project_ids=args.project_ids,
+        query=args.query,
+        kind=args.kind,
+        limit=args.limit,
+        channel="mcp",
+    )
+    return ToolResult(ok=True, data=data)
+
+
+def _handle_read_space_file(ctx: ToolContext, args: ReadSpaceFileArgs) -> ToolResult:
+    ctx.raise_if_cancelled()
+    service, auth_ctx = _resolve_knowledger_runtime(ctx)
+    if service is None:
+        return ToolResult(ok=False, error_code="service_unavailable", error_message="Knowledger Space 服务未就绪。", retryable=False)
+    data = service.read_space_file(
+        auth_ctx,
+        args.item_id,
+        offset=args.offset,
+        max_chars=args.max_chars,
+        channel="mcp",
+    )
+    return ToolResult(ok=True, data=data)
+
+
 def build_default_tool_registry() -> ToolRegistry:
-    """Create the default production registry (6 enterprise MCP tools + loop terminal control tools)."""
+    """Create the default production registry (enterprise MCP tools + Knowledger capabilities + loop control tools)."""
     registry = ToolRegistry()
     registry.register(ToolSpec(
         name="list_authorized_projects",
@@ -1888,6 +2025,7 @@ def build_default_tool_registry() -> ToolRegistry:
         handler=_handle_list_projects,
         concurrency_safe=True,
         read_only=True,
+        required_scope="qa:read",
         direct_answer_capable=False,
         satisfies_grounding=False,
         timeout_s=5.0,
@@ -1900,6 +2038,7 @@ def build_default_tool_registry() -> ToolRegistry:
         handler=_handle_locate_relevant_projects,
         concurrency_safe=True,
         read_only=True,
+        required_scope="qa:read",
         direct_answer_capable=False,
         satisfies_grounding=False,
         timeout_s=10.0,
@@ -1912,6 +2051,7 @@ def build_default_tool_registry() -> ToolRegistry:
         handler=_handle_search_knowledge,
         concurrency_safe=True,
         read_only=True,
+        required_scope="qa:read",
         timeout_s=15.0,
         max_output_chars=5600,
     ))
@@ -1922,6 +2062,7 @@ def build_default_tool_registry() -> ToolRegistry:
         handler=_handle_lookup_entity_memory,
         concurrency_safe=True,
         read_only=True,
+        required_scope="qa:read",
         direct_answer_capable=False,
         timeout_s=10.0,
         max_output_chars=3600,
@@ -1933,6 +2074,7 @@ def build_default_tool_registry() -> ToolRegistry:
         handler=_handle_read_source_section,
         concurrency_safe=True,
         read_only=True,
+        required_scope="qa:read",
         timeout_s=8.0,
         max_output_chars=4500,
     ))
@@ -1943,6 +2085,7 @@ def build_default_tool_registry() -> ToolRegistry:
         handler=_handle_list_stale_docs,
         concurrency_safe=True,
         read_only=True,
+        required_scope="governance:read",
         direct_answer_capable=True,
         timeout_s=10.0,
         max_output_chars=3000,
@@ -1955,9 +2098,62 @@ def build_default_tool_registry() -> ToolRegistry:
         concurrency_safe=False,
         read_only=False,
         requires_owner=True,
+        required_scope="proposal:write",
         direct_answer_capable=True,
         timeout_s=45.0,
         max_output_chars=3000,
+    ))
+    registry.register(ToolSpec(
+        name="ask_verified_knowledge",
+        description="【Knowledger 可信问答】调用受权限与双时态治理护栏保护的企业知识库问答，返回带 [E#] 引用与过时口径预警的可信结论，依据不足时明确拒答。",
+        args_model=AskVerifiedKnowledgeArgs,
+        handler=_handle_ask_verified_knowledge,
+        concurrency_safe=True,
+        read_only=True,
+        mcp_exposed=True,
+        loop_exposed=False,
+        required_scope="qa:read",
+        timeout_s=45.0,
+        max_output_chars=24000,
+    ))
+    registry.register(ToolSpec(
+        name="get_verified_brief",
+        description="【Knowledger 可信事实简报】面向 PPT/文档/方案等外部 Agent，零额外 LLM 成本聚合指定主题的最新生效事实（verified_facts）、严禁沿用的已失效旧口径（superseded_traps）、未决冲突（open_conflicts）、相关负责人（stakeholders）及 [E#] 证据目录。",
+        args_model=GetVerifiedBriefArgs,
+        handler=_handle_get_verified_brief,
+        concurrency_safe=True,
+        read_only=True,
+        mcp_exposed=True,
+        loop_exposed=False,
+        required_scope="brief:read",
+        timeout_s=20.0,
+        max_output_chars=24000,
+    ))
+    registry.register(ToolSpec(
+        name="list_space_files",
+        description="【Knowledger Space 目录】按当前令牌与实时项目权限列出可访问的 Space 文档/会议纪要/群记录，并标注每份文档的实时治理状态（fresh / superseded / stale_recheck / expired_ttl / has_conflicts）。",
+        args_model=ListSpaceFilesArgs,
+        handler=_handle_list_space_files,
+        concurrency_safe=True,
+        read_only=True,
+        mcp_exposed=True,
+        loop_exposed=False,
+        required_scope="space:read",
+        timeout_s=15.0,
+        max_output_chars=24000,
+    ))
+    registry.register(ToolSpec(
+        name="read_space_file",
+        description="【Knowledger Space 正文读取】按权限读取指定 Space 文件的文本内容（支持 offset/max_chars 分段），同时附带实时过时口径与冲突警告（governance_warnings）。",
+        args_model=ReadSpaceFileArgs,
+        handler=_handle_read_space_file,
+        concurrency_safe=True,
+        read_only=True,
+        mcp_exposed=True,
+        loop_exposed=False,
+        required_scope="space:read",
+        timeout_s=15.0,
+        max_output_chars=48000,
     ))
     registry.register(ToolSpec(
         name="reply_conversational",
