@@ -736,9 +736,14 @@ def create_app(data_dir: Path, *, rate_limit=60, qa_model=None, embedder=None, k
     )
     app.state.mcp_server = mcp_server
     api.include_router(mcp_routes(mcp_server, current_user, knowledger_auth=knowledger_auth))
+    from harness.a2a import KnowledgerA2AServer, a2a_card_routes, a2a_routes
+    a2a_server = KnowledgerA2AServer(knowledger_auth, knowledger_service)
+    app.state.a2a_server = a2a_server
+    api.include_router(a2a_routes(a2a_server, knowledger_auth))
     if memory is not None:
         from harness.memory.api import memory_routes
         api.include_router(memory_routes(memory, current_user))
+    app.include_router(a2a_card_routes(a2a_server))
     app.include_router(api)
     app.mount("/workbench", StaticFiles(directory=Path(__file__).resolve().parent / "workbench", html=True),
               name="workbench")
