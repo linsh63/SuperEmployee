@@ -2092,13 +2092,13 @@ def build_default_tool_registry() -> ToolRegistry:
     ))
     registry.register(ToolSpec(
         name="propose_doc_revision",
-        description="【仅 Owner】为存在过时规则的 Space 文档生成暂存态 Unified Diff 修订草案（绝不直接覆盖正式文档，仍需人工审阅或合规门禁放行）。",
+        description="【仅工作台内部 Owner】为存在过时规则的 Space 文档生成暂存态 Unified Diff 修订草案（绝不直接覆盖正式文档，仍需人工审阅或合规门禁放行）。",
         args_model=ProposeDocRevisionArgs,
         handler=_handle_propose_doc_revision,
         concurrency_safe=False,
         read_only=False,
         requires_owner=True,
-        required_scope="proposal:write",
+        mcp_exposed=False,
         direct_answer_capable=True,
         timeout_s=45.0,
         max_output_chars=3000,

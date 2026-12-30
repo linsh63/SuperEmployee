@@ -232,7 +232,7 @@ VERIFY_PAGE_HTML = """<!doctype html>
   <main class="card">
     <div class="brand">KNOWLEDGER</div>
     <h1>设备授权确认</h1>
-    <p class="sub">外部 CLI 或 Agent 正在请求以你的实时项目权限访问云端知识库（本机不会下载公共数据库）。</p>
+    <p class="sub">外部 CLI 或 Agent 正在请求以你的实时项目权限<strong>只读访问</strong>云端知识库（本机不会下载公共数据库，且不授予任何写权限）。</p>
 
     <div>
       <label class="label" for="codeInput">设备授权码（User Code）</label>
@@ -243,11 +243,8 @@ VERIFY_PAGE_HTML = """<!doctype html>
       <div id="deviceBox" class="meta-box hidden">
         <div class="meta-line"><span class="meta-key">客户端标签</span><strong id="devLabel">-</strong></div>
         <div class="meta-line"><span class="meta-key">状态</span><span id="devStatus">-</span></div>
-        <div class="meta-line"><span class="meta-key">申请权限</span></div>
+        <div class="meta-line"><span class="meta-key">申请只读权限</span></div>
         <div id="devScopes" class="scopes"></div>
-        <div id="writeWarn" class="notice notice-warn hidden">
-          包含草案写入权限（proposal:write）：仅限项目 Owner 为过时文档生成暂存态修订草案，绝不直接覆盖正式文档。
-        </div>
       </div>
     </div>
 
@@ -288,8 +285,7 @@ VERIFY_PAGE_HTML = """<!doctype html>
         "qa:read": "qa:read（可信问答）",
         "brief:read": "brief:read（事实简报）",
         "space:read": "space:read（Space 文档读取）",
-        "governance:read": "governance:read（过时文档巡检）",
-        "proposal:write": "proposal:write（修订草案生成）"
+        "governance:read": "governance:read（过时文档巡检）"
       };
 
       const el = (id) => document.getElementById(id);
@@ -333,16 +329,12 @@ VERIFY_PAGE_HTML = """<!doctype html>
           el("devStatus").textContent = currentInfo.status + (currentInfo.status === "pending" && currentInfo.expires_in ? "（约 " + Math.ceil(currentInfo.expires_in / 60) + " 分钟内有效）" : "");
           const scopesWrap = el("devScopes");
           scopesWrap.replaceChildren();
-          let hasWrite = false;
           for (const sc of (currentInfo.scopes || [])) {
             const chip = document.createElement("span");
-            const isWrite = sc.endsWith(":write");
-            if (isWrite) hasWrite = true;
-            chip.className = isWrite ? "chip chip-write" : "chip";
+            chip.className = "chip";
             chip.textContent = SCOPE_LABELS[sc] || sc;
             scopesWrap.appendChild(chip);
           }
-          el("writeWarn").classList.toggle("hidden", !hasWrite);
           el("deviceBox").classList.remove("hidden");
 
           if (currentInfo.status !== "pending") {

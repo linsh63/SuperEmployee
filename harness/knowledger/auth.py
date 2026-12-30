@@ -17,20 +17,15 @@ DEFAULT_TOKEN_TTL_SECONDS = 30 * 86400
 MAX_TOKEN_TTL_SECONDS = 180 * 86400
 DEVICE_CODE_TTL_SECONDS = 600
 
-VALID_SCOPES: frozenset[str] = frozenset({
-    "qa:read",
-    "brief:read",
-    "space:read",
-    "governance:read",
-    "proposal:write",
-})
-
 READ_ONLY_SCOPES: tuple[str, ...] = (
     "qa:read",
     "brief:read",
     "space:read",
     "governance:read",
 )
+
+# Knowledger external boundary is strictly read-only; all writes stay inside the internal Workbench.
+VALID_SCOPES: frozenset[str] = frozenset(READ_ONLY_SCOPES)
 
 DOMAIN_SCOPES: dict[str, tuple[str, ...]] = {
     "all": READ_ONLY_SCOPES,

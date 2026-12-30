@@ -28,7 +28,8 @@ SERVER_INFO = {
 
 
 def mcp_write_tools_enabled() -> bool:
-    return os.environ.get("HARNESS_MCP_WRITE_TOOLS", "0").strip().lower() in {"1", "true", "yes", "on"}
+    """External MCP is strictly read-only; all writes stay inside the internal Workbench."""
+    return False
 
 
 def _jsonrpc_result(req_id: Any, result: dict[str, Any]) -> dict[str, Any]:
@@ -128,7 +129,7 @@ class SuperEmployeeMCPServer:
             allowed_projects=allowed_projects,
             role_ceiling=roles,
             cancel_token=cancel_token,
-            allow_write_tools=bool(allow_write_tools),
+            allow_write_tools=False,
             auth_ctx=auth_ctx,
             knowledger=self.knowledger_service,
         )
@@ -191,7 +192,7 @@ class SuperEmployeeMCPServer:
             tools = [
                 _tool_spec_to_mcp(spec)
                 for spec in self.registry.list_specs(ctx, include_mcp_only=True)
-                if spec.mcp_exposed
+                if spec.mcp_exposed and spec.read_only
             ]
             return _jsonrpc_result(req_id, {"tools": tools})
 
@@ -262,7 +263,7 @@ class SuperEmployeeMCPServer:
                 name=clean_name,
                 arguments=json.dumps(arguments, ensure_ascii=False),
             )
-            mcp_allowed = {spec.name for spec in self.registry.all_specs() if spec.mcp_exposed}
+            mcp_allowed = {spec.name for spec in self.registry.all_specs() if spec.mcp_exposed and spec.read_only}
             try:
                 record = self.executor.execute_batch([call_item], ctx, allowed_names=mcp_allowed)[0]
             except TurnCancelledError as error:

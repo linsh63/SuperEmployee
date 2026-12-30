@@ -670,7 +670,8 @@ class KnowledgerMCPAndCLITDDTests(unittest.TestCase):
     def test_knowledger_skill_pack_exists_and_enforces_security_contracts(self):
         root = Path(__file__).resolve().parent.parent / "skills" / "knowledger"
         expected = {
-            "knowledger-shared": ("knowledger", "auth login", "exit 10"),
+            "knowledger": ("knowledger", "auth login", "superseded_traps", "纯只读"),
+            "knowledger-shared": ("knowledger", "auth login", "纯只读"),
             "knowledger-qa": ("knowledger ask", "[E"),
             "knowledger-brief": ("knowledger brief", "superseded_traps"),
             "knowledger-space": ("knowledger space", "governance_status"),
@@ -805,81 +806,68 @@ class KnowledgerMCPAndCLITDDTests(unittest.TestCase):
         self.assertEqual(info2.status_code, 200)
         self.assertEqual(info2.json()["data"]["status"], "approved")
 
-    def test_cli_governance_propose_enforces_exit_10_gate_scope_and_owner_draft_only(self):
-        from knowledger_cli.cli import EXIT_CONFIRM_REQUIRED, main as cli_main
+    def test_external_knowledger_and_mcp_are_strictly_read_only(self):
+        from unittest.mock import patch
 
-        def _run_cli(cfg_dir: Path, argv: list[str]) -> tuple[int, dict]:
-            out = io.StringIO()
-            err = io.StringIO()
-            prev = os.environ.get("KNOWLEDGER_CONFIG_DIR")
-            os.environ["KNOWLEDGER_CONFIG_DIR"] = str(cfg_dir)
-            try:
-                rc = cli_main(argv, http_client=self.client, stdout=out, stderr=err)
-            finally:
-                if prev is None:
-                    os.environ.pop("KNOWLEDGER_CONFIG_DIR", None)
-                else:
-                    os.environ["KNOWLEDGER_CONFIG_DIR"] = prev
-            return rc, json.loads(out.getvalue().strip())
+        # 1. proposal:write scope is rejected on both scoped token issuance and device auth start.
+        bad_tok = self.client.post(
+            "/api/v1/knowledger/auth/tokens",
+            headers={"Authorization": f"Bearer {self.owner_session}"},
+            json={"label": "write-attempt", "scopes": ["proposal:write"], "project_ids": [self.proj_a]},
+        )
+        self.assertEqual(bad_tok.status_code, 422, bad_tok.text)
+        self.assertEqual(bad_tok.json()["error"]["code"], "invalid_scope")
 
-        # 1. Read-only owner token (--domain all): without --confirm MUST return exit 10 BEFORE hitting server!
-        ro_tok = self.client.post(
+        bad_dev = self.client.post(
+            "/api/v1/knowledger/auth/device/start",
+            json={"scopes": ["proposal:write"], "label": "write-dev"},
+        )
+        self.assertEqual(bad_dev.status_code, 422, bad_dev.text)
+        self.assertEqual(bad_dev.json()["error"]["code"], "invalid_scope")
+
+        # 2. No external governance/propose write endpoint exists.
+        owner_tok = self.client.post(
             "/api/v1/knowledger/auth/tokens",
             headers={"Authorization": f"Bearer {self.owner_session}"},
             json={"label": "owner-ro", "domain": "all", "project_ids": [self.proj_a]},
         ).json()["data"]["access_token"]
-        cfg_ro = self.root / "cli-ro"
-        self.assertEqual(_run_cli(cfg_ro, ["auth", "login", "--server", "http://testserver", "--token", ro_tok, "--json"])[0], 0)
-
-        rc10, res10 = _run_cli(cfg_ro, ["governance", "propose", self.src_old["item_id"], "--json"])
-        self.assertEqual(rc10, EXIT_CONFIRM_REQUIRED, res10)
-        self.assertEqual(res10["error"]["code"], "confirmation_required")
-        self.assertEqual(res10["error"]["exit_code"], 10)
-
-        # 2. With --confirm on read-only token: server returns missing_scope (proposal:write) + hint.
-        rc_ms, res_ms = _run_cli(cfg_ro, ["governance", "propose", self.src_old["item_id"], "--confirm", "--json"])
-        self.assertEqual(rc_ms, 1, res_ms)
-        self.assertEqual(res_ms["error"]["code"], "missing_scope")
-        self.assertEqual(res_ms["error"]["missing_scopes"], ["proposal:write"])
-        self.assertIn("proposal:write", res_ms["error"]["hint"])
-
-        # 3. Member token WITH proposal:write: blocked by live Owner ACL (403 owner_required).
-        mem_w_tok = self.client.post(
-            "/api/v1/knowledger/auth/tokens",
-            headers={"Authorization": f"Bearer {self.member_session}"},
-            json={"label": "mem-write", "scopes": ["proposal:write", "space:read"], "project_ids": [self.proj_a]},
-        ).json()["data"]["access_token"]
-        cfg_mem = self.root / "cli-mem-w"
-        self.assertEqual(_run_cli(cfg_mem, ["auth", "login", "--server", "http://testserver", "--token", mem_w_tok, "--json"])[0], 0)
-        rc_m, res_m = _run_cli(cfg_mem, ["governance", "propose", self.src_old["item_id"], "--confirm", "--json"])
-        self.assertEqual(rc_m, 1, res_m)
-        self.assertIn(res_m["error"]["code"], ("owner_required", "permission_denied"))
-
-        # 4. Owner token WITH proposal:write + --confirm: creates staged draft ONLY (live doc unchanged!).
-        own_w_tok = self.client.post(
-            "/api/v1/knowledger/auth/tokens",
-            headers={"Authorization": f"Bearer {self.owner_session}"},
-            json={"label": "owner-write", "scopes": ["proposal:write", "space:read"], "project_ids": [self.proj_a]},
-        ).json()["data"]["access_token"]
-        cfg_own = self.root / "cli-own-w"
-        self.assertEqual(_run_cli(cfg_own, ["auth", "login", "--server", "http://testserver", "--token", own_w_tok, "--json"])[0], 0)
-        rc_ok, res_ok = _run_cli(
-            cfg_own,
-            ["governance", "propose", self.src_old["item_id"], "--reason", "同步周会最新排期", "--confirm", "--json"],
+        gone = self.client.post(
+            "/api/v1/knowledger/governance/propose",
+            headers={"Authorization": f"Bearer {owner_tok}"},
+            json={"item_id": self.src_old["item_id"], "reason": "should-not-exist"},
         )
-        self.assertEqual(rc_ok, 0, res_ok)
-        self.assertTrue(res_ok["ok"])
-        draft = res_ok["data"]
-        self.assertEqual(draft["status"], "draft")
-        self.assertTrue(draft["draft_id"])
-        self.assertIn("2026-01-15", draft["diff_preview"])
+        self.assertEqual(gone.status_code, 404)
 
-        # Live published Space document MUST remain untouched until human approval!
-        live_after = self.client.get(
-            f"/api/v1/knowledger/space/files/{self.src_old['item_id']}",
-            headers={"Authorization": f"Bearer {own_w_tok}"},
-        ).json()["data"]
-        self.assertIn("2026-01-05", live_after["content"])
+        # 3. External MCP NEVER exposes write tools even for Owner with env/header opt-ins.
+        with patch.dict(os.environ, {"HARNESS_MCP_WRITE_TOOLS": "1"}):
+            for endpoint in ("/api/v1/mcp", "/api/v1/knowledger/mcp"):
+                listed = self.client.post(
+                    endpoint,
+                    headers={
+                        "Authorization": f"Bearer {owner_tok}",
+                        "X-MCP-Allow-Write": "true",
+                    },
+                    json={"jsonrpc": "2.0", "id": 31, "method": "tools/list"},
+                ).json()["result"]["tools"]
+                names = {t["name"] for t in listed}
+                self.assertNotIn("propose_doc_revision", names)
+                self.assertTrue(all(t["annotations"]["readOnlyHint"] is True for t in listed))
+
+                blocked_call = self.client.post(
+                    endpoint,
+                    headers={
+                        "Authorization": f"Bearer {owner_tok}",
+                        "X-MCP-Allow-Write": "true",
+                    },
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 32,
+                        "method": "tools/call",
+                        "params": {"name": "propose_doc_revision", "arguments": {"item_id": self.src_old["item_id"]}},
+                    },
+                ).json()["result"]
+                self.assertTrue(blocked_call["isError"])
+                self.assertEqual(blocked_call["structuredContent"]["error_code"], "unknown_tool")
 
 
 if __name__ == "__main__":

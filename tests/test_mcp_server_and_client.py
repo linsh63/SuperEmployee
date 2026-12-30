@@ -124,7 +124,7 @@ class MCPServerAndClientTests(unittest.TestCase):
         notif = self._post_mcp(self.member_token, {"jsonrpc": "2.0", "method": "notifications/initialized"})
         self.assertEqual(notif.status_code, 202)
 
-        # 3. tools/list enforces Layer 1 ACL: member never sees owner write tool even with opt-in headers.
+        # 3. tools/list enforces strictly read-only external MCP boundary (even for owner with opt-in headers).
         with patch.dict(os.environ, {"HARNESS_MCP_WRITE_TOOLS": "1"}):
             mem_tools = self._post_mcp(
                 self.member_token,
@@ -143,6 +143,7 @@ class MCPServerAndClientTests(unittest.TestCase):
         owner_names = {t["name"] for t in owner_tools}
         self.assertIn("search_knowledge", mem_names)
         self.assertNotIn("propose_doc_revision", mem_names)
+        self.assertNotIn("propose_doc_revision", owner_names)
         for internal_ctrl in (
             "ask_clarification",
             "reply_conversational",
@@ -152,9 +153,8 @@ class MCPServerAndClientTests(unittest.TestCase):
         ):
             self.assertNotIn(internal_ctrl, mem_names)
             self.assertNotIn(internal_ctrl, owner_names)
-        self.assertIn("propose_doc_revision", owner_names)
-        self.assertTrue(next(t for t in mem_tools if t["name"] == "search_knowledge")["annotations"]["readOnlyHint"])
-        self.assertFalse(next(t for t in owner_tools if t["name"] == "propose_doc_revision")["annotations"]["readOnlyHint"])
+        self.assertTrue(all(t["annotations"]["readOnlyHint"] for t in mem_tools))
+        self.assertTrue(all(t["annotations"]["readOnlyHint"] for t in owner_tools))
 
         # 4. Member search succeeds on proj_a (never leaks owners-only doc) and fails cleanly on proj_b.
         ok_call = self._post_mcp(

@@ -13,7 +13,6 @@ from typing import Any, TextIO
 DEFAULT_SERVER_URL = "http://127.0.0.1:8000"
 EXIT_OK = 0
 EXIT_ERROR = 1
-EXIT_CONFIRM_REQUIRED = 10
 
 
 def _config_dir() -> Path:
@@ -475,41 +474,6 @@ def _cmd_governance_stale(args, client, stdout: TextIO) -> int:
     return EXIT_OK if (status < 400 and body.get("ok")) else EXIT_ERROR
 
 
-def _cmd_governance_propose(args, client, stdout: TextIO) -> int:
-    as_json = bool(args.json)
-    if not args.confirm:
-        _emit(
-            {
-                "ok": False,
-                "error": {
-                    "code": "confirmation_required",
-                    "exit_code": EXIT_CONFIRM_REQUIRED,
-                    "action": "propose_doc_revision",
-                    "item_id": args.item_id,
-                    "message": "High-risk write action requires explicit user confirmation before generating a staged Space revision draft.",
-                    "hint": f"knowledger governance propose {args.item_id} --confirm --json",
-                },
-            },
-            as_json=as_json,
-            stdout=stdout,
-        )
-        return EXIT_CONFIRM_REQUIRED
-    auth = _require_auth(args, as_json=as_json, stdout=stdout)
-    if auth is None:
-        return EXIT_ERROR
-    server_url, token = auth
-    status, body = _http_request(
-        client,
-        "POST",
-        server_url,
-        "/governance/propose",
-        token=token,
-        json_body={"item_id": args.item_id, "reason": args.reason or ""},
-    )
-    _emit(body, as_json=as_json, stdout=stdout)
-    return EXIT_OK if (status < 400 and body.get("ok")) else EXIT_ERROR
-
-
 def _cmd_audit(args, client, stdout: TextIO) -> int:
     as_json = bool(args.json)
     auth = _require_auth(args, as_json=as_json, stdout=stdout)
@@ -598,23 +562,13 @@ def _build_parser() -> argparse.ArgumentParser:
     p_sread.add_argument("--json", action="store_true")
 
     # governance
-    p_gov = sub.add_parser("governance", help="Inspect live document freshness and propose staged revision drafts")
+    p_gov = sub.add_parser("governance", help="Inspect live document freshness and governance alerts (read-only)")
     gov_sub = p_gov.add_subparsers(dest="gov_command", required=True)
     p_stale = gov_sub.add_parser("stale", help="List stale/superseded/conflicting Space documents")
     p_stale.add_argument("--team", default=None)
     p_stale.add_argument("--project", action="append")
     p_stale.add_argument("--server", default=None)
     p_stale.add_argument("--json", action="store_true")
-
-    p_prop = gov_sub.add_parser(
-        "propose",
-        help="Owner-only: generate a staged Unified Diff revision draft (requires --confirm; exits 10 otherwise)",
-    )
-    p_prop.add_argument("item_id", help="Space document item_id to propose a staged revision draft for")
-    p_prop.add_argument("--reason", default="", help="Optional context note for the revision draft")
-    p_prop.add_argument("--confirm", action="store_true", help="Confirm high-risk write action (required to bypass exit code 10 gate)")
-    p_prop.add_argument("--server", default=None)
-    p_prop.add_argument("--json", action="store_true")
 
     # audit
     p_audit = sub.add_parser("audit", help="View recent external Knowledger CLI/MCP audit log entries")
@@ -663,8 +617,6 @@ def main(
         if args.command == "governance":
             if args.gov_command == "stale":
                 return _cmd_governance_stale(args, client, out)
-            if args.gov_command == "propose":
-                return _cmd_governance_propose(args, client, out)
         if args.command == "audit":
             return _cmd_audit(args, client, out)
         _emit({"ok": False, "error": {"code": "unknown_command", "message": "Unknown command."}}, as_json=True, stdout=out)

@@ -79,12 +79,6 @@ class KnowledgerBriefInput(BaseModel):
     limit: int = Field(default=8, ge=1, le=16)
 
 
-class KnowledgerProposeInput(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    item_id: str = Field(min_length=1, max_length=128)
-    reason: str = Field(default="", max_length=500)
-
-
 def knowledger_routes(
     auth: KnowledgerAuthService,
     service: KnowledgerService,
@@ -278,21 +272,6 @@ def knowledger_routes(
                 ctx,
                 team_id=team_id,
                 project_ids=project_id,
-                channel="cli",
-            ))
-        return _call(_run)
-
-    @router.post("/governance/propose")
-    def propose_revision(
-        body: KnowledgerProposeInput,
-        credentials: Optional[HTTPAuthorizationCredentials] = Depends(_bearer),
-    ):
-        def _run():
-            ctx = current_auth(credentials)
-            return _ok(service.propose_doc_revision(
-                ctx,
-                body.item_id,
-                reason=body.reason,
                 channel="cli",
             ))
         return _call(_run)
