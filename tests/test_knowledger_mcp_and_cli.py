@@ -42,6 +42,9 @@ class _KeywordEmbedder:
 class _StubQAModel:
     name = "knowledger-stub-qa-model"
 
+    def __init__(self) -> None:
+        self.default_project_id: str = ""
+
     def complete(self, task, payload, **kwargs):
         out, _ = self.complete_json(task, "", payload, **kwargs)
         return out
@@ -69,12 +72,29 @@ class _StubQAModel:
         return {}, {"total_tokens": 10}
 
     def complete_with_tools(self, task, messages, tools=None, **kwargs):
-        # Single-turn minimal tool loop stub if AgentLoop is enabled in env.
+        # Grounded two-step tool loop stub when HARNESS_AGENT_LOOP=1 is active.
+        has_tool_obs = any(m.get("role") == "tool" for m in (messages or []))
+        if not has_tool_obs and self.default_project_id:
+            return ToolTurnResult(
+                content="",
+                tool_calls=(
+                    ToolCallItem(
+                        id="tc_knw_1",
+                        name="search_knowledge",
+                        arguments=json.dumps(
+                            {"query": "618上线日期 预算上限", "project_ids": [self.default_project_id]},
+                            ensure_ascii=False,
+                        ),
+                    ),
+                ),
+                finish_reason="tool_calls",
+                usage={"prompt_tokens": 30, "completion_tokens": 15, "total_tokens": 45},
+            )
         return ToolTurnResult(
-            content="根据最新资料，618上线日期为 2026-01-15，预算上限为 80万 [E1]。",
+            content="根据最新决议，618上线日期为 2026-01-15，预算上限为 80万 [E1]。",
             tool_calls=(),
             finish_reason="stop",
-            usage={"prompt_tokens": 30, "completion_tokens": 20, "total_tokens": 50},
+            usage={"prompt_tokens": 40, "completion_tokens": 25, "total_tokens": 65},
         )
 
 
@@ -84,7 +104,8 @@ class KnowledgerMCPAndCLITDDTests(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.root = Path(self._tmp.name)
         self.now = time() - 3600.0
-        self.app = create_app(self.root, qa_model=_StubQAModel(), embedder=_KeywordEmbedder(), rate_limit=10000)
+        self.qa_model = _StubQAModel()
+        self.app = create_app(self.root, qa_model=self.qa_model, embedder=_KeywordEmbedder(), rate_limit=10000)
         self.client = self.enterContext(TestClient(self.app))
         self.store = self.app.state.store
         self.qa = self.app.state.qa
@@ -138,6 +159,7 @@ class KnowledgerMCPAndCLITDDTests(unittest.TestCase):
         ).json()
         self.proj_a = proj_a["id"]
         self.proj_b = proj_b["id"]
+        self.qa_model.default_project_id = self.proj_a
         self.proj_names = {self.proj_a: "618大促上线", self.proj_b: "机密并购项目"}
 
         with self.store.database.connect(write=True) as conn:
