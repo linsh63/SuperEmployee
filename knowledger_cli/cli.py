@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import time
 from typing import Any, TextIO
 
 
@@ -322,7 +323,7 @@ def _cmd_auth_login(args, client, stdout: TextIO, stderr: TextIO) -> int:
         )
         return EXIT_OK
 
-    # Mode C: Split-Flow Step 1 (--no-wait or default start).
+    # Mode C: Split-Flow Step 1 (--no-wait) or 1-step interactive polling (default when human runs in terminal).
     domains = list(args.domain or [])
     scopes = list(args.scope or [])
     if not domains and not scopes:
@@ -341,8 +342,77 @@ def _cmd_auth_login(args, client, stdout: TextIO, stderr: TextIO) -> int:
     data["next_step"] = (
         f"knowledger auth login --server {server_url} --device-code {data['device_code']} --json"
     )
-    _emit({"ok": True, "data": data}, as_json=as_json, stdout=stdout)
-    return EXIT_OK
+    if args.no_wait:
+        _emit({"ok": True, "data": data}, as_json=as_json, stdout=stdout)
+        return EXIT_OK
+
+    # Interactive polling mode: show Feishu/verify link on stderr, wait for approval, then save 0600 credentials!
+    stderr.write(f"请在浏览器或飞书中打开链接完成授权：\n  {data['verification_url']}\n")
+    stderr.write(f"授权码：{data['user_code']}（等待确认中...）\n")
+    stderr.flush()
+    interval = float(args.poll_interval) if args.poll_interval is not None else float(data.get("interval") or 3)
+    deadline = time.monotonic() + float(data.get("expires_in") or 600)
+    dev_code = data["device_code"]
+    while True:
+        if time.monotonic() >= deadline:
+            _emit(
+                {"ok": False, "error": {"code": "expired_token", "message": "Authorization timed out. Re-run knowledger auth login."}},
+                as_json=as_json,
+                stdout=stdout,
+            )
+            return EXIT_ERROR
+        time.sleep(max(0.0, interval))
+        p_status, p_body = _http_request(
+            client, "POST", server_url, "/auth/device/token", json_body={"device_code": dev_code},
+        )
+        if p_status == 202:
+            if (p_body.get("data") or {}).get("slow_down"):
+                interval += 2.0
+            continue
+        if p_status >= 400 or not p_body.get("ok"):
+            _emit(p_body, as_json=as_json, stdout=stdout)
+            return EXIT_ERROR
+        ex = p_body["data"]
+        access_token = ex.get("access_token") or ""
+        if not access_token:
+            _emit(
+                {"ok": False, "error": {"code": "empty_token", "message": "Server did not return an access token."}},
+                as_json=as_json,
+                stdout=stdout,
+            )
+            return EXIT_ERROR
+        saved = _save_credentials({
+            "server_url": server_url,
+            "token": access_token,
+            "token_id": ex.get("token_id"),
+            "user": ex.get("user"),
+            "scopes": ex.get("scopes") or [],
+            "team_id": ex.get("team_id"),
+            "project_ids": ex.get("project_ids"),
+            "expires_at": ex.get("expires_at"),
+            "label": args.label,
+        })
+        _emit(
+            {
+                "ok": True,
+                "data": {
+                    "logged_in": True,
+                    "status": "approved",
+                    "provider": data.get("provider", "local"),
+                    "server_url": server_url,
+                    "token_id": ex.get("token_id"),
+                    "user": ex.get("user"),
+                    "scopes": ex.get("scopes") or [],
+                    "team_id": ex.get("team_id"),
+                    "project_ids": ex.get("project_ids"),
+                    "expires_at": ex.get("expires_at"),
+                    "credentials_file": str(saved),
+                },
+            },
+            as_json=as_json,
+            stdout=stdout,
+        )
+        return EXIT_OK
 
 
 def _cmd_auth_status(args, client, stdout: TextIO) -> int:
@@ -560,8 +630,9 @@ def _build_parser() -> argparse.ArgumentParser:
     p_login.add_argument("--domain", action="append", help="Permission domain (all, qa, brief, space, governance)")
     p_login.add_argument("--scope", action="append", help="Explicit scope (qa:read, brief:read, space:read, governance:read)")
     p_login.add_argument("--label", default="knowledger-cli", help="Token label shown in audit logs")
-    p_login.add_argument("--no-wait", action="store_true", help="Step 1 of Split-Flow: return device_code & verification_url immediately")
+    p_login.add_argument("--no-wait", action="store_true", help="Step 1 of Split-Flow: return device_code & Feishu verification_url immediately")
     p_login.add_argument("--device-code", default=None, help="Step 2 of Split-Flow: exchange approved device_code for scoped token")
+    p_login.add_argument("--poll-interval", type=float, default=None, help="Override polling interval in seconds when waiting interactively")
     p_login.add_argument("--token", default=None, help="Import an existing knw_ scoped token directly")
     p_login.add_argument("--token-stdin", action="store_true", help="Read knw_ scoped token from stdin")
     p_login.add_argument("--json", action="store_true", help="Emit machine-readable JSON envelope")

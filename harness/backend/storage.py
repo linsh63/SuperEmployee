@@ -28,7 +28,10 @@ from harness.autonomy.schema import SCHEMA as AUTONOMY_SCHEMA
 from harness.schedule.schema import SCHEMA as SCHEDULE_SCHEMA
 from harness.qa.vector_index import SCHEMA as VECTOR_INDEX_SCHEMA
 from harness.governance.schema import SCHEMA as GOVERNANCE_SCHEMA, backfill_revisions
-from harness.knowledger.schema import SCHEMA as KNOWLEDGER_SCHEMA
+from harness.knowledger.schema import (
+    ADDITIVE_COLUMNS as KNOWLEDGER_ADDITIONS,
+    SCHEMA as KNOWLEDGER_SCHEMA,
+)
 
 
 OUTBOX_TABLE = """
@@ -285,6 +288,7 @@ class Database:
                         "dispute_reason":"TEXT",
                     },
                     **OPERATING_MEMORY_ADDITIONS,
+                    **KNOWLEDGER_ADDITIONS,
                 }
                 for table, required in additions.items():
                     columns = {row[1] for row in connection.execute(f"PRAGMA table_info({table})")}

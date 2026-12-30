@@ -141,11 +141,12 @@ def _generate_user_code() -> str:
 
 
 class KnowledgerAuthService:
-    """Manages Knowledger scoped tokens, split-flow device login, live ACL intersection, and audit logs."""
+    """Manages Knowledger scoped tokens, Feishu/local split-flow device login, live ACL intersection, and audit logs."""
 
-    def __init__(self, store, *, clock=time) -> None:
+    def __init__(self, store, *, clock=time, feishu_oauth=None) -> None:
         self.store = store
         self.clock = clock
+        self.feishu_oauth = feishu_oauth
 
     def _validate_grant_scope(
         self,
@@ -243,56 +244,99 @@ class KnowledgerAuthService:
         domains: list[str] | None = None,
         label: str = "knowledger-cli",
         base_url: str = "",
+        purpose: str = "knowledger_token",
     ) -> dict[str, Any]:
-        resolved_scopes = resolve_requested_scopes(scopes=scopes, domains=domains)
+        if purpose == "web_session":
+            resolved_scopes: list[str] = []
+            if self.feishu_oauth is None:
+                raise KnowledgerAuthError(
+                    503,
+                    "feishu_oauth_not_configured",
+                    message="Feishu OAuth is not configured on this server (missing FEISHU_APP_ID / FEISHU_APP_SECRET).",
+                )
+        else:
+            resolved_scopes = resolve_requested_scopes(scopes=scopes, domains=domains)
         now = self.clock()
-        expires_at = now + DEVICE_CODE_TTL_SECONDS
         device_code = "kdev_" + token_urlsafe(24)
         digest = token_digest(device_code)
-        clean_label = str(label or "knowledger-cli").strip()[:120]
+        clean_label = str(label or ("web-workbench" if purpose == "web_session" else "knowledger-cli")).strip()[:120]
+
+        if self.feishu_oauth is not None:
+            feishu_res = self.feishu_oauth.start_device_authorization()
+            provider = "feishu"
+            user_code = feishu_res["user_code"]
+            feishu_device_code = feishu_res["device_code"]
+            verify_url = feishu_res["verification_uri_complete"]
+            expires_in = feishu_res["expires_in"]
+            interval = feishu_res["interval"]
+        else:
+            provider = "local"
+            feishu_device_code = None
+            user_code = _generate_user_code()
+            expires_in = DEVICE_CODE_TTL_SECONDS
+            interval = 3
+            root = base_url.rstrip("/")
+            verify_url = (
+                f"{root}/api/v1/knowledger/auth/verify?code={user_code}"
+                if root
+                else f"/api/v1/knowledger/auth/verify?code={user_code}"
+            )
+        expires_at = now + expires_in
 
         with self.store.database.connect(write=True) as conn:
             conn.execute(
-                "UPDATE knowledger_device_codes SET status = 'expired' WHERE status = 'pending' AND expires_at <= ?",
+                "UPDATE knowledger_device_codes SET status = 'expired', feishu_device_code = NULL WHERE status = 'pending' AND expires_at <= ?",
                 (now,),
             )
-            user_code = _generate_user_code()
-            for _ in range(8):
-                if conn.execute("SELECT 1 FROM knowledger_device_codes WHERE user_code = ?", (user_code,)).fetchone() is None:
-                    break
-                user_code = _generate_user_code()
+            if provider == "local":
+                for _ in range(8):
+                    if conn.execute("SELECT 1 FROM knowledger_device_codes WHERE user_code = ?", (user_code,)).fetchone() is None:
+                        break
+                    user_code = _generate_user_code()
+                root = base_url.rstrip("/")
+                verify_url = (
+                    f"{root}/api/v1/knowledger/auth/verify?code={user_code}"
+                    if root
+                    else f"/api/v1/knowledger/auth/verify?code={user_code}"
+                )
+            else:
+                # Replace any stale historical record with the same Feishu user_code if reused.
+                conn.execute(
+                    "DELETE FROM knowledger_device_codes WHERE user_code = ? AND status IN ('expired', 'denied', 'consumed')",
+                    (user_code,),
+                )
             conn.execute(
                 """
                 INSERT INTO knowledger_device_codes (
                     device_code_digest, user_code, scopes_json, label, status,
                     approved_user_id, approved_team_id, approved_project_ids_json,
+                    provider, feishu_device_code, purpose, verification_uri,
                     created_at, expires_at
-                ) VALUES (?, ?, ?, ?, 'pending', NULL, NULL, NULL, ?, ?)
+                ) VALUES (?, ?, ?, ?, 'pending', NULL, NULL, NULL, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     digest,
                     user_code,
                     json.dumps(resolved_scopes, ensure_ascii=False),
                     clean_label,
+                    provider,
+                    feishu_device_code,
+                    purpose,
+                    verify_url,
                     now,
                     expires_at,
                 ),
             )
-        root = base_url.rstrip("/")
-        verify_url = (
-            f"{root}/api/v1/knowledger/auth/verify?code={user_code}"
-            if root
-            else f"/api/v1/knowledger/auth/verify?code={user_code}"
-        )
         return {
+            "provider": provider,
             "device_code": device_code,
             "user_code": user_code,
             "verification_url": verify_url,
             "verification_uri_complete": verify_url,
             "scopes": resolved_scopes,
             "label": clean_label,
-            "expires_in": DEVICE_CODE_TTL_SECONDS,
-            "interval": 3,
+            "expires_in": expires_in,
+            "interval": interval,
         }
 
     def get_device_info(self, user_code: str) -> dict[str, Any]:
@@ -390,7 +434,12 @@ class KnowledgerAuthService:
             "scopes": json.loads(row["scopes_json"]),
         }
 
-    def exchange_device_code(self, device_code: str) -> tuple[int, dict[str, Any]]:
+    def exchange_device_code(
+        self,
+        device_code: str,
+        *,
+        expected_purpose: str = "knowledger_token",
+    ) -> tuple[int, dict[str, Any]]:
         raw = str(device_code or "").strip()
         if not raw:
             raise KnowledgerAuthError(422, "invalid_device_code", message="device_code is required.")
@@ -404,59 +453,169 @@ class KnowledgerAuthService:
             ).fetchone()
             if row is None:
                 raise KnowledgerAuthError(400, "invalid_device_code", message="Unknown device_code.")
+            row_purpose = row["purpose"] if "purpose" in row.keys() and row["purpose"] else "knowledger_token"
+            if row_purpose != expected_purpose:
+                raise KnowledgerAuthError(400, "invalid_device_code", message="Device code purpose mismatch.")
             if row["expires_at"] <= now and row["status"] in ("pending", "approved"):
                 conn.execute(
-                    "UPDATE knowledger_device_codes SET status = 'expired' WHERE device_code_digest = ?",
+                    "UPDATE knowledger_device_codes SET status = 'expired', feishu_device_code = NULL WHERE device_code_digest = ?",
                     (digest,),
                 )
                 raise KnowledgerAuthError(400, "expired_token", message="Device code expired. Re-run auth login.")
-            if row["status"] == "pending":
-                return 202, {"status": "authorization_pending", "user_code": row["user_code"]}
-            if row["status"] == "denied":
-                raise KnowledgerAuthError(403, "access_denied", message="User denied the authorization request.")
-            if row["status"] != "approved":
-                raise KnowledgerAuthError(400, "device_code_consumed", message="Device code has already been used or expired.")
 
-            # Atomically mark consumed so a device_code can never be replayed.
+            row_provider = row["provider"] if "provider" in row.keys() and row["provider"] else "local"
+            if row_provider == "feishu":
+                if row["status"] == "denied":
+                    raise KnowledgerAuthError(403, "access_denied", message="User denied the Feishu authorization request.")
+                if row["status"] != "pending":
+                    raise KnowledgerAuthError(400, "device_code_consumed", message="Device code has already been used or expired.")
+                feishu_dev_code = row["feishu_device_code"]
+                user_code = row["user_code"]
+                scopes = json.loads(row["scopes_json"])
+                label = row["label"]
+            else:
+                if row["status"] == "pending":
+                    return 202, {"status": "authorization_pending", "user_code": row["user_code"]}
+                if row["status"] == "denied":
+                    raise KnowledgerAuthError(403, "access_denied", message="User denied the authorization request.")
+                if row["status"] != "approved":
+                    raise KnowledgerAuthError(400, "device_code_consumed", message="Device code has already been used or expired.")
+
+                updated = conn.execute(
+                    "UPDATE knowledger_device_codes SET status = 'consumed', feishu_device_code = NULL WHERE device_code_digest = ? AND status = 'approved'",
+                    (digest,),
+                ).rowcount
+                if not updated:
+                    raise KnowledgerAuthError(400, "device_code_consumed", message="Device code already consumed.")
+
+                actor = self.store.actor_by_id(conn, row["approved_user_id"])
+                scopes = json.loads(row["scopes_json"])
+                approved_projects = json.loads(row["approved_project_ids_json"]) if row["approved_project_ids_json"] else None
+                approved_team = row["approved_team_id"]
+                label = row["label"]
+                return self._finalize_knowledger_token(
+                    conn, actor, scopes=scopes, approved_team=approved_team, approved_projects=approved_projects,
+                    label=label, now=now,
+                )
+
+        # Feishu external network round-trips run strictly outside SQLite write locks.
+        if self.feishu_oauth is None or not feishu_dev_code:
+            raise KnowledgerAuthError(503, "feishu_oauth_not_configured", message="Feishu OAuth service is unavailable.")
+        try:
+            poll = self.feishu_oauth.poll_device_token(feishu_dev_code)
+        except KnowledgerAuthError as err:
+            if err.code in ("access_denied", "expired_token"):
+                new_status = "denied" if err.code == "access_denied" else "expired"
+                with self.store.database.connect(write=True) as conn:
+                    conn.execute(
+                        "UPDATE knowledger_device_codes SET status = ?, feishu_device_code = NULL WHERE device_code_digest = ? AND status = 'pending'",
+                        (new_status, digest),
+                    )
+            raise
+        if poll["status"] == "pending":
+            return 202, {
+                "status": "authorization_pending",
+                "user_code": user_code,
+                "slow_down": bool(poll.get("slow_down")),
+            }
+
+        uinfo = self.feishu_oauth.fetch_user_info(poll["access_token"])
+        from .feishu_oauth import resolve_bound_feishu_user
+
+        with self.store.database.connect(write=True) as conn:
+            try:
+                actor = resolve_bound_feishu_user(
+                    conn,
+                    self.store,
+                    app_id=self.feishu_oauth.app_id,
+                    open_id=uinfo["open_id"],
+                    tenant_key=uinfo.get("tenant_key"),
+                    expected_tenant_id=self.feishu_oauth.tenant_id,
+                )
+            except KnowledgerAuthError:
+                conn.execute(
+                    "UPDATE knowledger_device_codes SET status = 'denied', feishu_device_code = NULL WHERE device_code_digest = ? AND status = 'pending'",
+                    (digest,),
+                )
+                raise
             updated = conn.execute(
-                "UPDATE knowledger_device_codes SET status = 'consumed' WHERE device_code_digest = ? AND status = 'approved'",
-                (digest,),
+                """
+                UPDATE knowledger_device_codes
+                SET status = 'consumed', approved_user_id = ?, feishu_device_code = NULL
+                WHERE device_code_digest = ? AND status = 'pending'
+                """,
+                (actor["id"], digest),
             ).rowcount
             if not updated:
                 raise KnowledgerAuthError(400, "device_code_consumed", message="Device code already consumed.")
 
-            actor = self.store.actor_by_id(conn, row["approved_user_id"])
-            scopes = json.loads(row["scopes_json"])
-            approved_projects = json.loads(row["approved_project_ids_json"]) if row["approved_project_ids_json"] else None
-            approved_team = row["approved_team_id"]
-            label = row["label"]
-
-            raw_token = TOKEN_PREFIX + token_urlsafe(32)
-            t_digest = token_digest(raw_token)
-            t_prefix = raw_token[:12]
-            token_id = identifier()
-            expires_at = now + DEFAULT_TOKEN_TTL_SECONDS
-            conn.execute(
-                """
-                INSERT INTO knowledger_tokens (
-                    id, token_digest, token_prefix, user_id, team_id, label,
-                    scopes_json, project_ids_json, created_at, expires_at, revoked_at, last_used_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)
-                """,
-                (
-                    token_id,
-                    t_digest,
-                    t_prefix,
-                    actor["id"],
-                    approved_team,
-                    label,
-                    json.dumps(scopes, ensure_ascii=False),
-                    json.dumps(approved_projects, ensure_ascii=False) if approved_projects is not None else None,
-                    now,
-                    expires_at,
-                ),
+            if expected_purpose == "web_session":
+                session_token = token_urlsafe(32)
+                conn.execute("DELETE FROM sessions WHERE user_id = ? AND expires_at <= ?", (actor["id"], now))
+                conn.execute(
+                    "INSERT INTO sessions VALUES (?, ?, ?)",
+                    (token_digest(session_token), actor["id"], now + 12 * 3600),
+                )
+                return 200, {
+                    "status": "approved",
+                    "access_token": session_token,
+                    "token_type": "bearer",
+                    "user": {
+                        "id": actor["id"],
+                        "email": actor["email"],
+                        "open_id": uinfo["open_id"],
+                        "name": uinfo.get("name") or "",
+                    },
+                }
+            return self._finalize_knowledger_token(
+                conn,
+                actor,
+                scopes=scopes,
+                approved_team=None,
+                approved_projects=None,
+                label=label,
+                now=now,
+                extra_user={"open_id": uinfo["open_id"], "name": uinfo.get("name") or ""},
             )
 
+    def _finalize_knowledger_token(
+        self,
+        conn,
+        actor: dict[str, Any],
+        *,
+        scopes: list[str],
+        approved_team: str | None,
+        approved_projects: list[str] | None,
+        label: str,
+        now: float,
+        extra_user: dict[str, Any] | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        raw_token = TOKEN_PREFIX + token_urlsafe(32)
+        t_digest = token_digest(raw_token)
+        t_prefix = raw_token[:12]
+        token_id = identifier()
+        expires_at = now + DEFAULT_TOKEN_TTL_SECONDS
+        conn.execute(
+            """
+            INSERT INTO knowledger_tokens (
+                id, token_digest, token_prefix, user_id, team_id, label,
+                scopes_json, project_ids_json, created_at, expires_at, revoked_at, last_used_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)
+            """,
+            (
+                token_id,
+                t_digest,
+                t_prefix,
+                actor["id"],
+                approved_team,
+                label,
+                json.dumps(scopes, ensure_ascii=False),
+                json.dumps(approved_projects, ensure_ascii=False) if approved_projects is not None else None,
+                now,
+                expires_at,
+            ),
+        )
+        user_payload = {"id": actor["id"], "email": actor["email"], **(extra_user or {})}
         return 200, {
             "status": "approved",
             "token_id": token_id,
@@ -466,7 +625,7 @@ class KnowledgerAuthService:
             "scopes": scopes,
             "team_id": approved_team,
             "project_ids": approved_projects,
-            "user": {"id": actor["id"], "email": actor["email"]},
+            "user": user_payload,
             "expires_at": expires_at,
             "expires_in": DEFAULT_TOKEN_TTL_SECONDS,
         }

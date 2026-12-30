@@ -195,7 +195,7 @@ class DeliveryInput(BaseModel):
 
 
 def create_app(data_dir: Path, *, rate_limit=60, qa_model=None, embedder=None, knowledge_clock=None, feishu_setup=None,
-               project_memory=None):
+               project_memory=None, feishu_oauth=None):
     from harness.ingestion.service import MixedIngestion
     from harness.qa.providers import AnswerOutputError, ChatModel, RunFailure, configured_model, configured_embedder
     from harness.qa.service import AnswerService
@@ -386,14 +386,38 @@ def create_app(data_dir: Path, *, rate_limit=60, qa_model=None, embedder=None, k
 
     Actor = Annotated[dict, Depends(current_user)]
 
+    from harness.knowledger.feishu_oauth import configured_feishu_oauth
+    resolved_feishu_oauth = feishu_oauth if feishu_oauth is not None else configured_feishu_oauth()
+    auth_mode_env = os.environ.get("HARNESS_AUTH_MODE", "").strip().lower()
+    feishu_auth_enabled = resolved_feishu_oauth is not None
+    if feishu_auth_enabled or auth_mode_env == "feishu":
+        auth_mode = "feishu"
+        password_login_enabled = os.environ.get("HARNESS_ALLOW_PASSWORD_LOGIN", "0").strip().lower() in {"1", "true", "yes"}
+    else:
+        auth_mode = "password"
+        password_login_enabled = True
+
+    @api.get("/auth/config")
+    def auth_config():
+        return {
+            "auth_mode": auth_mode,
+            "feishu_enabled": feishu_auth_enabled,
+            "password_login_enabled": password_login_enabled,
+            "feishu_app_id": resolved_feishu_oauth.app_id if resolved_feishu_oauth else None,
+        }
+
     @api.post("/auth/register", status_code=201)
     def register(body: Credentials, request: Request):
+        if not password_login_enabled:
+            raise StoreError(403, "password_auth_disabled")
         login_limit(request)
         with measure("auth"):
             return store.create_user(body.email, body.password.get_secret_value())
 
     @api.post("/auth/login")
     def login(body: Credentials, request: Request):
+        if not password_login_enabled:
+            raise StoreError(403, "password_auth_disabled")
         login_limit(request)
         with measure("auth"):
             token = store.login(body.email, body.password.get_secret_value())
@@ -672,13 +696,34 @@ def create_app(data_dir: Path, *, rate_limit=60, qa_model=None, embedder=None, k
     api.include_router(dispute_routes(autonomy_gate,current_user))
     from harness.operating_memory.api import operating_memory_routes
     api.include_router(operating_memory_routes(operating_memory, operating_memory_extractor, current_user))
-    from harness.knowledger.auth import KnowledgerAuthService
+    from harness.knowledger.auth import KnowledgerAuthError, KnowledgerAuthService
     from harness.knowledger.service import KnowledgerService
-    from harness.knowledger.api import knowledger_routes
-    knowledger_auth = KnowledgerAuthService(store)
+    from harness.knowledger.api import DeviceTokenInput, knowledger_routes
+    knowledger_auth = KnowledgerAuthService(store, feishu_oauth=resolved_feishu_oauth)
     knowledger_service = KnowledgerService(store, qa.retriever, qa, knowledger_auth)
     app.state.knowledger_auth = knowledger_auth
     app.state.knowledger = knowledger_service
+    app.state.feishu_oauth = resolved_feishu_oauth
+
+    @api.post("/auth/feishu/device/start")
+    def web_feishu_device_start(request: Request, body: dict | None = None):
+        label = str((body or {}).get("label") or "web-workbench")[:120]
+        try:
+            data = knowledger_auth.start_device_flow(
+                label=label, base_url=str(request.base_url).rstrip("/"), purpose="web_session",
+            )
+            return JSONResponse(status_code=200, content={"ok": True, "data": data})
+        except KnowledgerAuthError as exc:
+            return JSONResponse(status_code=exc.status, content={"ok": False, "error": exc.to_error_dict()})
+
+    @api.post("/auth/feishu/device/token")
+    def web_feishu_device_token(body: DeviceTokenInput):
+        try:
+            status_code, data = knowledger_auth.exchange_device_code(body.device_code, expected_purpose="web_session")
+            return JSONResponse(status_code=status_code, content={"ok": True, "data": data})
+        except KnowledgerAuthError as exc:
+            return JSONResponse(status_code=exc.status, content={"ok": False, "error": exc.to_error_dict()})
+
     api.include_router(knowledger_routes(knowledger_auth, knowledger_service, current_user))
     from harness.mcp.server import SuperEmployeeMCPServer
     from harness.mcp.api import mcp_routes

@@ -28,13 +28,13 @@ description: "Knowledger 认证、身份与路由总控：使用 lark-cli 同款
 
 当 `knowledger whoami --json` 返回 `not_authenticated` 或 `invalid_token` 时：
 
-### Step 1：非阻塞发起设备码（`--no-wait`）
+### Step 1：非阻塞发起飞书设备授权（`--no-wait`）
 
 ```bash
 knowledger auth login --server <SERVER_URL> --domain all --no-wait --json
 ```
 
-向用户展示返回的 `verification_url`（内置浏览器授权确认页 `/api/v1/knowledger/auth/verify?code=...`）和 `user_code`。用户在浏览器中点开链接登录并勾选项目点击「批准授权」即可（默认即为全部 4 项只读权限）。
+向用户展示返回的 `verification_url`（服务端启用飞书登录时直接指向飞书官方 `https://accounts.feishu.cn/oauth/v1/device/verify?...`，零密码、零端口转发）和 `user_code`。用户在手机/电脑浏览器或飞书客户端点开确认即可（默认即为全部 4 项只读权限）。
 
 ### Step 2：用户确认后换取作用域令牌
 

@@ -24,16 +24,18 @@ knowledger whoami --json
 若返回 `not_authenticated` 或 `invalid_token`（可先确认服务端地址，默认 `KNOWLEDGER_SERVER_URL` 或用户提供）：
 
 ```bash
-# 1. 非阻塞获取设备码与浏览器授权链接
+# 1. 非阻塞获取飞书官方设备授权链接（零密码、零端口转发）
 knowledger auth login --server <SERVER_URL> --domain all --no-wait --json
 ```
 
-把返回的 `verification_url` 与 `user_code` 发给用户，请用户在浏览器打开确认页登录并点击「批准授权」；用户确认后再执行：
+把返回的 `verification_url`（飞书模式下为官方 `https://accounts.feishu.cn/oauth/v1/device/verify?...`）与 `user_code` 发给用户，请用户在手机或电脑飞书里直接点开同意授权；用户确认后再执行：
 
 ```bash
 # 2. 换取作用域令牌（0600 落盘，不打印明文）
 knowledger auth login --server <SERVER_URL> --device-code <DEVICE_CODE> --json
 ```
+
+（如果是人类自己在终端里执行，直接跑不带 `--no-wait` 的 `knowledger auth login --server <SERVER_URL> --domain all` 即可一步等待飞书确认并自动领证。）
 
 ## 第二步：按任务选择能力
 

@@ -684,6 +684,58 @@ setInterval(async () => {
   } finally { refreshing = false; }
 }, 8000);
 
+let feishuPollTimer = null;
+
+async function initAuthMode() {
+  try {
+    const cfg = await api("/auth/config");
+    if (cfg.feishu_enabled || cfg.auth_mode === "feishu") {
+      $("#feishu-login-box").hidden = false;
+    }
+    if (!cfg.password_login_enabled) {
+      $("#login").hidden = true;
+    }
+  } catch {
+    // Keep default form visible if config probe fails.
+  }
+}
+
+$("#feishu-start")?.addEventListener("click", async () => {
+  $("#login-error").textContent = "";
+  if (feishuPollTimer) { clearTimeout(feishuPollTimer); feishuPollTimer = null; }
+  try {
+    const started = await api("/auth/feishu/device/start", {method: "POST", body: {label: "workbench"}});
+    const data = started.data;
+    $("#feishu-code").textContent = data.user_code;
+    $("#feishu-link").href = data.verification_url;
+    $("#feishu-pending").hidden = false;
+    window.open(data.verification_url, "_blank", "noopener,noreferrer");
+    const poll = async (delayMs) => {
+      try {
+        const res = await api("/auth/feishu/device/token", {
+          method: "POST", body: {device_code: data.device_code},
+        });
+        if (res.data?.status === "approved" && res.data.access_token) {
+          state.token = res.data.access_token;
+          sessionStorage.setItem("team-pulse.token", state.token);
+          $("#feishu-pending").hidden = true;
+          await loadAccount();
+          return;
+        }
+        feishuPollTimer = setTimeout(() => poll(res.data?.slow_down ? delayMs + 2000 : delayMs), delayMs);
+      } catch (error) {
+        $("#feishu-pending").hidden = true;
+        $("#login-error").textContent = describe(error);
+      }
+    };
+    feishuPollTimer = setTimeout(() => poll(Math.max(2000, (data.interval || 3) * 1000)), Math.max(2000, (data.interval || 3) * 1000));
+  } catch (error) {
+    $("#login-error").textContent = describe(error);
+  }
+});
+
+initAuthMode();
+
 if (state.token) loadAccount().catch((error) => {
   clearSession();
   $("#login-error").textContent = describe(error);

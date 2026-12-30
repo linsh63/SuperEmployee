@@ -26,6 +26,10 @@ CREATE TABLE IF NOT EXISTS knowledger_device_codes (
     approved_user_id TEXT REFERENCES users(id),
     approved_team_id TEXT,
     approved_project_ids_json TEXT,
+    provider TEXT NOT NULL DEFAULT 'local',
+    feishu_device_code TEXT,
+    purpose TEXT NOT NULL DEFAULT 'knowledger_token',
+    verification_uri TEXT,
     created_at REAL NOT NULL,
     expires_at REAL NOT NULL
 );
@@ -47,3 +51,12 @@ CREATE TABLE IF NOT EXISTS knowledger_audit_logs (
 );
 CREATE INDEX IF NOT EXISTS knowledger_audit_logs_actor ON knowledger_audit_logs(actor_id, created_at DESC);
 """
+
+ADDITIVE_COLUMNS = {
+    "knowledger_device_codes": {
+        "provider": "TEXT NOT NULL DEFAULT 'local'",
+        "feishu_device_code": "TEXT",
+        "purpose": "TEXT NOT NULL DEFAULT 'knowledger_token'",
+        "verification_uri": "TEXT",
+    },
+}
