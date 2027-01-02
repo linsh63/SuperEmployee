@@ -15,6 +15,7 @@ from harness.backend.store import StoreError
 from harness.qa.providers import PROMPTS
 from harness.qa.session_state import (
     derive_active_scope,
+    extract_named_projects,
     match_project_selection,
     validate_session_state,
 )
@@ -128,6 +129,59 @@ class SessionStateUnitTests(unittest.TestCase):
             [p["id"] for p in match_project_selection("618 大促上线", self.catalog, candidate_project_ids=["p618", "pflag"])],
             ["p618"],
         )
+
+    def test_match_project_selection_short_names_ordinals_and_ambiguity_guards(self):
+        extended = [
+            *self.catalog,
+            {"id": "pbudget", "name": "大促预算与费控", "aliases": []},
+        ]
+        # Unique short names resolve deterministically.
+        self.assertEqual([p["id"] for p in match_project_selection("618", extended)], ["p618"])
+        self.assertEqual([p["id"] for p in match_project_selection("费控", extended)], ["pbudget"])
+        self.assertEqual(
+            [p["id"] for p in match_project_selection("对比 618 和 旗舰店", extended)],
+            ["p618", "pflag"],
+        )
+        # Ambiguous substring ("大促" matches both 618大促上线 and 大促预算与费控) MUST NOT guess.
+        self.assertEqual(match_project_selection("大促", extended), [])
+        # Pure meta/confirmation words and full questions MUST NOT match.
+        self.assertEqual(match_project_selection("是的", extended), [])
+        self.assertEqual(match_project_selection("618的活动什么时候开始？", extended), [])
+        # Ordered ordinal selection against displayed candidate_project_ids.
+        self.assertEqual(
+            [p["id"] for p in match_project_selection("1", extended, candidate_project_ids=["p618", "pflag"])],
+            ["p618"],
+        )
+        self.assertEqual(
+            [p["id"] for p in match_project_selection("第二个", extended, candidate_project_ids=["p618", "pflag"])],
+            ["pflag"],
+        )
+        self.assertEqual(
+            [p["id"] for p in match_project_selection("第1个和第2个", extended, candidate_project_ids=["p618", "pflag"])],
+            ["p618", "pflag"],
+        )
+        self.assertEqual(
+            match_project_selection("5", extended, candidate_project_ids=["p618", "pflag"]),
+            [],
+        )
+
+    def test_extract_named_projects_anchors_unique_codes_without_date_false_positives(self):
+        catalog = [
+            {"id": "p618", "name": "618大促上线", "aliases": []},
+            {"id": "pq2", "name": "Q2重点客户攻坚", "aliases": []},
+            {"id": "p2025", "name": "2025年度平台升级", "aliases": []},
+        ]
+        self.assertEqual(extract_named_projects("618的满减券几点发？", catalog), {"p618"})
+        self.assertEqual(extract_named_projects("Q2的签约目标是多少？", catalog), {"pq2"})
+        # Calendar years and unit numbers must never trigger false project matching.
+        self.assertEqual(extract_named_projects("2025年的整体计划是什么？", catalog), set())
+        self.assertEqual(extract_named_projects("这个项目的活动什么时候开始？", catalog), set())
+        # Duplicate anchor across two projects must stay unresolved.
+        dup_catalog = [
+            {"id": "p618a", "name": "618大促上线", "aliases": []},
+            {"id": "p618b", "name": "618售后保障", "aliases": []},
+        ]
+        self.assertEqual(extract_named_projects("618的活动什么时候开始？", dup_catalog), set())
 
     def test_validate_session_state_resets_on_revocation_and_clears_stale_working_refs(self):
         state = {

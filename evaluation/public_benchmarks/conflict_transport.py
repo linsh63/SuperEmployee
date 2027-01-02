@@ -2,6 +2,7 @@
 
 import json
 import os
+from threading import local
 
 from harness.backend import create_app  # noqa: F401; preserve provider import order
 from harness.qa.providers import ChatModel
@@ -27,16 +28,35 @@ class DiagnosticChatModel(ChatModel):
     """Observe a response without persisting text, exception messages, URLs or keys.
 
     Requests, retries, prompts and parsing are inherited unchanged. Failure metadata
-    is attached to the exception only within the evaluator's synchronous invocation.
+    is stored thread-locally so concurrent window extractions cannot clobber each other.
     """
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._diag_local = local()
+
+    def _get_failure_metadata(self):
+        return getattr(self._diag_local, 'failure_metadata', {})
+
+    def _set_failure_metadata(self, metadata):
+        self._diag_local.failure_metadata = metadata
+
+    @property
+    def _benchmark_failure_metadata(self):
+        return self._get_failure_metadata()
+
+    @_benchmark_failure_metadata.setter
+    def _benchmark_failure_metadata(self, metadata):
+        self._set_failure_metadata(metadata)
+
     def complete_json(self, *args, **kwargs):
-        self._benchmark_failure_metadata = {}
+        self._set_failure_metadata({})
         try:
             return super().complete_json(*args, **kwargs)
         except Exception as error:
-            if self._benchmark_failure_metadata:
-                error.benchmark_failure_metadata = self._benchmark_failure_metadata
+            meta = self._get_failure_metadata()
+            if meta:
+                error.benchmark_failure_metadata = meta
             raise
 
     def _request(self, *args, **kwargs):
@@ -44,8 +64,8 @@ class DiagnosticChatModel(ChatModel):
         try:
             body = response.json()
         except (ValueError, TypeError):
-            self._benchmark_failure_metadata = {'diagnostic': {'finish_reason': None,
-                'classification': 'invalid_http_json', 'completion_tokens': None}}
+            self._set_failure_metadata({'diagnostic': {'finish_reason': None,
+                'classification': 'invalid_http_json', 'completion_tokens': None}})
             return response
         usage = _usage(body)
         finish, content, classification = None, None, 'invalid_response_shape'
@@ -79,9 +99,9 @@ class DiagnosticChatModel(ChatModel):
                         classification = 'json_object'
                     except (ValueError, TypeError):
                         classification = 'non_json'
-        self._benchmark_failure_metadata = {'diagnostic': {'finish_reason': finish,
+        self._set_failure_metadata({'diagnostic': {'finish_reason': finish,
             'classification': classification, 'completion_tokens': (usage or {}).get('completion_tokens')},
-            'usage': usage}
+            'usage': usage})
         return response
 
 

@@ -66,11 +66,14 @@ class ChatWindows:
             entries=json.loads(retry['sources_json'])
             valid=True
             for entry in entries:
-                actual=connection.execute('''SELECT w.status,w.attempts,s.status source_status,s.digest
+                actual=connection.execute('''SELECT w.status,w.attempts,s.status source_status,s.digest,
+                    EXISTS(SELECT 1 FROM source_projections sp WHERE sp.source_id=w.source_id AND sp.retired=1) AS retired,
+                    EXISTS(SELECT 1 FROM feishu_recalled_sources r WHERE r.source_id=w.source_id) AS recalled
                     FROM write_intakes w JOIN sources s ON s.id=w.source_id WHERE w.source_id=?''',
                     (entry['source_id'],)).fetchone()
                 if (actual is None or actual['status']!='queued' or actual['attempts']!=entry['attempts']
-                        or actual['source_status']!='ready' or actual['digest']!=entry['source_digest']):valid=False
+                        or actual['source_status']!='ready' or actual['digest']!=entry['source_digest']
+                        or actual['retired'] or actual['recalled']):valid=False
             if not valid:
                 cancelled+=1
                 connection.execute("UPDATE chat_window_retries SET status='failed',error='write_retry_input_changed' WHERE window_id=?",

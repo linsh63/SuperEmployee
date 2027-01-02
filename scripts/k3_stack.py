@@ -81,6 +81,7 @@ def check_port(port):
     if not 1 <= port <= 65535:
         raise RuntimeError('端口必须在 1–65535 之间。')
     with socket.socket() as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
             sock.bind(('127.0.0.1', port))
         except OSError:
@@ -251,7 +252,11 @@ def supervise(config, payload):
             if stop:
                 break
             child_env = env
-            if name == 'web':
+            if name == 'feishu':
+                # k3_stack already launches a dedicated `worker` process; disable the
+                # embedded BackgroundWorker inside feishu_live to avoid duplicate polling/indexing.
+                child_env = {**env, 'FEISHU_EMBEDDED_WORKER': '0'}
+            elif name == 'web':
                 child_env = {k: v for k, v in env.items() if not k.endswith('_API_KEY') and k != 'FEISHU_APP_SECRET'}
                 child_env.update(VITE_DATA_MODE='api', VITE_CHAT_MODE='',
                                  VITE_API_PROXY_TARGET=f"http://127.0.0.1:{config['api_port']}")

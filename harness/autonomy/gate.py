@@ -56,11 +56,13 @@ class AutonomyGateService:
         if not matched:
             return []
         # Only live, approved, exact-partition edges may participate in the traversal.
+        now = self.clock()
         by_object = {}
         for edge in connection.execute('''SELECT * FROM memory_edges WHERE team_id=? AND project_id=?
             AND visibility=? AND authority_status='approved' AND expired_at IS NULL
-            AND valid_at<=? AND (invalid_at IS NULL OR invalid_at>?)''', (team, project_id, visibility, self.clock(), self.clock())):
-            if edge['relation'] not in DEPENDENCY_RELATIONS:
+            AND valid_at<=? AND (invalid_at IS NULL OR invalid_at>?)
+            AND (valid_until IS NULL OR valid_until>?)''', (team, project_id, visibility, now, now, now)):
+            if edge['predicate_kind'] != 'depends_on' and edge['relation'] not in DEPENDENCY_RELATIONS:
                 continue
             sources = self.memory._edge_sources_visible(connection, actor['id'], edge)
             if sources:
@@ -379,6 +381,24 @@ class AutonomyGateService:
 
     def execute_auto_approvals_next(self) -> bool:
         if not bot_automation_enabled():
+            return False
+        with self.store.database.connect() as connection:
+            has_work = (
+                connection.execute('SELECT 1 FROM autonomy_reconcile_queue LIMIT 1').fetchone() is not None
+                or connection.execute(
+                    "SELECT 1 FROM schedule_reviews WHERE status='pending' AND auto_approval_state='eligible' LIMIT 1"
+                ).fetchone() is not None
+            )
+            if not has_work:
+                active_policies = connection.execute(
+                    "SELECT * FROM project_policies WHERE status='active'"
+                ).fetchall()
+                if active_policies:
+                    has_work = any(
+                        not self.policies.is_policy_live_in_transaction(connection, policy)[0]
+                        for policy in active_policies
+                    )
+        if not has_work:
             return False
         with self.store.database.connect(write=True) as connection:
             self.reconcile_in_transaction(connection, force=True)

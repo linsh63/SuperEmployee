@@ -75,6 +75,17 @@ class BackendStore:
             raise StoreError(409, "email_already_registered") from error
         return {"id": user_id, "email": email, "is_admin": is_admin}
 
+    def create_session(self, user_id, *, ttl_seconds: int = 12 * 3600):
+        token = token_urlsafe(32)
+        now = time()
+        with self.database.connect(write=True) as connection:
+            self.actor_by_id(connection, user_id)
+            connection.execute("DELETE FROM sessions WHERE user_id = ? AND expires_at <= ?", (user_id, now))
+            connection.execute(
+                "INSERT INTO sessions VALUES (?, ?, ?)", (token_digest(token), user_id, now + ttl_seconds)
+            )
+        return token
+
     def login(self, email, password):
         with self.database.connect() as connection:
             user = connection.execute(
@@ -83,14 +94,7 @@ class BackendStore:
         verified = password_hash.verify(password, user["password_hash"] if user else _dummy_hash)
         if not user or not verified:
             raise StoreError(401, "invalid_credentials")
-        token = token_urlsafe(32)
-        now = time()
-        with self.database.connect(write=True) as connection:
-            connection.execute("DELETE FROM sessions WHERE user_id = ? AND expires_at <= ?", (user["id"], now))
-            connection.execute(
-                "INSERT INTO sessions VALUES (?, ?, ?)", (token_digest(token), user["id"], now + 12 * 3600)
-            )
-        return token
+        return self.create_session(user["id"])
 
     def authenticate(self, token):
         with self.database.connect() as connection:
@@ -438,10 +442,16 @@ class BackendStore:
                 return True
 
             actor = {"id": claimed["actor"], "is_admin": bool(claimed["is_admin"])}
-            try:
-                self._require_job_import(connection, actor, claimed)
-            except StoreError:
-                error = "access_revoked"
+            if error is None and connection.execute(
+                "SELECT 1 FROM feishu_recalled_sources WHERE source_id = ?",
+                (job["source_id"],),
+            ).fetchone() is not None:
+                error = "feishu_message_recalled"
+            if error is None:
+                try:
+                    self._require_job_import(connection, actor, claimed)
+                except StoreError:
+                    error = "access_revoked"
 
             if error is None:
                 connection.execute("DELETE FROM source_fts WHERE source_id = ?", (job["source_id"],))
@@ -467,7 +477,11 @@ class BackendStore:
                         """,
                         (job["source_id"],),
                     ).fetchone() is not None
-                    if not is_pending_review and not is_chat_proj:
+                    is_space_source = connection.execute(
+                        "SELECT 1 FROM space_sources WHERE source_id = ?",
+                        (job["source_id"],),
+                    ).fetchone() is not None
+                    if not is_pending_review and not is_chat_proj and not is_space_source:
                         OperatingMemoryExtractor(self, None).enqueue_in_transaction(
                             connection, actor["id"], job["source_id"], trigger_kind="document_ready",
                         )

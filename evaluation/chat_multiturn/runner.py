@@ -48,16 +48,21 @@ def build_run_manifest(bundle):
         dirty=bool(subprocess.check_output(['git','diff','--name-only','HEAD'],cwd=root,text=True).strip())
     except (OSError,subprocess.CalledProcessError):
         git_sha=None;dirty=None
-    paths=sorted([*(root/'harness').rglob('*.py'),*(p for directory in ('evaluation/chat_multiturn',
-                                   'evaluation/m4','evaluation/m5_mixed')
-                 for p in (root/directory).glob('*.py'))])
+    paths=sorted([
+        *(root/'harness').rglob('*.py'),
+        *(root/'harness'/'agent'/'skills').rglob('*.md'),
+        *(p for directory in ('evaluation/chat_multiturn', 'evaluation/m4', 'evaluation/m5_mixed')
+          for p in (root/directory).glob('*.py')),
+    ])
     source={str(p.relative_to(root)):sha256(p.read_bytes()).hexdigest() for p in paths}
     data={str(p.relative_to(bundle)):sha256(p.read_bytes()).hexdigest() for p in sorted(bundle.rglob('*'))
           if p.is_file() and not p.is_symlink()}
     digest=lambda value:sha256(json.dumps(value,sort_keys=True).encode()).hexdigest()
     return {'git_sha':git_sha,'tracked_worktree_dirty':dirty,'source_sha256':digest(source),'source_files':source,
         'dataset_sha256':digest(data),'dataset_files':data,'switches':{
-            name:os.environ.get(name,'0') for name in ('HARNESS_CHAT_EVIDENCE_REUSE','HARNESS_CHAT_MEMORY_CONTEXT')}}
+            name:os.environ.get(name,'0') for name in ('HARNESS_CHAT_EVIDENCE_REUSE','HARNESS_CHAT_MEMORY_CONTEXT')},
+        'agent_switches':{name:os.environ.get(name,'1' if name=='HARNESS_AGENT_SKILLS' else '0') for name in (
+            'HARNESS_GOVERNANCE_RAG','HARNESS_AGENT_LOOP','HARNESS_AGENT_WRITE_TOOLS','HARNESS_AGENT_SKILLS')}}
 
 
 class ObservedChatModel:
@@ -89,6 +94,15 @@ class ObservedChatModel:
 
     def complete_json(self, task, instructions, data, *, max_tokens, **kwargs):
         return self.inner.complete_json(task, instructions, data, max_tokens=max_tokens, **kwargs)
+
+    def complete_with_tools(self, task, messages, tools=None, **kwargs):
+        self.tasks.append(task)
+        res = self.inner.complete_with_tools(task, messages, tools=tools, **kwargs)
+        self.usage.append({"task": task, **(res.usage or {})})
+        return res
+
+    def turn_client(self, cancel_token=None):
+        return self.inner.turn_client(cancel_token)
 
 
 def _source_publication_events(suite: dict):
@@ -679,6 +693,9 @@ class ChatMultiTurnWorkspace:
                 "retrieval_calls": len(self.searches),
                 "evidence_reused": bool((trace or {}).get("evidence_reused")),
                 "memory_context_ids": list((trace or {}).get("memory_context_ids") or ()),
+                "tool_trace": list((trace or {}).get("tool_trace") or ()),
+                "loaded_skills": list((trace or {}).get("loaded_skills") or ()),
+                "stop_reason": (trace or {}).get("stop_reason"),
                 "qa_tokens": sum(int(u.get("total_tokens") or 0) for u in self.observed.usage),
                 "latency_ms": latency_ms,
                 "session_phase": (state or {}).get("phase"),
@@ -826,6 +843,35 @@ def summarize_results(results: list[dict]) -> dict:
             "mean_latency_ms": round(mean(t["latency_ms"] for t in turns), 1) if turns else 0.0,
         }
 
+    latencies = sorted(float(t["latency_ms"]) for t in all_turns if t.get("latency_ms") is not None)
+
+    def _percentile(sorted_vals: list[float], p: float) -> float:
+        if not sorted_vals:
+            return 0.0
+        idx = (len(sorted_vals) - 1) * p
+        lo = int(idx)
+        hi = min(lo + 1, len(sorted_vals) - 1)
+        return round(sorted_vals[lo] + (idx - lo) * (sorted_vals[hi] - sorted_vals[lo]), 1)
+
+    total_tool_calls = 0
+    tool_error_calls = 0
+    self_healed_turns = 0
+    skills_loaded_turns = 0
+    stop_reason_counts: dict[str, int] = {}
+    for t in all_turns:
+        trace_items = t.get("tool_trace") or ()
+        if trace_items:
+            total_tool_calls += len(trace_items)
+            errs = sum(1 for item in trace_items if isinstance(item, dict) and item.get("ok") is False)
+            tool_error_calls += errs
+            if errs > 0 and t["score"]["pass"]:
+                self_healed_turns += 1
+        if t.get("loaded_skills"):
+            skills_loaded_turns += 1
+        sr = t.get("stop_reason")
+        if sr:
+            stop_reason_counts[sr] = stop_reason_counts.get(sr, 0) + 1
+
     return {
         'planned_judgments':sum(t.get('planned_judgment',False) for t in all_turns),
         'judged':sum(t.get('semantic_pass') is not None for t in all_turns),
@@ -845,6 +891,16 @@ def summarize_results(results: list[dict]) -> dict:
         "memory_context_turns": sum(bool(t.get("memory_context_ids")) for t in all_turns),
         "mean_tokens_per_turn": round(mean(t.get("qa_tokens", 0) for t in all_turns), 1) if all_turns else 0.0,
         "mean_latency_ms": round(mean(t["latency_ms"] for t in all_turns), 1) if all_turns else 0.0,
+        "p50_latency_ms": _percentile(latencies, 0.50),
+        "p95_latency_ms": _percentile(latencies, 0.95),
+        "trajectory": {
+            "total_tool_calls": total_tool_calls,
+            "tool_error_calls": tool_error_calls,
+            "self_healed_turns": self_healed_turns,
+            "skills_loaded_turns": skills_loaded_turns,
+            "finalize_turns": sum(1 for t in all_turns if "agent_finalize" in (t.get("tasks") or ())),
+            "stop_reasons": stop_reason_counts,
+        },
         "bypass_turns_checked": len(bypass_turns),
         "by_bucket": bucket_summary,
     }

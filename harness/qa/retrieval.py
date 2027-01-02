@@ -8,7 +8,7 @@ import math
 import os
 import re
 from threading import Lock
-from time import time
+from time import perf_counter, time
 
 try:
     import numpy as _np
@@ -194,6 +194,31 @@ class SQLiteRetriever:
         self._tokenizer = None
         self._tokenizer_lock = Lock()
 
+    def warmup(self):
+        """Preload jieba dictionary and local embedding/rerank models to eliminate first-query cold start."""
+        started = perf_counter()
+        tokenizer_ready = False
+        try:
+            self._terms("预热")
+            tokenizer_ready = True
+        except Exception as error:
+            logger.debug("Retriever tokenizer warmup skipped: %s", type(error).__name__)
+        embedder_warmup = getattr(self.embedder, "warmup", None)
+        embedder_ready = bool(embedder_warmup()) if callable(embedder_warmup) else False
+        reranker_warmup = getattr(self.reranker, "warmup", None) if self.reranker is not None else None
+        reranker_ready = bool(reranker_warmup()) if callable(reranker_warmup) else False
+        elapsed_ms = round((perf_counter() - started) * 1000, 1)
+        logger.info(
+            "retriever_warmup_done elapsed_ms=%.1f tokenizer=%s embedder=%s reranker=%s",
+            elapsed_ms, tokenizer_ready, embedder_ready, reranker_ready,
+        )
+        return {
+            "elapsed_ms": elapsed_ms,
+            "tokenizer": tokenizer_ready,
+            "embedder": embedder_ready,
+            "reranker": reranker_ready,
+        }
+
     def _terms(self, text):
         with self._tokenizer_lock:
             if self._tokenizer is None:
@@ -226,7 +251,13 @@ class SQLiteRetriever:
                 SELECT s.id, s.name, f.body FROM sources AS s
                 JOIN source_fts AS f ON f.source_id = s.id
                 LEFT JOIN qa_index AS i ON i.source_id = s.id
-                WHERE s.status = 'ready' AND (i.source_id IS NULL OR i.embedding_model != ? OR EXISTS (
+                WHERE s.status = 'ready'
+                  AND NOT EXISTS (SELECT 1 FROM feishu_recalled_sources r WHERE r.source_id = s.id)
+                  AND NOT EXISTS (
+                      SELECT 1 FROM space_sources sx JOIN space_items si ON si.id = sx.item_id
+                      WHERE sx.source_id = s.id AND (si.deleted_at IS NOT NULL OR sx.version < si.version)
+                  )
+                  AND (i.source_id IS NULL OR i.embedding_model != ? OR EXISTS (
                     SELECT 1 FROM qa_chunks AS old WHERE old.source_id = s.id
                     AND (old.char_start IS NULL OR old.char_end IS NULL)
                 ))
@@ -246,7 +277,20 @@ class SQLiteRetriever:
                 pass
 
         with self.store.database.connect(write=True) as connection:
-            if not connection.execute("SELECT 1 FROM sources WHERE id = ? AND status = 'ready'", (source["id"],)).fetchone():
+            still_valid = connection.execute("""
+                SELECT 1 FROM sources AS s
+                WHERE s.id = ? AND s.status = 'ready'
+                  AND NOT EXISTS (SELECT 1 FROM feishu_recalled_sources r WHERE r.source_id = s.id)
+                  AND NOT EXISTS (
+                      SELECT 1 FROM space_sources sx JOIN space_items si ON si.id = sx.item_id
+                      WHERE sx.source_id = s.id AND (si.deleted_at IS NOT NULL OR sx.version < si.version)
+                  )
+            """, (source["id"],)).fetchone()
+            if not still_valid:
+                connection.execute("DELETE FROM qa_fts WHERE chunk_id IN (SELECT id FROM qa_chunks WHERE source_id = ?)",
+                                   (source["id"],))
+                connection.execute("DELETE FROM qa_chunks WHERE source_id = ?", (source["id"],))
+                connection.execute("DELETE FROM qa_index WHERE source_id = ?", (source["id"],))
                 return True
             connection.execute("DELETE FROM qa_fts WHERE chunk_id IN (SELECT id FROM qa_chunks WHERE source_id = ?)",
                                (source["id"],))
@@ -268,6 +312,33 @@ class SQLiteRetriever:
             rebind_source_chunks_in_transaction(connection, source["id"], source_text=source["body"])
             revision = self.store.database.bump_revision(connection)
             connection.execute("INSERT OR IGNORE INTO qa_index_availability VALUES (?, ?)", (source["id"], revision))
+            # Enqueue operating-memory extraction for Space revisions strictly AFTER
+            # qa_index_availability activates space_items.active_version, skipping rollbacks
+            # (never re-extract stale rolled-back history) and unreviewed non-owner edits.
+            from harness.operating_memory.extractor import OperatingMemoryExtractor, auto_extract_enabled
+            if auto_extract_enabled():
+                activated = connection.execute("""
+                    SELECT x.item_id, x.version, e.actor_id, e.action
+                    FROM space_sources x
+                    JOIN space_items i ON i.id = x.item_id
+                    LEFT JOIN space_edits e
+                        ON e.item_id = x.item_id AND e.version = x.version AND e.action != 'delete'
+                    WHERE x.source_id = ? AND i.deleted_at IS NULL AND i.active_version = x.version
+                """, (source["id"],)).fetchone()
+                if activated is not None and activated["action"] != "rollback":
+                    extractor = OperatingMemoryExtractor(self.store, None)
+                    for sx in connection.execute("""
+                        SELECT x.source_id, s.project_id, s.imported_by
+                        FROM space_sources x JOIN sources s ON s.id = x.source_id
+                        WHERE x.item_id = ? AND x.version = ? AND s.status = 'ready'
+                    """, (activated["item_id"], activated["version"])).fetchall():
+                        editor_id = activated["actor_id"] or sx["imported_by"]
+                        editor = self.store.actor_by_id(connection, editor_id)
+                        is_owner = self.store._project_roles(connection, editor).get(sx["project_id"]) == "owner"
+                        if is_owner or activated["action"] == "governance_apply":
+                            extractor.enqueue_in_transaction(
+                                connection, editor_id, sx["source_id"], trigger_kind="document_ready",
+                            )
         return True
 
     def _lexical(self, connection, scope, args, terms, identifiers, pool):
@@ -524,7 +595,11 @@ class SQLiteRetriever:
                     governance_rag_enabled,
                 )
                 gov_active = governance_rag_enabled()
+            query_entity_ids: set[str] = set()
+            query_terms: set[str] | None = None
             if gov_active:
+                from harness.operating_memory.service import OperatingMemoryService
+                query_terms = set(OperatingMemoryService(self.store)._terms(query))
                 graph_expanded_ids, graph_reasons = expand_graph_candidates(
                     connection,
                     self.store,
@@ -538,6 +613,7 @@ class SQLiteRetriever:
                     scope_args=args,
                     embedder=self.embedder,
                     role_ceiling=role_ceiling,
+                    out_query_entity_ids=query_entity_ids,
                 )
                 if graph_expanded_ids:
                     base_top = max(scores.values(), default=0.5)
@@ -559,6 +635,8 @@ class SQLiteRetriever:
                     scope_sql=scope,
                     scope_args=args,
                     role_ceiling=role_ceiling,
+                    query_entity_ids=query_entity_ids,
+                    query_terms=query_terms,
                 )
                 if replacement_ids:
                     base_top = max(scores.values(), default=0.5)
@@ -605,6 +683,8 @@ class SQLiteRetriever:
                 edge_map,
                 graph_reasons=graph_reasons,
                 replacement_ids=replacement_ids,
+                query_entity_ids=query_entity_ids,
+                query_terms=query_terms,
             )
         rerank_error = (getattr(self.reranker, "last_error", None)
                         if shortlist_ids and not reranked and os.environ.get("HARNESS_DISABLE_RERANK") != "1"
@@ -616,6 +696,14 @@ class SQLiteRetriever:
             evidence = self._linked_evidence(actor, projects, snapshot, evidence, role_ceiling=role_ceiling)
         elif channel == "pending_changes" and evidence:
             evidence = self._matter_resolutions(actor, projects, snapshot, evidence, role_ceiling=role_ceiling)
+        elif channel == "all" and evidence:
+            if any("change_evidence" in item for item in evidence):
+                evidence = self._linked_evidence(actor, projects, snapshot, evidence, role_ceiling=role_ceiling)
+            if any(
+                (item.get("change_evidence") or {}).get("kind") in {"proposal", "suspected_rule_change"}
+                for item in evidence
+            ):
+                evidence = self._matter_resolutions(actor, projects, snapshot, evidence, role_ceiling=role_ceiling)
         gov_sources_by_chunk = gov_trace.get("governance_sources_by_chunk") or {}
         gov_memory_sources = list(dict.fromkeys(
             sid

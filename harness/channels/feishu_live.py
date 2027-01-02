@@ -206,7 +206,8 @@ def main():
             if model is not None:
                 model.close()
         return
-    background = BackgroundWorker(app.state.store, app.state.qa)
+    embedded_worker = os.environ.get("FEISHU_EMBEDDED_WORKER", "1").strip().lower() not in {"0", "false", "no", "off"}
+    background = BackgroundWorker(app.state.store, app.state.qa) if embedded_worker else None
     stop = Event()
 
     def _reconcile_interval() -> int:
@@ -226,7 +227,7 @@ def main():
                     next_reconcile = monotonic() + reconcile_interval
                     worker.reconcile_memberships()
                 work_done = worker.process_next()
-                indexed = background.process_next()
+                indexed = background.process_next() if background is not None else False
             except Exception as error:
                 logger.error("feishu_worker_cycle_failed type=%s", type(error).__name__)
                 stop.wait(2)

@@ -1,6 +1,8 @@
 """Local embedding and compatible chat model transports."""
 
+from contextlib import contextmanager, nullcontext
 from ctypes import CDLL, byref, c_int
+from dataclasses import dataclass
 import json
 import logging
 import math
@@ -12,6 +14,7 @@ from time import sleep
 
 import httpx
 
+from harness.agent.cancellation import TurnCancelledError
 from harness.backend.runtime import measure
 from harness.backend.store import StoreError
 from .answer_stream import AnswerDelta, AnswerParts
@@ -104,6 +107,18 @@ class LocalBGE:
             raise
         except Exception as error:
             raise EmbeddingUnavailable(type(error).__name__) from error
+
+    def warmup(self):
+        if self._model is not None:
+            return True
+        if not self.is_available():
+            return False
+        try:
+            self.embed(["warmup"])
+            return True
+        except EmbeddingUnavailable as error:
+            logger.debug("Local embedding warmup skipped: %s", error)
+            return False
 
 
 class LocalEnglishBGE(LocalBGE):
@@ -226,6 +241,18 @@ class LocalReranker:
         except Exception as error:
             raise RerankingUnavailable(type(error).__name__) from error
 
+    def warmup(self):
+        if self._model is not None:
+            return True
+        if not self.is_available():
+            return False
+        try:
+            self.rerank("warmup", ["warmup"])
+            return True
+        except RerankingUnavailable as error:
+            logger.debug("Local reranker warmup skipped: %s", error)
+            return False
+
 
 def configured_embedder(cache_dir, *, download=False):
     provider = os.environ.get("HARNESS_EMBEDDING_PROVIDER", "local").strip().lower()
@@ -252,13 +279,14 @@ def configured_reranker(embedder):
     if provider == "none":
         return None
     if provider == "local":
-        return LocalReranker(embedder.cache_dir)
+        cache_dir = getattr(embedder, "cache_dir", None)
+        return LocalReranker(cache_dir) if cache_dir is not None else None
     if provider == "siliconflow":
         from .siliconflow import SiliconFlowReranker
         return SiliconFlowReranker(os.environ.get("SILICONFLOW_API_KEY", ""),
             model=os.environ.get("HARNESS_RERANK_MODEL", "BAAI/bge-reranker-v2-m3"),
             base_url=os.environ.get("SILICONFLOW_BASE_URL", "https://api.siliconflow.cn/v1"),
-            cache_dir=embedder.cache_dir)
+            cache_dir=getattr(embedder, "cache_dir", ""))
     raise ValueError("Unknown reranker provider")
 
 
@@ -710,6 +738,21 @@ class AnswerOutputError(RunFailure):
         super().__init__(502, "invalid_model_output", task, reason, 1)
 
 
+@dataclass(frozen=True)
+class ToolCallItem:
+    id: str
+    name: str
+    arguments: str
+
+
+@dataclass(frozen=True)
+class ToolTurnResult:
+    content: str
+    tool_calls: tuple[ToolCallItem, ...]
+    finish_reason: str
+    usage: dict
+
+
 class ChatModel:
     def __init__(self, endpoint, key, name, *, timeout=30):
         cleaned = endpoint.rstrip("/")
@@ -730,17 +773,52 @@ class ChatModel:
     def close(self):
         self._client.close()
 
+    @contextmanager
+    def turn_client(self, cancel_token=None):
+        """Return a per-turn keep-alive httpx.Client bound to cancel_token when cancellable."""
+        if cancel_token is None:
+            yield self._client
+            return
+        client = httpx.Client()
+        try:
+            with cancel_token.register(client.close):
+                yield client
+        finally:
+            try:
+                client.close()
+            except Exception:
+                pass
+
+    @staticmethod
+    def _pause(delay, cancel_token=None):
+        if cancel_token is None:
+            sleep(delay)
+        else:
+            cancel_token.sleep(delay)
+
+    def _apply_model_limits(self, payload, max_tokens):
+        lower_name = self.name.casefold()
+        if lower_name.startswith(("gpt-5", "o1", "o3", "o4")):
+            payload["max_completion_tokens"] = max(max_tokens, 2400)
+        else:
+            payload["max_tokens"] = max_tokens
+        if httpx.URL(self.endpoint).host == "api.deepseek.com" and self.name in {"deepseek-flash", "deepseek-v4-pro"}:
+            payload["thinking"] = {"type": "disabled"}
+
     def complete(self, task, data):
         return self.complete_with_usage(task, data)[0]
 
-    def complete_with_usage(self, task, data):
-        return self.complete_json(task, PROMPTS[task], data, max_tokens=1500)
+    def complete_with_usage(self, task, data, *, cancel_token=None, client=None):
+        return self.complete_json(task, PROMPTS[task], data, max_tokens=1500,
+                                  cancel_token=cancel_token, client=client)
 
-    def stream_answer_with_usage(self, task, data, on_delta):
-        return self.complete_json(task, PROMPTS[task], data, max_tokens=1500, on_delta=on_delta)
+    def stream_answer_with_usage(self, task, data, on_delta, *, cancel_token=None, client=None):
+        return self.complete_json(task, PROMPTS[task], data, max_tokens=1500, on_delta=on_delta,
+                                  cancel_token=cancel_token, client=client)
 
-    def stream_answer_parts_with_usage(self, task, data, on_part):
-        return self.complete_json(task, PROMPTS[task], data, max_tokens=1500, on_part=on_part)
+    def stream_answer_parts_with_usage(self, task, data, on_part, *, cancel_token=None, client=None):
+        return self.complete_json(task, PROMPTS[task], data, max_tokens=1500, on_part=on_part,
+                                  cancel_token=cancel_token, client=client)
 
     def summarize_answer(self, question, answer):
         result, _ = self.complete_json("chat_summary", CHAT_SUMMARY_PROMPT,
@@ -776,6 +854,9 @@ class ChatModel:
             result, _ = json.JSONDecoder().raw_decode(stripped, first)
         if not isinstance(result, dict):
             raise ValueError("expected a JSON object")
+        # Strip DeepSeek json_object protocol echo centrally when payload fields are present.
+        if result.get("type") == "json_object" and len(result) > 1:
+            result = {k: v for k, v in result.items() if k != "type"}
         return result
 
     @staticmethod
@@ -804,7 +885,10 @@ class ChatModel:
         }
         return text, usage
 
-    def complete_json(self, task, instructions, data, *, max_tokens, on_delta=None, on_part=None, quick=False):
+    def complete_json(self, task, instructions, data, *, max_tokens, on_delta=None, on_part=None, quick=False,
+                      cancel_token=None, client=None):
+        if cancel_token is not None:
+            cancel_token.raise_if_cancelled()
         user_content = json.dumps(data, ensure_ascii=False)
         if self.api_style == "responses":
             payload = {
@@ -823,20 +907,16 @@ class ChatModel:
                 ],
                 "response_format": {"type": "json_object"},
             }
-            lower_name = self.name.casefold()
-            if lower_name.startswith(("gpt-5", "o1", "o3", "o4")):
-                payload["max_completion_tokens"] = max(max_tokens, 2400)
-            else:
-                payload["max_tokens"] = max_tokens
-            if httpx.URL(self.endpoint).host == "api.deepseek.com" and self.name in {"deepseek-flash", "deepseek-v4-pro"}:
-                payload["thinking"] = {"type": "disabled"}
+            self._apply_model_limits(payload, max_tokens)
 
         if (on_delta is not None or on_part is not None) and self.api_style == "chat_completions":
             with measure("llm"):
                 parser = AnswerParts if on_part is not None else AnswerDelta
-                return self._stream_json(task, payload, on_part or on_delta, parser)
+                return self._stream_json(task, payload, on_part or on_delta, parser,
+                                         cancel_token=cancel_token, client=client)
         with measure("llm"):
-            response = self._request(task, payload, quick=True) if quick else self._request(task, payload)
+            response = (self._request(task, payload, quick=True, cancel_token=cancel_token, client=client)
+                        if quick else self._request(task, payload, cancel_token=cancel_token, client=client))
         try:
             body = response.json()
             if self.api_style == "responses":
@@ -852,50 +932,237 @@ class ChatModel:
             logger.warning("invalid_model_output stage=%s reason=json_parse", stage)
             raise StoreError(502, "invalid_model_output") from None
 
-    def _stream_json(self, task, payload, emit, parser_factory):
-        for attempt in range(1, 4):
-            parser = parser_factory()
-            try:
-                return self._read_stream_json(task, payload, emit, parser, attempt)
-            except httpx.HTTPError as error:
-                detail, delay = self._retry_info(error, attempt)
-                if parser.buffer or attempt == 3 or delay is None:
-                    raise ModelRequestError(task, detail, attempt) from error
-                sleep(delay)
+    def complete_with_tools(
+        self,
+        task,
+        messages,
+        tools=None,
+        *,
+        tool_choice="auto",
+        max_tokens=1800,
+        on_delta=None,
+        cancel_token=None,
+        client=None,
+        stream=True,
+    ) -> ToolTurnResult:
+        """Execute one OpenAI-compatible tool-calling turn with streaming and cancellation support."""
+        if cancel_token is not None:
+            cancel_token.raise_if_cancelled()
+        payload = {
+            "model": self.name,
+            "messages": messages,
+        }
+        self._apply_model_limits(payload, max_tokens)
+        if tools:
+            payload["tools"] = tools
+            payload["tool_choice"] = tool_choice
 
-    def _read_stream_json(self, task, payload, emit, parser, attempt):
-        usage = {}
-        finished = False
+        if stream and self.api_style == "chat_completions":
+            with measure("llm"):
+                return self._stream_tool_turn(task, payload, on_delta=on_delta,
+                                              cancel_token=cancel_token, client=client)
+
+        with measure("llm"):
+            response = self._request(task, payload, cancel_token=cancel_token, client=client)
         try:
-            with self._client.stream(
+            body = response.json()
+            choice = body["choices"][0]
+            message = choice["message"]
+            content = message.get("content") or ""
+            raw_calls = message.get("tool_calls") or []
+            parsed_calls = []
+            for idx, item in enumerate(raw_calls):
+                fn = item.get("function") or {}
+                name = fn.get("name") or ""
+                if not name:
+                    continue
+                call_id = item.get("id") or f"call_{idx}"
+                raw_args = fn.get("arguments")
+                arguments = raw_args if isinstance(raw_args, str) else json.dumps(raw_args or {}, ensure_ascii=False)
+                parsed_calls.append(ToolCallItem(id=call_id, name=name, arguments=arguments))
+            finish_reason = choice.get("finish_reason") or ("tool_calls" if parsed_calls else "stop")
+            return ToolTurnResult(
+                content=content,
+                tool_calls=tuple(parsed_calls),
+                finish_reason=finish_reason,
+                usage=body.get("usage") or {},
+            )
+        except (ValueError, KeyError, IndexError, TypeError, AttributeError):
+            logger.warning("invalid_model_output stage=%s reason=tool_response_parse", task)
+            raise StoreError(502, "invalid_model_output") from None
+
+    def _stream_tool_turn(self, task, payload, *, on_delta=None, cancel_token=None, client=None) -> ToolTurnResult:
+        for attempt in range(1, 4):
+            if cancel_token is not None:
+                cancel_token.raise_if_cancelled()
+            emitted = {"any": False}
+            try:
+                return self._read_stream_tool_turn(
+                    task, payload, on_delta=on_delta, cancel_token=cancel_token,
+                    client=client, attempt=attempt, emitted=emitted,
+                )
+            except TurnCancelledError:
+                raise
+            except (httpx.HTTPError, RuntimeError, OSError) as error:
+                if cancel_token is not None and cancel_token.is_cancelled():
+                    raise TurnCancelledError(cancel_token.reason or "cancelled") from error
+                if not isinstance(error, httpx.HTTPError):
+                    raise ModelRequestError(task, type(error).__name__, attempt) from error
+                detail, delay = self._retry_info(error, attempt)
+                if emitted["any"] or attempt == 3 or delay is None:
+                    raise ModelRequestError(task, detail, attempt) from error
+                self._pause(delay, cancel_token)
+
+    def _read_stream_tool_turn(
+        self, task, payload, *, on_delta, cancel_token, client, attempt, emitted
+    ) -> ToolTurnResult:
+        usage = {}
+        finish_reason = None
+        content_parts: list[str] = []
+        call_slots: dict[int, dict] = {}
+        http_client = client or self._client
+        try:
+            with http_client.stream(
                 "POST", self.endpoint, headers={"Authorization": f"Bearer {self.key}"},
                 json={**payload, "stream": True, "stream_options": {"include_usage": True}},
                 timeout=self.timeout,
             ) as response:
-                response.raise_for_status()
-                for line in response.iter_lines():
-                    if not line.startswith("data:"):
-                        continue
-                    value = line[5:].strip()
-                    if value == "[DONE]":
-                        break
-                    frame = json.loads(value)
-                    if frame.get("error"):
-                        raise ModelRequestError(task, "stream interrupted", attempt)
-                    if frame.get("usage"):
-                        usage = frame["usage"]
-                    for choice in frame.get("choices", []):
-                        if choice.get("finish_reason") not in (None, "stop"):
-                            raise ValueError("streamed answer did not finish normally")
-                        finished |= choice.get("finish_reason") == "stop"
-                        fragment = (choice.get("delta") or {}).get("content")
-                        if isinstance(fragment, str) and (ready := parser.push(fragment)):
-                            for value in (ready if isinstance(ready, list) else [ready]):
-                                emit(value)
+                guard = cancel_token.register(response.close) if cancel_token is not None else nullcontext()
+                with guard:
+                    if cancel_token is not None:
+                        cancel_token.raise_if_cancelled()
+                    response.raise_for_status()
+                    for line in response.iter_lines():
+                        if cancel_token is not None:
+                            cancel_token.raise_if_cancelled()
+                        if not line.startswith("data:"):
+                            continue
+                        value = line[5:].strip()
+                        if value == "[DONE]":
+                            break
+                        frame = json.loads(value)
+                        if frame.get("error"):
+                            raise ModelRequestError(task, "stream interrupted", attempt)
+                        if frame.get("usage"):
+                            usage = frame["usage"]
+                        for choice in frame.get("choices", []):
+                            if choice.get("finish_reason") is not None:
+                                finish_reason = choice["finish_reason"]
+                            delta = choice.get("delta") or {}
+                            fragment = delta.get("content")
+                            if isinstance(fragment, str) and fragment:
+                                emitted["any"] = True
+                                content_parts.append(fragment)
+                                if on_delta is not None:
+                                    on_delta(fragment)
+                            for tc in delta.get("tool_calls") or ():
+                                emitted["any"] = True
+                                raw_idx = tc.get("index")
+                                idx = raw_idx if isinstance(raw_idx, int) else len(call_slots)
+                                slot = call_slots.setdefault(idx, {"id": "", "name": "", "args": []})
+                                if tc.get("id"):
+                                    slot["id"] = tc["id"]
+                                fn = tc.get("function") or {}
+                                if fn.get("name"):
+                                    slot["name"] += fn["name"]
+                                if isinstance(fn.get("arguments"), str) and fn["arguments"]:
+                                    slot["args"].append(fn["arguments"])
+            if cancel_token is not None:
+                cancel_token.raise_if_cancelled()
+            # R7: Reject truncated SSE streams lacking an explicit terminal finish_reason
+            # (never turn a mid-stream network EOF into finish_reason='stop' or run partial tool args).
+            valid_reasons = {"stop", "tool_calls", "length", "function_call", "content_filter"}
+            if finish_reason not in valid_reasons:
+                raise ModelRequestError(task, "incomplete stream", attempt)
+            tool_calls = tuple(
+                ToolCallItem(
+                    id=slot["id"] or f"call_{idx}",
+                    name=slot["name"],
+                    arguments="".join(slot["args"]),
+                )
+                for idx, slot in sorted(call_slots.items())
+                if slot["name"]
+            )
+            return ToolTurnResult(
+                content="".join(content_parts),
+                tool_calls=tool_calls,
+                finish_reason=finish_reason,
+                usage=usage,
+            )
+        except TurnCancelledError:
+            raise
+        except (ValueError, TypeError, AttributeError, RecursionError):
+            if cancel_token is not None and cancel_token.is_cancelled():
+                raise TurnCancelledError(cancel_token.reason or "cancelled") from None
+            logger.warning("invalid_model_output stage=%s reason=stream_tool_parse", task)
+            raise StoreError(502, "invalid_model_output") from None
+
+    def _stream_json(self, task, payload, emit, parser_factory, *, cancel_token=None, client=None):
+        for attempt in range(1, 4):
+            if cancel_token is not None:
+                cancel_token.raise_if_cancelled()
+            parser = parser_factory()
+            try:
+                return self._read_stream_json(task, payload, emit, parser, attempt,
+                                              cancel_token=cancel_token, client=client)
+            except TurnCancelledError:
+                raise
+            except (httpx.HTTPError, RuntimeError, OSError) as error:
+                if cancel_token is not None and cancel_token.is_cancelled():
+                    raise TurnCancelledError(cancel_token.reason or "cancelled") from error
+                if not isinstance(error, httpx.HTTPError):
+                    raise ModelRequestError(task, type(error).__name__, attempt) from error
+                detail, delay = self._retry_info(error, attempt)
+                if parser.buffer or attempt == 3 or delay is None:
+                    raise ModelRequestError(task, detail, attempt) from error
+                self._pause(delay, cancel_token)
+
+    def _read_stream_json(self, task, payload, emit, parser, attempt, *, cancel_token=None, client=None):
+        usage = {}
+        finished = False
+        http_client = client or self._client
+        try:
+            with http_client.stream(
+                "POST", self.endpoint, headers={"Authorization": f"Bearer {self.key}"},
+                json={**payload, "stream": True, "stream_options": {"include_usage": True}},
+                timeout=self.timeout,
+            ) as response:
+                guard = cancel_token.register(response.close) if cancel_token is not None else nullcontext()
+                with guard:
+                    if cancel_token is not None:
+                        cancel_token.raise_if_cancelled()
+                    response.raise_for_status()
+                    for line in response.iter_lines():
+                        if cancel_token is not None:
+                            cancel_token.raise_if_cancelled()
+                        if not line.startswith("data:"):
+                            continue
+                        value = line[5:].strip()
+                        if value == "[DONE]":
+                            break
+                        frame = json.loads(value)
+                        if frame.get("error"):
+                            raise ModelRequestError(task, "stream interrupted", attempt)
+                        if frame.get("usage"):
+                            usage = frame["usage"]
+                        for choice in frame.get("choices", []):
+                            if choice.get("finish_reason") not in (None, "stop"):
+                                raise ValueError("streamed answer did not finish normally")
+                            finished |= choice.get("finish_reason") == "stop"
+                            fragment = (choice.get("delta") or {}).get("content")
+                            if isinstance(fragment, str) and (ready := parser.push(fragment)):
+                                for value in (ready if isinstance(ready, list) else [ready]):
+                                    emit(value)
+            if cancel_token is not None:
+                cancel_token.raise_if_cancelled()
             if not finished:
                 raise ModelRequestError(task, "incomplete stream", attempt)
             return self._parse_json_text(parser.buffer), usage
+        except TurnCancelledError:
+            raise
         except (ValueError, TypeError, AttributeError, RecursionError):
+            if cancel_token is not None and cancel_token.is_cancelled():
+                raise TurnCancelledError(cancel_token.reason or "cancelled") from None
             logger.warning("invalid_model_output stage=%s reason=stream_json_parse", task)
             raise StoreError(502, "invalid_model_output") from None
 
@@ -911,11 +1178,14 @@ class ChatModel:
         transient = isinstance(error, (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError))
         return type(error).__name__, delay if transient else None
 
-    def _request(self, task, payload, *, quick=False):
+    def _request(self, task, payload, *, quick=False, cancel_token=None, client=None):
         max_attempts = 1 if quick else 3
+        http_client = client or self._client
         for attempt in range(1, max_attempts + 1):
+            if cancel_token is not None:
+                cancel_token.raise_if_cancelled()
             try:
-                response = self._client.post(
+                response = http_client.post(
                     self.endpoint,
                     headers={"Authorization": f"Bearer {self.key}"},
                     json=payload,
@@ -923,11 +1193,15 @@ class ChatModel:
                 )
                 response.raise_for_status()
                 return response
-            except httpx.HTTPError as error:
+            except (httpx.HTTPError, RuntimeError, OSError) as error:
+                if cancel_token is not None and cancel_token.is_cancelled():
+                    raise TurnCancelledError(cancel_token.reason or "cancelled") from error
+                if not isinstance(error, httpx.HTTPError):
+                    raise ModelRequestError(task, type(error).__name__, attempt) from error
                 detail, delay = self._retry_info(error, attempt)
                 if attempt == max_attempts or delay is None:
                     raise ModelRequestError(task, detail, attempt) from error
-            sleep(delay)
+            self._pause(delay, cancel_token)
 
 
 def configured_model():

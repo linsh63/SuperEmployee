@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, Request, Response
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
+from harness.agent.cancellation import CancellationToken, TurnCancelledError
 from .store import StoreError
 
 logger = logging.getLogger(__name__)
@@ -23,12 +24,19 @@ class Ask(BaseModel):
     session_id: SessionId
     content: Annotated[str, Field(min_length=1, max_length=4000)]
     include_timeline: bool = False
+    request_id: str | None = Field(default=None, min_length=1, max_length=128)
 
 
 class Rename(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     title: Annotated[str, Field(min_length=1, max_length=120)]
+
+
+class CancelInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    request_id: str | None = Field(default=None, max_length=128)
 
 
 def chat_routes(chat, current_user):
@@ -41,12 +49,14 @@ def chat_routes(chat, current_user):
 
     @router.post("/ask")
     def ask(body: Ask, request: Request, actor: Actor):
-        return chat.ask(actor, body.team_id, body.session_id, body.content, request.state.request_id,
+        request_id = body.request_id or request.state.request_id
+        return chat.ask(actor, body.team_id, body.session_id, body.content, request_id,
                         include_timeline=body.include_timeline)
 
     @router.post("/ask/stream")
     async def ask_stream(body: Ask, request: Request, actor: Actor):
-        request_id = request.state.request_id
+        request_id = body.request_id or request.state.request_id
+        cancel_token = CancellationToken()
 
         async def events():
             loop = asyncio.get_running_loop()
@@ -66,7 +76,9 @@ def chat_routes(chat, current_user):
                 try:
                     answer = chat.ask(actor, body.team_id, body.session_id, body.content, request_id,
                                       on_event=emit, on_title_task=watch_title,
-                                      include_timeline=body.include_timeline)
+                                      include_timeline=body.include_timeline, cancel_token=cancel_token)
+                except TurnCancelledError as error:
+                    emit("cancelled", {"reason": error.reason})
                 except StoreError as error:
                     emit("error", {"code": error.code, "status": error.status})
                 except Exception:
@@ -91,15 +103,29 @@ def chat_routes(chat, current_user):
             task = asyncio.create_task(asyncio.to_thread(run))
             title_pending = False
             answered = False
+            idle_ticks = 0
+            is_disconnected = getattr(request, "is_disconnected", None)
             try:
                 while True:
+                    if not answered and callable(is_disconnected) and await is_disconnected():
+                        cancel_token.cancel("client_disconnected")
+                        await task
+                        return
                     try:
-                        frame = await asyncio.wait_for(pending.get(), timeout=9 if answered else 12)
+                        frame = await asyncio.wait_for(pending.get(), timeout=9 if answered else 0.25)
                     except TimeoutError:
                         if answered:
                             return
-                        yield ": keepalive\n\n"
+                        if callable(is_disconnected) and await is_disconnected():
+                            cancel_token.cancel("client_disconnected")
+                            await task
+                            return
+                        idle_ticks += 1
+                        if idle_ticks >= 48:
+                            idle_ticks = 0
+                            yield ": keepalive\n\n"
                         continue
+                    idle_ticks = 0
                     if frame["type"] == "title_pending":
                         title_pending = True
                         continue
@@ -113,15 +139,31 @@ def chat_routes(chat, current_user):
                     yield f"data: {json.dumps(frame, ensure_ascii=False)}\n\n"
                     if frame["type"] == "done":
                         answered = True
-                    if frame["type"] == "error" or (answered and not title_pending):
+                    if frame["type"] in ("error", "cancelled") or (answered and not title_pending):
                         await task
                         return
+            except (asyncio.CancelledError, GeneratorExit):
+                if not answered:
+                    cancel_token.cancel("client_disconnected")
+                raise
             finally:
-                # Let the turn finish and release its lease if the browser goes away.
                 closed = True
+                if not answered:
+                    cancel_token.cancel("client_disconnected")
 
         return StreamingResponse(events(), media_type="text/event-stream",
                                  headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no"})
+
+    @router.post("/sessions/{session_id}/cancel")
+    def cancel_session(session_id: SessionId, team_id: str, actor: Actor, body: CancelInput | None = None):
+        cancelled = chat.cancel(
+            actor,
+            team_id,
+            session_id,
+            request_id=body.request_id if body is not None else None,
+            reason="user_stopped",
+        )
+        return {"cancelled": cancelled}
 
     @router.patch("/sessions/{session_id}", status_code=204)
     def rename(session_id: SessionId, team_id: str, body: Rename, actor: Actor):

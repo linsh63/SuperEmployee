@@ -536,14 +536,16 @@ class Space:
             conn.execute("INSERT INTO sources VALUES (?, ?, ?, ?, ?, 'project', ?, 'queued')",
                          (source_id, project, name, digest, source_id, actor["id"]))
             self.store.jobs.enqueue(conn, source_id, actor["id"], request_id)
-            from harness.schedule.intake import enqueue_source
-            enqueue_source(conn,source_id)
+            if action not in ("governance_apply", "rollback"):
+                from harness.schedule.intake import enqueue_source
+                enqueue_source(conn, source_id)
             conn.execute("INSERT INTO space_sources VALUES (?, ?, ?, ?)", (source_id, item_id, version, task_id))
         self.store.database.bump_revision(conn)
         return task_id
 
     @staticmethod
     def _cancel_pending(conn,item_id,reason,*,before_version=None):
+        now = time()
         conn.execute("""UPDATE jobs SET status='failed',error=?,lease_token=NULL,lease_until=NULL
             WHERE status IN ('queued','running') AND source_id IN (
                 SELECT source_id FROM space_sources WHERE item_id=? AND (? IS NULL OR version<?))""",
@@ -551,6 +553,17 @@ class Space:
         conn.execute("""UPDATE sources SET status='failed' WHERE status='queued' AND id IN (
             SELECT x.source_id FROM space_sources x JOIN jobs j ON j.source_id=x.source_id
             WHERE x.item_id=? AND j.status='failed' AND j.error=?)""",(item_id,reason))
+        conn.execute("""UPDATE write_intakes SET status='failed',error=?,lease_token=NULL,lease_until=NULL,completed_at=?
+            WHERE status='queued' AND source_id IN (
+                SELECT source_id FROM space_sources WHERE item_id=? AND (? IS NULL OR version<?))""",
+            (reason,now,item_id,before_version,before_version))
+        conn.execute("""UPDATE memory_extract_jobs SET status='skipped',error=?,completed_at=?
+            WHERE status='queued' AND source_id IN (
+                SELECT source_id FROM space_sources WHERE item_id=? AND (? IS NULL OR version<?))""",
+            (reason,now,item_id,before_version,before_version))
+        if before_version is None:
+            conn.execute("""UPDATE space_revision_drafts SET status='superseded_by_newer_version',updated_at=?
+                WHERE item_id=? AND status='draft'""", (now, item_id))
 
     @staticmethod
     def _file_name(title, *, upload=False):

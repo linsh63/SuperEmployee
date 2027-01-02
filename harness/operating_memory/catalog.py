@@ -457,7 +457,8 @@ class CanonicalCatalog:
         if not q_arr or not any(q_arr) or not all(map(math.isfinite, q_arr)):
             return []
         from harness.qa.vector_index import vector_index_for
-        allowed={r[0] for r in connection.execute('SELECT id FROM memory_entities WHERE team_id=? AND project_id=? AND visibility=?',
+        allowed={r[0] for r in connection.execute(
+            "SELECT id FROM memory_entities WHERE team_id=? AND project_id=? AND visibility=? AND lifecycle_status IN ('active','verified')",
             (team_id,project_id,visibility))}
         return vector_index_for(self.store).search(connection,embedder.name,project_id,list(q_arr),allowed,pool,
             kind='entities',visibility=visibility,positive_only=True)
@@ -499,8 +500,11 @@ class CanonicalCatalog:
                 ph = ", ".join("?" for _ in alias_keys)
                 for row in connection.execute(
                     f"""
-                    SELECT entity_id, alias_key FROM memory_entity_aliases
-                    WHERE team_id = ? AND project_id = ? AND visibility = ? AND alias_key IN ({ph})
+                    SELECT a.entity_id, a.alias_key FROM memory_entity_aliases AS a
+                    JOIN memory_entities AS e ON e.id = a.entity_id
+                    WHERE a.team_id = ? AND a.project_id = ? AND a.visibility = ?
+                      AND e.lifecycle_status IN ('active', 'verified')
+                      AND a.alias_key IN ({ph})
                     """,
                     (team_id, project_id, visibility, *alias_keys),
                 ).fetchall():
@@ -511,8 +515,10 @@ class CanonicalCatalog:
             if expr:
                 fts_rows = connection.execute(
                     """
-                    SELECT entity_id FROM memory_entity_fts
-                    WHERE memory_entity_fts MATCH ? AND team_id = ? AND project_id = ? AND visibility = ?
+                    SELECT f.entity_id FROM memory_entity_fts AS f
+                    JOIN memory_entities AS e ON e.id = f.entity_id
+                    WHERE memory_entity_fts MATCH ? AND f.team_id = ? AND f.project_id = ? AND f.visibility = ?
+                      AND e.lifecycle_status IN ('active', 'verified')
                     ORDER BY bm25(memory_entity_fts) ASC
                     LIMIT ?
                     """,
@@ -543,6 +549,7 @@ class CanonicalCatalog:
                     """
                     SELECT id FROM memory_entities
                     WHERE team_id = ? AND project_id = ? AND visibility = ?
+                      AND lifecycle_status IN ('active', 'verified')
                     ORDER BY updated_at DESC, id ASC LIMIT ?
                     """,
                     (team_id, project_id, visibility, pool),
@@ -552,7 +559,8 @@ class CanonicalCatalog:
                 scores[eid] = 1.0 / (60.0 + rank)
 
         from .batch import VisibleEdges, joined_edges
-        entity_rows=connection.execute('SELECT * FROM memory_entities WHERE id IN (SELECT value FROM json_each(?)) AND team_id=? AND project_id=? AND visibility=?',
+        entity_rows=connection.execute(
+            "SELECT * FROM memory_entities WHERE id IN (SELECT value FROM json_each(?)) AND team_id=? AND project_id=? AND visibility=? AND lifecycle_status IN ('active','verified')",
             (json.dumps(ordered_ids),team_id,project_id,visibility)).fetchall()
         entities={r['id']:r for r in entity_rows}
         temporal=("e.expired_at IS NULL AND e.authority_status IN ('approved','proposed')" if snapshot_revision is None

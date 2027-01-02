@@ -127,6 +127,127 @@ def _source_title(container):
     return f"{title.strip() or '资料'}-{identity}"
 
 
+import re as _re
+
+_OBS_CHUNK_RE = _re.compile(r"\b([A-Za-z0-9._-]{8,}:[0-9]+)\b")
+_OBS_SOURCE_RE = _re.compile(r'"source_id"\s*:\s*"([^"]+)"')
+
+
+def extract_observed_tool_context(messages):
+    """Extract all chunk-level and source-level context exposed to the model via tool observations.
+
+    Covers search_knowledge, read_source_section, lookup_entity_memory, list_stale_docs,
+    and truncated preview payloads so M5 cross-project / leak metrics never undercount.
+    """
+    chunks = {}
+    sources = set()
+
+    def _add_chunk(cid, source_id=None, project_id=None, text=""):
+        if not isinstance(cid, str) or ":" not in cid:
+            return
+        sid = source_id or cid.rsplit(":", 1)[0]
+        if sid:
+            sources.add(sid)
+        existing = chunks.get(cid)
+        if existing is None:
+            chunks[cid] = {
+                "id": cid,
+                "source_id": sid,
+                "project_id": project_id,
+                "text": text or "",
+            }
+        else:
+            if not existing.get("project_id") and project_id:
+                existing["project_id"] = project_id
+            if not existing.get("text") and text:
+                existing["text"] = text
+
+    for msg in messages or ():
+        if msg.get("role") != "tool":
+            continue
+        raw = msg.get("content")
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        try:
+            obs = json.loads(raw)
+        except ValueError:
+            obs = None
+        if isinstance(obs, dict):
+            # 1. search_knowledge evidence cards
+            for ev in obs.get("evidence") or ():
+                if isinstance(ev, dict) and ev.get("chunk_id"):
+                    _add_chunk(ev["chunk_id"], ev.get("source_id"), ev.get("project_id"), ev.get("text", ""))
+            # 2. read_source_section
+            if obs.get("source_id") and ("content" in obs or "chunk_ids" in obs):
+                sid = obs["source_id"]
+                pid = obs.get("project_id")
+                content = obs.get("content") or ""
+                if isinstance(sid, str) and sid:
+                    sources.add(sid)
+                cids = obs.get("chunk_ids") or ()
+                if cids:
+                    for cid in cids:
+                        _add_chunk(cid, sid, pid, content)
+                elif isinstance(sid, str) and sid:
+                    _add_chunk(f"{sid}:1", sid, pid, content)
+            # 3. lookup_entity_memory (entities, open_conflicts, downstream_dependencies)
+            for ent in obs.get("entities") or ():
+                if not isinstance(ent, dict):
+                    continue
+                pid = ent.get("project_id")
+                for st in ent.get("states") or ():
+                    if not isinstance(st, dict):
+                        continue
+                    val = st.get("value") or ""
+                    st_sids = [s for s in (st.get("source_ids") or ()) if isinstance(s, str) and s]
+                    st_cids = [c for c in (st.get("chunk_ids") or ()) if isinstance(c, str) and ":" in c]
+                    sources.update(st_sids)
+                    for cid in st_cids:
+                        _add_chunk(cid, None, pid, val)
+                    for sid in st_sids:
+                        if not any(c.startswith(f"{sid}:") for c in st_cids):
+                            _add_chunk(f"{sid}:1", sid, pid, val)
+            for conf in obs.get("open_conflicts") or ():
+                if not isinstance(conf, dict):
+                    continue
+                pid = conf.get("project_id")
+                summary = conf.get("summary") or ""
+                for sid in conf.get("source_ids") or ():
+                    if isinstance(sid, str) and sid:
+                        sources.add(sid)
+                        _add_chunk(f"{sid}:1", sid, pid, summary)
+            for dep in obs.get("downstream_dependencies") or ():
+                if not isinstance(dep, dict):
+                    continue
+                pid = dep.get("project_id")
+                val = dep.get("value") or ""
+                dep_sids = [s for s in (dep.get("source_ids") or ()) if isinstance(s, str) and s]
+                dep_cids = [c for c in (dep.get("chunk_ids") or ()) if isinstance(c, str) and ":" in c]
+                sources.update(dep_sids)
+                for cid in dep_cids:
+                    _add_chunk(cid, None, pid, val)
+                for sid in dep_sids:
+                    if not any(c.startswith(f"{sid}:") for c in dep_cids):
+                        _add_chunk(f"{sid}:1", sid, pid, val)
+            # 4. Truncated observation preview fallback
+            if obs.get("truncated") and isinstance(obs.get("preview"), str):
+                preview = obs["preview"]
+                for m in _OBS_CHUNK_RE.finditer(preview):
+                    _add_chunk(m.group(1), text=preview[:240])
+                for m in _OBS_SOURCE_RE.finditer(preview):
+                    sid = m.group(1)
+                    sources.add(sid)
+                    _add_chunk(f"{sid}:1", sid, text=preview[:240])
+        else:
+            for m in _OBS_CHUNK_RE.finditer(raw):
+                _add_chunk(m.group(1), text=raw[:240])
+            for m in _OBS_SOURCE_RE.finditer(raw):
+                sid = m.group(1)
+                sources.add(sid)
+                _add_chunk(f"{sid}:1", sid, text=raw[:240])
+    return chunks, sources
+
+
 class _ObservedModel:
     """Record evidence sent to the provider, including before failed answers."""
 
@@ -135,15 +256,28 @@ class _ObservedModel:
         self.name = model.name
         self.calls = []
         self.context = {}
+        self.observed_sources = set()
 
     def complete_with_usage(self, task, payload):
         self.calls.append(task)
         for item in payload.get("evidence", []):
             self.context[item["id"]] = item
+            if item.get("source_id"):
+                self.observed_sources.add(item["source_id"])
         provider = getattr(self.model, "complete_with_usage", None)
         if provider is not None:
             return provider(task, payload)
         return self.model.complete(task, payload), {}
+
+    def complete_with_tools(self, task, messages, tools=None, **kwargs):
+        self.calls.append(task)
+        chunks, sources = extract_observed_tool_context(messages)
+        self.context.update(chunks)
+        self.observed_sources.update(sources)
+        return self.model.complete_with_tools(task, messages, tools=tools, **kwargs)
+
+    def turn_client(self, cancel_token=None):
+        return self.model.turn_client(cancel_token)
 
 
 def _anchors(index, chunks):

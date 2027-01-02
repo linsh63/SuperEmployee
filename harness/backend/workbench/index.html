@@ -12,14 +12,23 @@
 <body>
   <section id="login-screen" class="login-screen">
     <div class="login-card">
-      <div class="brand"><span class="brand-mark" aria-hidden="true">∿</span>Team Pulse</div>
+      <div class="brand"><span class="brand-mark" aria-hidden="true">∿</span>Knowledger</div>
       <h1>团队工作台</h1>
+      <div id="feishu-login-box" hidden>
+        <p id="feishu-hint">使用飞书账号一键登录团队工作台。</p>
+        <button id="feishu-start" type="button" class="primary">使用飞书账号登录</button>
+        <div id="feishu-pending" hidden>
+          <p>授权码：<strong id="feishu-code"></strong></p>
+          <p><a id="feishu-link" href="#" target="_blank" rel="noopener noreferrer">打开飞书官方授权页</a></p>
+          <p id="feishu-wait">等待飞书确认中…</p>
+        </div>
+      </div>
       <form id="login">
         <label>邮箱<input name="email" type="email" autocomplete="username" required></label>
         <label>密码<input name="password" type="password" minlength="8" autocomplete="current-password" required></label>
         <button class="primary">登录</button>
-        <p id="login-error" class="error" role="alert"></p>
       </form>
+      <p id="login-error" class="error" role="alert"></p>
     </div>
   </section>
 

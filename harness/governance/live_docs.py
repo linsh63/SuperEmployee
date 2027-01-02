@@ -6,6 +6,7 @@ from time import time
 from uuid import uuid4
 
 from pydantic import ValidationError
+from harness.agent.cancellation import TurnCancelledError
 from harness.backend.store import StoreError, identifier
 from harness.backend.teams import team_role
 from harness.autonomy.gate import bot_automation_enabled
@@ -23,8 +24,8 @@ class SpaceLiveDocService(GovernanceViews):
         super().__init__(store,qa,clock=clock)
         self.model=model if model is not None else qa.model
 
-    def _context(self,c,actor,key):
-        doc,item=self.document(c,actor,key,edit=True)
+    def _context(self,c,actor,key,*,allowed_projects=None,role_ceiling=None):
+        doc,item=self.document(c,actor,key,edit=True,allowed_projects=allowed_projects,role_ceiling=role_ceiling)
         updates=[*doc['superseded'],*doc['stale_recheck'],*doc['expired_ttl']]
         if not updates:raise StoreError(422,'no_governance_updates')
         edge_ids=set()
@@ -42,7 +43,8 @@ class SpaceLiveDocService(GovernanceViews):
             if not provenance:raise StoreError(409,'governance_proof_stale')
             for ref in provenance:refs[ref['source_id']]={'source_id':ref['source_id'],'digest':ref['source_digest']}
         refs=[refs[k] for k in sorted(refs)]
-        if not self.proofs_visible(c,actor,refs):raise StoreError(409,'governance_proof_stale')
+        roles=self._effective_roles(c,actor,allowed_projects=allowed_projects,role_ceiling=role_ceiling)
+        if not self.proofs_visible(c,actor,refs,roles=roles):raise StoreError(409,'governance_proof_stale')
         # Space always writes project-visible content. Never compile owners input
         # into such a document, even on an Owner's manual request.
         for ref in refs:
@@ -68,18 +70,30 @@ class SpaceLiveDocService(GovernanceViews):
         result.pop('context_json',None)
         return result
 
-    def compile_revision_draft(self,actor,key,*,origin_mode='manual',lease_token=None):
+    def compile_revision_draft(
+        self,actor,key,*,origin_mode='manual',lease_token=None,
+        cancel_token=None,allowed_projects=None,role_ceiling=None,chat_fence=None,
+    ):
         if origin_mode not in ('manual','auto_draft','auto_applied'):raise StoreError(422,'invalid_origin_mode')
+        if cancel_token is not None:cancel_token.raise_if_cancelled()
         with self.store.database.connect() as c:
             actor=self.store.actor_by_id(c,actor['id'])
-            doc,item,context=self._context(c,actor,key)
+            doc,item,context=self._context(c,actor,key,allowed_projects=allowed_projects,role_ceiling=role_ceiling)
             original=self.space._read_text(doc['base_digest'])
         if self.model is None:raise StoreError(503,'revision_model_unavailable')
+        if cancel_token is not None:cancel_token.raise_if_cancelled()
         payload={'original_title':doc['title'],'original_content':original,'updates':context['updates']}
+        model_kwargs={'max_tokens':8192}
+        if cancel_token is not None:model_kwargs['cancel_token']=cancel_token
         try:
-            output,_usage=self.model.complete_json('compile_space_revision',COMPILE_PROMPT,payload,max_tokens=8192)
+            output,_usage=self.model.complete_json('compile_space_revision',COMPILE_PROMPT,payload,**model_kwargs)
+        except TurnCancelledError:
+            raise
         except Exception:
+            if cancel_token is not None and cancel_token.is_cancelled():
+                cancel_token.raise_if_cancelled()
             raise StoreError(503,'revision_model_unavailable') from None
+        if cancel_token is not None:cancel_token.raise_if_cancelled()
         try:
             parsed=CompiledRevision.model_validate(output)
             valid={u['edge_id'] for u in context['updates']}
@@ -94,8 +108,12 @@ class SpaceLiveDocService(GovernanceViews):
                                          fromfile=f"v{doc['active_version']}/{doc['title']}",tofile=f"draft/{doc['title']}",lineterm=''))+'\n'
         now=self.clock();draft_id=identifier()
         with self.store.database.connect(write=True) as c:
+            if cancel_token is not None:cancel_token.raise_if_cancelled()
+            if callable(chat_fence):chat_fence(c)
             self._fence(c,doc['id'],lease_token)
-            try:current,current_item,fresh=self._context(c,actor,key)
+            try:current,current_item,fresh=self._context(
+                c,actor,key,allowed_projects=allowed_projects,role_ceiling=role_ceiling,
+            )
             except StoreError as error:
                 if error.status in (403,404):raise
                 raise StoreError(409,'governance_proof_stale') from None
@@ -118,7 +136,9 @@ class SpaceLiveDocService(GovernanceViews):
                 (draft_id,doc['team_id'],doc['id'],doc['active_version'],doc['base_digest'],doc['title'],
                  parsed.proposed_content,digest,diff,parsed.summary,origin_mode,
                  canonical([e['id'] for e in context['edges']]),canonical(context['proofs']),canonical(context),actor['id'],now,now))
-            if origin_mode!='manual' and team_autonomy_level(c,doc['team_id'])=='full_access' and self._can_auto_apply(c,actor,current,context):
+            if origin_mode!='manual' and team_autonomy_level(c,doc['team_id'])=='full_access' and self._can_auto_apply(
+                c,actor,current,context,parsed=parsed,original=original
+            ):
                 c.execute("UPDATE space_revision_drafts SET origin_mode='auto_applied' WHERE id=?",(draft_id,))
                 self._apply(c,actor,draft_id,doc['active_version'],'auto:'+draft_id)
             result=self._public_draft(c.execute('SELECT * FROM space_revision_drafts WHERE id=?',(draft_id,)).fetchone())
@@ -132,11 +152,18 @@ class SpaceLiveDocService(GovernanceViews):
                 and team_role(c,team_id,actor['id']) in ('owner','admin')
                 and team_autonomy_level(c,team_id)!='manual')
 
-    def _can_auto_apply(self,c,actor,doc,context):
+    def _can_auto_apply(self,c,actor,doc,context,*,parsed=None,original=None):
         if len(doc['project_ids'])!=1 or doc['version']!=doc['active_version']:return False
         if doc['stale_recheck'] or doc['expired_ttl'] or not doc['superseded']:return False
         if any(u['edge_id'] not in {e['id'] for e in context['edges']} or
                not u.get('replacement') for u in doc['superseded']):return False
+        if parsed is not None:
+            required_edges={u['edge_id'] for u in doc['superseded']}
+            if not required_edges<=set(parsed.applied_edge_ids):return False
+            if original is not None:
+                orig_len=len(original.strip())
+                prop_len=len(parsed.proposed_content.strip())
+                if orig_len>=300 and prop_len<int(orig_len*0.4):return False
         # Superseded anchor edges are necessarily historical. Every replacement
         # carrying new content must be approved, live and free of impact chains.
         for change in doc['superseded']:
@@ -229,17 +256,20 @@ class SpaceLiveDocService(GovernanceViews):
             prior=c.execute('SELECT * FROM space_item_revisions WHERE item_id=? AND version=?',(doc['id'],target_version)).fetchone()
             if prior is None:raise StoreError(404,'space_revision_not_found')
             roles=self.store._project_roles(c,actor)
-            if not set(json.loads(prior['project_ids']))<=roles.keys():raise StoreError(404,'not_found')
+            prior_scopes=json.loads(prior['project_ids'])
+            if not set(prior_scopes)<=roles.keys():raise StoreError(404,'not_found')
             # Recalls are authoritative tombstones even for historical content.
             for src in c.execute('SELECT s.* FROM space_sources x JOIN sources s ON s.id=x.source_id WHERE x.item_id=? AND x.version=?',
                                  (doc['id'],target_version)):
                 if c.execute('SELECT 1 FROM feishu_recalled_sources WHERE source_id=?',(src['id'],)).fetchone():
                     raise StoreError(409,'governance_proof_stale')
             self.space._read_text(prior['digest'])
-            scopes=json.loads(item['project_ids'])
-            task=self.space._queue(c,actor,doc['id'],prior['title'],prior['file_name'],prior['digest'],scopes,request_id,
-                                   action='rollback',previous=scopes)
-            if not scopes:task=doc['id']
+            previous_scopes=json.loads(item['project_ids'])
+            active_prior=[project for project in prior_scopes if not c.execute(
+                'SELECT 1 FROM team_projects WHERE project_id=? AND archived_at IS NOT NULL',(project,)).fetchone()]
+            task=self.space._queue(c,actor,doc['id'],prior['title'],prior['file_name'],prior['digest'],prior_scopes,request_id,
+                                   action='rollback',previous=previous_scopes)
+            if not active_prior:task=doc['id']
             response={'id':doc['id'],'version':item['version']+1,'task_id':task,'target_version':target_version}
             self._save_request(c,actor,request_id,'rollback',doc['id'],payload,response)
             return response
@@ -256,7 +286,19 @@ class SpaceLiveDocService(GovernanceViews):
                 AND NOT EXISTS(SELECT 1 FROM space_revision_drafts d WHERE d.item_id=i.id AND d.base_version=i.version)
                 AND NOT EXISTS(SELECT 1 FROM governance_doc_leases l WHERE l.item_id=i.id AND l.lease_until>?)
                 ORDER BY i.updated_at,i.id,m.user_id''',(self.clock(),)).fetchall()
-        for candidate in candidates:
+            ready_candidates=[]
+            seen_items=set()
+            for candidate in candidates:
+                if candidate['id'] in seen_items:continue
+                try:
+                    actor=self.store.actor_by_id(c,candidate['user_id'])
+                    if not self._automation_allowed(c,actor,candidate['team_id']):continue
+                    self._context(c,actor,candidate['id'])
+                except StoreError:
+                    continue
+                seen_items.add(candidate['id'])
+                ready_candidates.append(candidate)
+        for candidate in ready_candidates:
             lease=uuid4().hex
             try:
                 with self.store.database.connect(write=True) as c:

@@ -47,6 +47,10 @@ def accept_recall(store, event):
             WHERE id=? AND status='queued'""", (key,))
         connection.execute("""UPDATE feishu_deliveries SET status='failed',error='feishu_message_recalled'
             WHERE event_id=? AND status='queued'""", (key,))
+        connection.execute("""UPDATE jobs SET status='failed',error='feishu_message_recalled',lease_token=NULL,lease_until=NULL
+            WHERE status='queued' AND source_id IN (SELECT source_id FROM feishu_recalled_sources)""")
+        connection.execute("""UPDATE sources SET status='failed'
+            WHERE status='queued' AND id IN (SELECT source_id FROM feishu_recalled_sources)""")
         connection.execute("""UPDATE write_intakes SET status='failed',error='feishu_message_recalled'
             WHERE status='queued' AND source_id IN (SELECT source_id FROM feishu_recalled_sources)""")
         connection.execute("""UPDATE memory_extract_jobs SET status='skipped',error='feishu_message_recalled',completed_at=?

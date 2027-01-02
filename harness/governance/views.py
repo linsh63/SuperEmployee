@@ -21,21 +21,28 @@ class GovernanceViews:
         self.memory=OperatingMemoryService(store,clock=clock)
         self.catalog=CanonicalCatalog(store,self.memory,clock=clock)
 
-    def scope(self,c,actor,team_id,project_id=None):
+    def _effective_roles(self,c,actor,*,allowed_projects=None,role_ceiling=None):
+        roles=self.store._effective_project_roles(c,actor,role_ceiling=role_ceiling)
+        if allowed_projects is not None:
+            allowed=set(allowed_projects)
+            roles={pid:role for pid,role in roles.items() if pid in allowed}
+        return roles
+
+    def scope(self,c,actor,team_id,project_id=None,*,allowed_projects=None,role_ceiling=None):
         actor=self.store.actor_by_id(c,actor['id'])
         team=self.space._team(c,actor,team_id)
-        roles=self.store._project_roles(c,actor)
+        roles=self._effective_roles(c,actor,allowed_projects=allowed_projects,role_ceiling=role_ceiling)
         projects={p for p in self.space._projects(c,team) if p in roles}
         if project_id:
             if project_id not in projects:raise StoreError(404,'not_found')
             projects={project_id}
         return actor,team,projects
 
-    def document(self,c,actor,key,*,edit=False):
+    def document(self,c,actor,key,*,edit=False,allowed_projects=None,role_ceiling=None):
         actor=self.store.actor_by_id(c,actor['id'])
         team,current,item=self.space._item(c,actor,key)
         if not current['editable']:raise StoreError(403,'space_item_read_only')
-        roles=self.store._project_roles(c,actor)
+        roles=self._effective_roles(c,actor,allowed_projects=allowed_projects,role_ceiling=role_ceiling)
         if item is None:
             source=self.store._source(c,actor,key)
             if source['status']!='ready':raise StoreError(404,'not_found')
@@ -51,8 +58,16 @@ class GovernanceViews:
         for row in rows:
             try:src=self.store._source(c,actor,row['id'])
             except StoreError:continue
+            pid=src['project_id']
+            if pid not in roles:continue
+            if src['visibility']=='owners' and roles[pid]!='owner':continue
             if src['status']=='ready':readable.append(dict(src))
-        personal=not scopes and 'author_id' in item.keys() and item['author_id']==actor['id']
+        personal=(
+            not scopes
+            and allowed_projects is None
+            and 'author_id' in item.keys()
+            and item['author_id']==actor['id']
+        )
         if not readable and not personal:raise StoreError(404,'not_found')
         can_edit=personal or (bool(scopes) and set(scopes)<=roles.keys() and len(readable)==len(rows))
         if edit:
@@ -70,7 +85,8 @@ class GovernanceViews:
         chunks=[r[0] for r in c.execute('SELECT id FROM qa_chunks WHERE source_id IN (SELECT value FROM json_each(?))',
                                        (canonical(doc['source_ids']),))]
         edge_map=self.catalog.find_edges_by_chunks(c,actor,chunks,project_ids=doc['project_ids'],
-                                                   snapshot=(self.store.database.revision(c),self.clock()))
+                                                   snapshot=(self.store.database.revision(c),self.clock()),
+                                                   role_ceiling=role_ceiling)
         seen=set();eids=set()
         for edges in edge_map.values():
             for edge in edges:
@@ -96,7 +112,7 @@ class GovernanceViews:
             row=c.execute('SELECT id,name,lifecycle_status FROM memory_entities WHERE id=?',(eid,)).fetchone()
             if row:doc['entities'].append(dict(row))
         for row in c.execute("SELECT * FROM space_revision_drafts WHERE item_id=? AND status='draft' ORDER BY created_at DESC",(doc['id'],)):
-            if self.proofs_visible(c,actor,json.loads(row['proof_source_ids_json'])):
+            if self.proofs_visible(c,actor,json.loads(row['proof_source_ids_json']),roles=roles):
                 doc['drafts'].append({'id':row['id'],'summary':row['summary'],'origin_mode':row['origin_mode'],
                                       'status':row['status'],'base_version':row['base_version']})
         doc['open_conflict_count']=len(doc['conflicts'])
@@ -104,29 +120,39 @@ class GovernanceViews:
         doc['severity']=3 if doc['superseded'] or doc['conflicts'] else 2 if doc['stale_recheck'] else 1 if doc['expired_ttl'] else 0
         return doc,dict(item)
 
-    def proofs_visible(self,c,actor,refs):
+    def proofs_visible(self,c,actor,refs,*,roles=None):
         if not refs:return False
         for ref in refs:
             try:row=self.store._source(c,actor,ref['source_id'])
             except (StoreError,KeyError):return False
+            if roles is not None:
+                pid=row['project_id']
+                if pid not in roles:return False
+                if row['visibility']=='owners' and roles[pid]!='owner':return False
             if row['status']!='ready' or row['digest']!=ref['digest']:return False
         return True
 
-    def documents(self,c,actor,team_id,project_id=None):
-        actor,team,projects=self.scope(c,actor,team_id,project_id)
+    def documents(self,c,actor,team_id,project_id=None,*,allowed_projects=None,role_ceiling=None):
+        actor,team,projects=self.scope(
+            c,actor,team_id,project_id,allowed_projects=allowed_projects,role_ceiling=role_ceiling,
+        )
+        if not projects:return []
         keys=[r[0] for r in c.execute('SELECT id FROM space_items WHERE team_id=? AND deleted_at IS NULL AND active_version>0',(team_id,))]
         keys += [r[0] for r in c.execute(f'''SELECT s.id FROM sources s WHERE s.project_id IN
             (SELECT value FROM json_each(?)) AND s.status='ready' AND {COLLABORATIVE_SOURCE}
             AND NOT EXISTS(SELECT 1 FROM space_sources x WHERE x.source_id=s.id)''',(canonical(sorted(projects)),))]
         docs=[]
         for key in keys:
-            try:doc,_=self.document(c,actor,key)
+            try:doc,_=self.document(c,actor,key,allowed_projects=projects,role_ceiling=role_ceiling)
             except StoreError:continue
             if set(doc['project_ids'])&projects and (doc['issue_count'] or doc['drafts']):docs.append(doc)
         return sorted(docs,key=lambda d:(-d['severity'],-d['issue_count'],-d['updated_at'],d['id']))
 
-    def gaps(self,c,actor,team_id,project_id=None,*,include_closed=False):
-        actor,team,projects=self.scope(c,actor,team_id,project_id)
+    def gaps(self,c,actor,team_id,project_id=None,*,include_closed=False,allowed_projects=None,role_ceiling=None):
+        actor,team,projects=self.scope(
+            c,actor,team_id,project_id,allowed_projects=allowed_projects,role_ceiling=role_ceiling,
+        )
+        if not projects:return []
         # qa_runs has no audience/public visibility contract. Never republish another
         # member's private chat question even if its selected project is shared.
         groups={}
@@ -158,12 +184,18 @@ class GovernanceViews:
         return sorted((g for g in groups.values() if include_closed or g['status']=='open'),
                       key=lambda g:(-g['count'],-g['last_asked_at'],g['gap_key']))
 
-    def queue(self,actor,team_id,*,project_id=None,kind='all'):
+    def queue(self,actor,team_id,*,project_id=None,kind='all',allowed_projects=None,role_ceiling=None):
         if kind not in ('all','docs','gaps'):raise StoreError(422,'invalid_governance_kind')
         with self.store.database.connect() as c:
-            self.scope(c,actor,team_id,project_id)
-            docs=self.documents(c,actor,team_id,project_id) if kind!='gaps' else []
-            gaps=self.gaps(c,actor,team_id,project_id) if kind!='docs' else []
+            self.scope(c,actor,team_id,project_id,allowed_projects=allowed_projects,role_ceiling=role_ceiling)
+            docs=(
+                self.documents(c,actor,team_id,project_id,allowed_projects=allowed_projects,role_ceiling=role_ceiling)
+                if kind!='gaps' else []
+            )
+            gaps=(
+                self.gaps(c,actor,team_id,project_id,allowed_projects=allowed_projects,role_ceiling=role_ceiling)
+                if kind!='docs' else []
+            )
             return {'docs':docs,'gaps':gaps,'doc_count':len(docs),'gap_count':len(gaps),
                     'draft_count':sum(len(d['drafts']) for d in docs)}
 
